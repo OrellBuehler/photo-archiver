@@ -748,7 +748,8 @@ class AppStore {
     if (this.liveTimer) return
     this.liveTimer = setTimeout(() => {
       this.liveTimer = undefined
-      if (this.activeTask) this.refresh()
+      // Pin the photo being looked at or typed into, even if it just left this view.
+      if (this.activeTask) this.refresh(this.focused ?? undefined)
     }, 2000)
   }
 
