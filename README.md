@@ -1,1 +1,148 @@
-# photo-archiver
+<div align="center">
+
+<img src="docs/assets/logo.svg" width="88" alt="">
+
+# Photo Archiver
+
+**Restore and organize scanned old photos.**<br>
+Crop, straighten, revive colour and clear dust — then file clean copies by year and event.
+
+[![Latest release](https://img.shields.io/github/v/release/OrellBuehler/photo-archiver?color=e08a3c)](https://github.com/OrellBuehler/photo-archiver/releases/latest)
+[![CI](https://github.com/OrellBuehler/photo-archiver/actions/workflows/ci.yml/badge.svg)](https://github.com/OrellBuehler/photo-archiver/actions/workflows/ci.yml)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-4f9be0)](LICENSE.md)
+
+[**Website**](https://orellbuehler.github.io/photo-archiver/) · [**Download**](https://github.com/OrellBuehler/photo-archiver/releases/latest) · [Build from source](#build-from-source)
+
+<img src="docs/assets/grid.webp" alt="Photo Archiver: a sidebar of places, a grid of scans and an inspector for date, title and folder">
+
+</div>
+
+Photo Archiver is a desktop app for the pile of scans that comes out of digitizing family albums,
+shoeboxes and slides. It turns a folder of raw flatbed scans into a tidy archive of cleaned-up JPEGs
+that any photo library (Immich, Apple Photos, a plain folder…) can take from there.
+
+- **Runs on your computer.** No account, no telemetry, nothing uploaded.
+- **Never touches your scans.** Every step works on a copy in a separate archive folder.
+- **Windows, macOS and Linux**, built with Rust, Tauri and Svelte.
+
+## What it does
+
+| Scan | Restored |
+| --- | --- |
+| <img src="docs/assets/before-1.webp" width="380" alt="Tilted, faded scan with white margins"> | <img src="docs/assets/after-1.webp" width="380" alt="The same photo cropped, straightened and colour-restored"> |
+
+<sub>Real output of the “Restore” recipe. The input is a simulated scan of a public-domain photograph
+(tilted, faded and speckled on a white scanner bed).</sub>
+
+### Restore
+
+Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick individual steps:
+
+| Step | What it does |
+| --- | --- |
+| Auto-rotate | Applies the rotation the scanner recorded in EXIF |
+| Crop borders | Trims the white or black scanner margin and turns a crooked print upright |
+| Straighten | Levels photos whose lines clearly lean |
+| Restore colour | Lifts fading and removes colour casts (CLAHE + white balance) |
+| Remove dust | Paints out specks and small scratches |
+| Smart orient · Remove scan lines · Restore faces · Upscale 4× | Optional AI steps (ResNet-50, LaMa, SCRFD + GFPGAN, Real-ESRGAN) |
+
+- Works on one photo, a selection, or everything in the current view — several photos at a time.
+- **Resumable:** steps a photo already has are skipped, so re-running a recipe only does what is missing.
+- **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
+- The AI models are downloaded once on first use (about 700 MB for all five) and run locally through ONNX Runtime.
+  They are the experimental part of the app; the classic steps do not need them.
+
+### Organize
+
+- **Inbox → date → restore → archive.** The sidebar shows what is left: *Inbox*, *Needs a date*, *Failed*.
+- **Fast dating:** <kbd>D</kbd> jumps to the year, <kbd>Enter</kbd> saves and moves to the next photo,
+  <kbd>.</kbd> repeats the last date.
+- Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`), titles from file names
+  (`SCAN_0412_Grandma.jpg`).
+- Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` with the date and the
+  source path written to EXIF. Change a date or folder later and the file moves along.
+- **Find duplicates** by how photos look (perceptual hash), so rescans are caught too.
+- Large view with a before/after slider, zoom, and hold-<kbd>O</kbd> to peek at the original.
+
+<img src="docs/assets/compare.webp" alt="Comparing a scan with its restored copy in the large view">
+
+## Install
+
+Grab the installer for your system from the [latest release](https://github.com/OrellBuehler/photo-archiver/releases/latest):
+
+| System | File |
+| --- | --- |
+| Windows 10 / 11 (x64) | `…_x64-setup.exe` or `…_x64_en-US.msi` |
+| macOS (Apple Silicon) | `…_aarch64.dmg` |
+| Linux (x86-64) | `…_amd64.AppImage`, `…_amd64.deb` or `….x86_64.rpm` |
+
+The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper ask for confirmation on
+first start.
+
+Supported input formats: JPEG, PNG, TIFF, WebP, BMP and GIF.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| <kbd>Enter</kbd> / <kbd>Esc</kbd> | Open a photo large / back to the grid |
+| <kbd>D</kbd> | Type the date of the focused photo |
+| <kbd>.</kbd> | Same date (and folder) as the last photo |
+| <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
+| <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
+| <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo the last step |
+| <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Space</kbd>, <kbd>Shift</kbd>+arrows | Select |
+| <kbd>/</kbd> | Search |
+| <kbd>?</kbd> | All shortcuts |
+
+## Build from source
+
+Requirements: [Rust](https://rustup.rs) (stable), [Bun](https://bun.sh) and the
+[Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform.
+
+```sh
+git clone https://github.com/OrellBuehler/photo-archiver
+cd photo-archiver
+bun install
+
+bun run tauri dev      # run with hot reload
+bun run tauri build    # build installers into src-tauri/target/release/bundle
+```
+
+```sh
+bun run check                      # type-check the frontend
+cd src-tauri && cargo test         # backend tests
+```
+
+GPU inference is opt-in and falls back to the CPU: `bun run tauri build --features cuda` (NVIDIA) or
+`--features directml` (Windows).
+
+## How it is built
+
+```
+src/                 Svelte 5 + Tailwind 4 frontend
+  lib/store.svelte.ts  one reactive store: places, selection, tasks
+  lib/views/           grid, large view, duplicates
+  lib/inspector/       info, batch edit and restore panels
+src-tauri/src/       Rust backend
+  scan.rs              walks the scans folder, reads dates and titles
+  pipeline.rs          runs restore steps, several photos at a time
+  imaging.rs           crop, straighten, colour, dust (pure Rust)
+  ml.rs                ONNX models: orient, scan lines, faces, upscale
+  snapshots.rs         per-photo undo/redo stack
+  organize.rs          archive layout and moves
+  db.rs                SQLite library (sqlx)
+docs/                the project website (GitHub Pages)
+```
+
+The library database, thumbnails and models live in the app data directory; the archive folder holds only
+your photos (plus a hidden `.snapshots` folder for undo).
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md) — free for personal and other noncommercial use.
+
+Sample photographs on this page and the website are in the public domain (Library of Congress, NASA, via
+Wikimedia Commons).
