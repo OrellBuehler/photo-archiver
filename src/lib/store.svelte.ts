@@ -54,8 +54,16 @@ export type View = 'grid' | 'loupe' | 'duplicates'
 export type InspectorTab = 'info' | 'restore'
 export type MetaField = 'title' | 'year' | 'folder'
 
+export const SORTS = [
+  { key: 'newest', label: 'Newest first' },
+  { key: 'oldest', label: 'Oldest first' },
+  { key: 'changed', label: 'Recently changed' },
+  { key: 'name', label: 'File name' },
+] as const
+export type Sort = (typeof SORTS)[number]['key']
+
 /// One place in the sidebar: everything but the search text.
-export type Place = Omit<Partial<ImageFilters>, 'search'>
+export type Place = Omit<Partial<ImageFilters>, 'search' | 'sort'>
 
 export interface Meta {
   title: string | null
@@ -70,8 +78,8 @@ interface ActiveTask {
   completed: number
   failed: number
   status: string
-  currentImage: number | null
-  currentStep: string | null
+  /// The step each photo in flight is on (several are restored at once).
+  steps: Record<number, string>
   startedAt: number
 }
 
@@ -95,6 +103,8 @@ export interface MenuItem {
   hint?: string
   danger?: boolean
   separator?: boolean
+  /// Radio-style entry: shows a tick when true, leaves room for one when false.
+  checked?: boolean
   run: () => void
 }
 
@@ -116,7 +126,8 @@ function savePref(key: string, value: unknown) {
 class AppStore {
   settings = $state<AppSettings | null>(null)
   ready = $state(false)
-  filters = $state<ImageFilters>({ year_unknown: false })
+  sort = $state<Sort>(loadPref('sort', 'newest'))
+  filters = $state<ImageFilters>({ year_unknown: false, sort: loadPref('sort', 'newest') })
   images = $state<Image[]>([])
   total = $state(0)
   private loadedPages = 1
@@ -309,7 +320,7 @@ class AppStore {
   }
 
   private resetView() {
-    this.filters = { year_unknown: false }
+    this.filters = { year_unknown: false, sort: this.sort }
     this.clearSelection()
     this.focusedId = null
     this.view = 'grid'
@@ -438,7 +449,7 @@ class AppStore {
 
   /// Go to one place in the library (the search text carries over).
   show(place: Place = {}) {
-    this.applyFilters({ year_unknown: false, search: this.filters.search, ...place })
+    this.applyFilters({ year_unknown: false, search: this.filters.search, sort: this.sort, ...place })
     this.focusedId = null
     this.view = 'grid'
     return this.refresh()
@@ -452,8 +463,22 @@ class AppStore {
   }
 
   clearFilters() {
-    this.applyFilters({ year_unknown: false })
+    this.applyFilters({ year_unknown: false, sort: this.sort })
     this.refresh()
+  }
+
+  setSort(sort: Sort) {
+    if (sort === this.sort) return
+    this.sort = sort
+    savePref('sort', sort)
+    this.filters = { ...this.filters, sort }
+    this.loadedPages = 1
+    return this.refresh()
+  }
+
+  /// The steps photos are on right now.
+  get runningSteps(): Set<string> {
+    return new Set(Object.values(this.activeTask?.steps ?? {}))
   }
 
   // ── Selection & focus ───────────────────────────────────────────────────────
@@ -687,28 +712,45 @@ class AppStore {
           completed: 0,
           failed: 0,
           status: 'running',
-          currentImage: null,
-          currentStep: null,
+          steps: {},
           startedAt: Date.now(),
         }
         break
       case 'image_started':
-        this.processingIds = new Set([e.image_id])
-        if (this.activeTask) this.activeTask.currentImage = e.image_id
+        this.processingIds = new Set([...this.processingIds, e.image_id])
         break
       case 'step_started':
-        if (this.activeTask) this.activeTask.currentStep = e.step
+        if (this.activeTask) this.activeTask.steps[e.image_id] = e.step
         break
-      case 'progress':
+      case 'progress': {
+        const ids = new Set(this.processingIds)
+        ids.delete(e.image_id)
+        this.processingIds = ids
+        invalidateThumb(e.image_id)
+        this.thumbVersion++
+        this.refreshSoon()
         if (this.activeTask) {
+          delete this.activeTask.steps[e.image_id]
           this.activeTask.completed = e.completed
           this.activeTask.failed = e.failed
         }
         break
+      }
       case 'task_completed':
         if (this.activeTask) this.activeTask.status = e.status
         break
     }
+  }
+
+  /// While a restore runs, let the grid follow along without reloading per photo.
+  private liveTimer: ReturnType<typeof setTimeout> | undefined
+  private refreshSoon() {
+    if (this.liveTimer) return
+    this.liveTimer = setTimeout(() => {
+      this.liveTimer = undefined
+      // Pin the photo being looked at or typed into, even if it just left this view.
+      if (this.activeTask) this.refresh(this.focused ?? undefined)
+    }, 2000)
   }
 
   /// Run the clean-up `steps` on `ids`. Photos are always filed first; steps a

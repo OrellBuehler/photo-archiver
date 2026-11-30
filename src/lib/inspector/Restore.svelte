@@ -48,14 +48,6 @@
   const ordered = $derived(PIPELINE_STEPS.filter((s) => steps.has(s.key)).map((s) => s.key))
   const verb = $derived(steps.size ? 'Restore' : 'File')
 
-  function stepState(key: string): 'idle' | 'running' | 'done' {
-    if (!t?.currentStep) return 'idle'
-    const ci = ordered.indexOf(t.currentStep)
-    const ki = ordered.indexOf(key)
-    if (ci < 0 || ki < 0) return 'idle'
-    return ki < ci ? 'done' : ki === ci ? 'running' : 'idle'
-  }
-
   // Runs that need a not-yet-downloaded model ask first.
   let pending = $state<number[] | null>(null)
   let missing = $state<ModelStatus[]>([])
@@ -183,7 +175,7 @@
         </div>
         {#each PIPELINE_STEPS as s (s.key)}
           {@const on = steps.has(s.key)}
-          {@const st = stepState(s.key)}
+          {@const running = !!t && store.runningSteps.has(s.key)}
           <button
             type="button"
             role="checkbox"
@@ -209,11 +201,7 @@
               </span>
               <span class="block truncate text-[11px] text-ink-faint">{s.hint}</span>
             </span>
-            {#if st === 'running'}
-              <Spinner size={12} color="var(--color-warning)" />
-            {:else if st === 'done'}
-              <Icon name="check" size={14} class="text-success" />
-            {/if}
+            {#if running}<Spinner size={12} color="var(--color-warning)" />{/if}
           </button>
         {/each}
       </div>

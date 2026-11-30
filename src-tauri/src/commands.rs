@@ -110,6 +110,12 @@ pub async fn list_image_ids(
 
 #[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
+    let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
+    // The common case: it is already on disk, no database or decoding needed.
+    if let Ok(bytes) = std::fs::read(&dest) {
+        return Ok(Response::new(bytes));
+    }
+
     let img = db::get_image(&state.db, id)
         .await
         .map_err(err)?
@@ -124,9 +130,9 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
         let source = state.source_dir().ok_or("No source folder selected")?;
         source.join(&img.source_path)
     };
-    let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     let size = state.thumbnail_size();
 
+    let _slot = state.thumb_slots.acquire().await.map_err(err)?;
     let bytes = tauri::async_runtime::spawn_blocking(move || {
         thumbnails::ensure_thumbnail(&src, &dest, size)
     })
@@ -471,24 +477,34 @@ pub async fn get_variant(
 
 #[tauri::command]
 pub async fn scan_duplicates(state: State<'_, AppState>) -> CmdResult<usize> {
+    use rayon::prelude::*;
+
     let source = state.source_dir().ok_or("No source folder selected")?;
     let pending = db::images_without_phash(&state.db).await.map_err(err)?;
     let mut done = 0;
-    for (id, rel) in pending {
-        let path = source.join(&rel);
-        let h = tauri::async_runtime::spawn_blocking(move || hash::phash(&path))
-            .await
-            .map_err(err)?;
-        if let Ok(ph) = h {
-            db::set_phash(&state.db, id, &ph).await.map_err(err)?;
-            done += 1;
-        }
+    // Hash on every core, a slice at a time so progress survives an interruption.
+    for chunk in pending.chunks(256) {
+        let (chunk, source) = (chunk.to_vec(), source.clone());
+        let hashes = tauri::async_runtime::spawn_blocking(move || {
+            chunk
+                .into_par_iter()
+                .filter_map(|(id, rel)| hash::phash(&source.join(rel)).ok().map(|h| (id, h)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(err)?;
+        db::set_phashes(&state.db, &hashes).await.map_err(err)?;
+        done += hashes.len();
     }
     Ok(done)
 }
 
 /// Group look-alikes. `rows` come best quality first, and so does each group.
 fn group_duplicates(rows: Vec<(i64, String)>, threshold: u32) -> Vec<(Vec<i64>, i64)> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, h)| hash::decode(&h).map(|h| (id, h)))
+        .collect();
     let mut used = vec![false; rows.len()];
     let mut groups = Vec::new();
     for i in 0..rows.len() {
@@ -501,12 +517,11 @@ fn group_duplicates(rows: Vec<(i64, String)>, threshold: u32) -> Vec<(Vec<i64>, 
             if used[j] {
                 continue;
             }
-            if let Some(d) = hash::distance(&rows[i].1, &rows[j].1) {
-                if d <= threshold {
-                    ids.push(rows[j].0);
-                    used[j] = true;
-                    max_dist = max_dist.max(d);
-                }
+            let d = rows[i].1.dist(&rows[j].1);
+            if d <= threshold {
+                ids.push(rows[j].0);
+                used[j] = true;
+                max_dist = max_dist.max(d);
             }
         }
         if ids.len() > 1 {
@@ -564,11 +579,19 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     thumbnail_size: u32,
 ) -> CmdResult<AppSettings> {
-    {
+    let size = thumbnail_size.clamp(100, 1000);
+    let changed = {
         let mut s = state.settings.lock().unwrap();
-        s.thumbnail_size = thumbnail_size.clamp(100, 1000);
+        let changed = s.thumbnail_size != size;
+        s.thumbnail_size = size;
+        changed
+    };
+    if changed {
+        // Cached thumbnails were made at the old size; let them regenerate.
+        let dir = state.thumbnails_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
     }
-    let size = state.thumbnail_size();
     db::set_setting(&state.db, "thumbnail_size", &size.to_string())
         .await
         .map_err(err)?;

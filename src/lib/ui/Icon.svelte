@@ -74,6 +74,7 @@
     arrowLeft: 'M19 12H5M12 19l-7-7 7-7',
     xCircle: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM15 9l-6 6M9 9l6 6',
     chevronDown: 'M6 9l6 6 6-6',
+    sort: 'M3 6h18M6 12h12M10 18h4',
     selectAll: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 12l3 3 5-6',
   }
 

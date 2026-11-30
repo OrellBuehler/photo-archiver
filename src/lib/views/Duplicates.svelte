@@ -104,7 +104,7 @@
     </div>
   </div>
 
-  <div class="min-h-0 flex-1 overflow-y-auto p-4">
+  <div data-thumb-root class="min-h-0 flex-1 overflow-y-auto p-4">
     {#if groups == null}
       <div class="flex h-full flex-col items-center justify-center gap-2 text-center">
         <div class="mb-1 grid h-14 w-14 place-items-center rounded-[12px] bg-brand-soft text-brand">

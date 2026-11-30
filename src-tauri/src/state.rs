@@ -22,6 +22,8 @@ pub struct AppState {
     pub current_task: Mutex<Option<i64>>,
     /// Images the running task still has to touch — off limits to manual edits.
     pub busy: Mutex<HashSet<i64>>,
+    /// Caps how many thumbnails are decoded at once: each one loads a full scan.
+    pub thumb_slots: tokio::sync::Semaphore,
 }
 
 impl AppState {

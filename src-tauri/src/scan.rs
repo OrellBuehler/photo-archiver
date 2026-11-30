@@ -1,7 +1,9 @@
-use std::path::{Component, Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::Result;
+use rayon::prelude::*;
 use regex::Regex;
 use sqlx::SqlitePool;
 use walkdir::WalkDir;
@@ -64,75 +66,84 @@ fn parse_month(s: &str) -> Option<i64> {
     Some(m)
 }
 
-fn collect_files(source_dir: &Path) -> Vec<ScannedFile> {
-    let mut out = Vec::new();
-    for entry in WalkDir::new(source_dir).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase());
-        if !ext.as_deref().map(is_image_ext).unwrap_or(false) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(source_dir) else {
-            continue;
-        };
-        let source_path = rel.to_string_lossy().replace('\\', "/");
-        let filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+/// Walk `source_dir` and describe every image that is new or whose size
+/// differs from `known` (source path → file size). Unchanged files are skipped
+/// without being opened, which keeps rescans of a big library quick.
+fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<ScannedFile> {
+    let candidates: Vec<(PathBuf, String, Option<i64>)> = WalkDir::new(source_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase());
+            if !ext.as_deref().map(is_image_ext).unwrap_or(false) {
+                return None;
+            }
+            let rel = path.strip_prefix(source_dir).ok()?;
+            let source_path = rel.to_string_lossy().replace('\\', "/");
+            let file_size = entry.metadata().ok().map(|m| m.len() as i64);
+            if file_size.is_some() && known.get(&source_path).copied() == file_size {
+                return None;
+            }
+            Some((path.to_path_buf(), source_path, file_size))
+        })
+        .collect();
 
-        let comps: Vec<String> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
-        let mut year = None;
-        let mut month = None;
-        if comps.len() >= 2 {
-            if let Ok(y) = comps[0].parse::<i64>() {
-                year = Some(y);
-                if comps.len() >= 3 {
-                    month = parse_month(&comps[1]);
+    // Reading the dimensions opens each file; do that on every core.
+    candidates
+        .into_par_iter()
+        .map(|(path, source_path, file_size)| {
+            let filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let comps: Vec<&str> = source_path.split('/').collect();
+            let mut year = None;
+            let mut month = None;
+            if comps.len() >= 2 {
+                if let Ok(y) = comps[0].parse::<i64>() {
+                    year = Some(y);
+                    if comps.len() >= 3 {
+                        month = parse_month(comps[1]);
+                    }
                 }
             }
-        }
 
-        let scan_id = scan_id_re().find(&filename).map(|m| m.as_str().to_string());
-        let title = title_re()
-            .captures(&filename)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_string());
+            let scan_id = scan_id_re().find(&filename).map(|m| m.as_str().to_string());
+            let title = title_re()
+                .captures(&filename)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            let (width, height) = match image::image_dimensions(&path) {
+                Ok((w, h)) => (Some(w as i64), Some(h as i64)),
+                Err(_) => (None, None),
+            };
 
-        let file_size = entry.metadata().ok().map(|m| m.len() as i64);
-        let (width, height) = match image::image_dimensions(path) {
-            Ok((w, h)) => (Some(w as i64), Some(h as i64)),
-            Err(_) => (None, None),
-        };
-
-        out.push(ScannedFile {
-            source_path,
-            filename,
-            scan_id,
-            file_size,
-            width,
-            height,
-            year,
-            month,
-            title,
-        });
-    }
-    out
+            ScannedFile {
+                source_path,
+                filename,
+                scan_id,
+                file_size,
+                width,
+                height,
+                year,
+                month,
+                title,
+            }
+        })
+        .collect()
 }
 
 /// Walk the source directory, extract metadata, and upsert every image.
 /// Returns the number of photos that were not in the library before.
 pub async fn scan_source(pool: &SqlitePool, source_dir: PathBuf) -> Result<usize> {
-    let files = tauri::async_runtime::spawn_blocking(move || collect_files(&source_dir)).await?;
+    let known: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT source_path, file_size FROM images WHERE file_size IS NOT NULL AND width IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let files =
+        tauri::async_runtime::spawn_blocking(move || collect_files(&source_dir, &known)).await?;
 
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images")
         .fetch_one(pool)
@@ -170,4 +181,48 @@ pub async fn scan_source(pool: &SqlitePool, source_dir: PathBuf) -> Result<usize
         .fetch_one(pool)
         .await?;
     Ok((after - before).max(0) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn rescan_only_reads_new_and_changed_files() {
+        let root = std::env::temp_dir().join(format!("pa_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("scans");
+        std::fs::create_dir_all(source.join("1978/Juni")).unwrap();
+        let save = |rel: &str, w: u32| {
+            crate::imaging::save_rgb(&RgbImage::from_pixel(w, 40, Rgb([90, 120, 150])), &source.join(rel)).unwrap()
+        };
+        save("1978/Juni/SCAN_0001_Oma.jpg", 60);
+        save("loose.jpg", 60);
+
+        tauri::async_runtime::block_on(async {
+            let pool = crate::db::init_pool(&root).await.unwrap();
+            assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 2);
+            let img = crate::db::get_image(&pool, 1).await.unwrap().unwrap();
+            let dated = if img.year.is_some() { img } else { crate::db::get_image(&pool, 2).await.unwrap().unwrap() };
+            assert_eq!((dated.year, dated.month, dated.title.as_deref()), (Some(1978), Some(6), Some("Oma")));
+            assert_eq!(dated.width, Some(60));
+
+            // Nothing changed: every file is skipped without being opened.
+            let known: HashMap<String, i64> =
+                sqlx::query_as("SELECT source_path, file_size FROM images").fetch_all(&pool).await.unwrap().into_iter().collect();
+            assert!(collect_files(&source, &known).is_empty());
+            assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 0);
+
+            // A replaced scan is re-read; a new one is added. Typed-in dates survive.
+            sqlx::query("UPDATE images SET year = 1980 WHERE id = ?").bind(dated.id).execute(&pool).await.unwrap();
+            save("1978/Juni/SCAN_0001_Oma.jpg", 200);
+            save("another.png", 30);
+            assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 1);
+            let again = crate::db::get_image(&pool, dated.id).await.unwrap().unwrap();
+            assert_eq!((again.width, again.year), (Some(200), Some(1980)));
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

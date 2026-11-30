@@ -28,6 +28,7 @@ export interface ImageFilters {
   step?: string | null
   folder?: string | null
   search?: string | null
+  sort?: string | null
   year_unknown: boolean
 }
 
@@ -94,7 +95,7 @@ export type ProgressEvent =
   | { type: 'image_started'; task_id: number; image_id: number }
   | { type: 'step_started'; task_id: number; image_id: number; step: string }
   | { type: 'step_completed'; task_id: number; image_id: number; step: string }
-  | { type: 'progress'; task_id: number; completed: number; failed: number; total: number }
+  | { type: 'progress'; task_id: number; image_id: number; completed: number; failed: number; total: number }
   | { type: 'image_failed'; task_id: number; image_id: number; error: string }
   | { type: 'task_completed'; task_id: number; status: string }
 
@@ -135,9 +136,9 @@ export interface PipelineStep {
 // these are the optional clean-up steps on that copy, in run order.
 export const PIPELINE_STEPS: PipelineStep[] = [
   { key: 'orient', label: 'Auto-rotate', hint: 'Apply the rotation the scanner recorded', icon: 'rotateSquare' },
-  { key: 'crop', label: 'Crop borders', hint: 'Trim blank scan margins', icon: 'crop' },
+  { key: 'crop', label: 'Crop borders', hint: 'Trim scan margins, level crooked prints', icon: 'crop' },
   { key: 'auto_orient', label: 'Smart orient', hint: 'Detect which way is up', icon: 'image', model: true, modelKey: 'resnet50' },
-  { key: 'deskew', label: 'Straighten', hint: 'Level tilted scans', icon: 'scanLine' },
+  { key: 'deskew', label: 'Straighten', hint: 'Level photos whose lines clearly lean', icon: 'scanLine' },
   { key: 'restore_color', label: 'Restore colour', hint: 'Fix fading and contrast', icon: 'palette' },
   { key: 'remove_dust', label: 'Remove dust', hint: 'Paint out specks and scratches', icon: 'sparkles' },
   { key: 'remove_lines', label: 'Remove scan lines', hint: 'Repair scanner streaks', icon: 'layers', model: true, modelKey: 'lama' },

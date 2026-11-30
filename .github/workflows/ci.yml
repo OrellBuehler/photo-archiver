@@ -4,9 +4,15 @@ name: ci
 # pushes to main, so a dependency update can't silently break the build.
 on:
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   push:
     branches:
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 # Cancel superseded runs on the same ref to save CI minutes.
 concurrency:
