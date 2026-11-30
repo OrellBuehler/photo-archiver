@@ -95,6 +95,9 @@ pub fn run() {
                 cancel: AtomicBool::new(false),
                 current_task: Mutex::new(None),
                 busy: Mutex::new(HashSet::new()),
+                thumb_slots: tokio::sync::Semaphore::new(
+                    std::thread::available_parallelism().map_or(2, |n| n.get()).min(8),
+                ),
             });
 
             Ok(())

@@ -1,6 +1,9 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
+use futures_util::stream::{self, StreamExt};
 use tauri::ipc::Channel;
 
 use crate::models::{ImageRecord, ProgressEvent};
@@ -251,6 +254,18 @@ async fn process_image(
     Ok(())
 }
 
+const ML_STEPS: &[&str] = &["auto_orient", "remove_lines", "restore_faces", "enhance"];
+
+/// How many photos to work on at once. Inference already uses every core and
+/// its tensors are large, so AI recipes stay nearly serial.
+fn worker_count(steps: &[String]) -> usize {
+    if steps.iter().any(|s| ML_STEPS.contains(&s.as_str())) {
+        return 2;
+    }
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    (cores / 2).clamp(1, 4)
+}
+
 /// Execute a task to completion, streaming progress over `channel`.
 pub async fn run(
     state: &AppState,
@@ -267,58 +282,76 @@ pub async fn run(
     let _ = std::fs::create_dir_all(&output_dir);
 
     let total = image_ids.len() as i64;
-    log::info!("task {task_id} starting: {total} image(s), steps {steps:?}, force {force}");
+    let workers = worker_count(&steps);
+    log::info!(
+        "task {task_id} starting: {total} image(s), steps {steps:?}, force {force}, {workers} at a time"
+    );
     state.set_busy(&image_ids);
     db::set_task_status(&state.db, task_id, "running", None).await?;
     let _ = channel.send(ProgressEvent::TaskStarted { task_id, total });
 
-    let mut completed = 0i64;
-    let mut failed = 0i64;
-    let mut cancelled = false;
+    let completed = AtomicI64::new(0);
+    let failed = AtomicI64::new(0);
+    let cancelled = AtomicBool::new(false);
+    // A bookkeeping (database) error stops the whole task, not just one photo.
+    let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let (steps, source_dir, output_dir) = (&steps, &source_dir, &output_dir);
+    let (completed_ref, failed_ref, cancelled_ref, fatal_ref) = (&completed, &failed, &cancelled, &fatal);
 
-    for img_id in image_ids {
-        if state.is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        let _ = channel.send(ProgressEvent::ImageStarted {
-            task_id,
-            image_id: img_id,
-        });
-        db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
-
-        match process_image(state, task_id, img_id, &steps, force, &source_dir, &output_dir, channel)
-            .await
-        {
-            Ok(()) => {
-                completed += 1;
-                db::set_task_item(&state.db, task_id, img_id, "completed", None, None).await?;
+    stream::iter(image_ids)
+        .for_each_concurrent(workers, |img_id| async move {
+            if state.is_cancelled() || fatal_ref.lock().unwrap().is_some() {
+                cancelled_ref.store(true, Ordering::SeqCst);
+                return;
             }
-            Err(e) => {
-                failed += 1;
-                let msg = e.to_string();
-                log::error!("task {task_id} image {img_id} failed: {msg}");
-                db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg)).await?;
-                db::set_image_failed(&state.db, img_id, &msg).await?;
-                let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
-                let _ = channel.send(ProgressEvent::ImageFailed {
+            let outcome: Result<()> = async {
+                let _ = channel.send(ProgressEvent::ImageStarted { task_id, image_id: img_id });
+                db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
+                match process_image(state, task_id, img_id, steps, force, source_dir, output_dir, channel)
+                    .await
+                {
+                    Ok(()) => {
+                        completed_ref.fetch_add(1, Ordering::SeqCst);
+                        db::set_task_item(&state.db, task_id, img_id, "completed", None, None).await?;
+                    }
+                    Err(e) => {
+                        failed_ref.fetch_add(1, Ordering::SeqCst);
+                        let msg = e.to_string();
+                        log::error!("task {task_id} image {img_id} failed: {msg}");
+                        db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg)).await?;
+                        db::set_image_failed(&state.db, img_id, &msg).await?;
+                        let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
+                        let _ = channel.send(ProgressEvent::ImageFailed {
+                            task_id,
+                            image_id: img_id,
+                            error: msg,
+                        });
+                    }
+                }
+                let (c, f) = (completed_ref.load(Ordering::SeqCst), failed_ref.load(Ordering::SeqCst));
+                db::update_task_counts(&state.db, task_id, c, f).await?;
+                let _ = channel.send(ProgressEvent::Progress {
                     task_id,
                     image_id: img_id,
-                    error: msg,
+                    completed: c,
+                    failed: f,
+                    total,
                 });
+                Ok(())
             }
-        }
-        state.release(img_id);
-        db::update_task_counts(&state.db, task_id, completed, failed).await?;
-        let _ = channel.send(ProgressEvent::Progress {
-            task_id,
-            completed,
-            failed,
-            total,
-        });
-    }
+            .await;
+            state.release(img_id);
+            if let Err(e) = outcome {
+                fatal_ref.lock().unwrap().get_or_insert(e);
+            }
+        })
+        .await;
 
-    let status = if cancelled { "cancelled" } else { "completed" };
+    if let Some(e) = fatal.into_inner().unwrap() {
+        return Err(e);
+    }
+    let (completed, failed) = (completed.into_inner(), failed.into_inner());
+    let status = if cancelled.into_inner() { "cancelled" } else { "completed" };
     log::info!("task {task_id} {status}: {completed} done, {failed} failed");
     db::set_task_status(&state.db, task_id, status, None).await?;
     let _ = channel.send(ProgressEvent::TaskCompleted {
@@ -333,14 +366,16 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     use image::{Rgb, RgbImage};
 
     use crate::state::Settings;
 
     async fn setup(root: &Path) -> AppState {
+        setup_n(root, 1).await
+    }
+
+    async fn setup_n(root: &Path, scans: usize) -> AppState {
         let (source, data) = (root.join("scans"), root.join("data"));
         std::fs::create_dir_all(&source).unwrap();
         std::fs::create_dir_all(data.join("thumbnails")).unwrap();
@@ -351,7 +386,9 @@ mod tests {
                 *p = Rgb([(x % 200) as u8, (y % 200) as u8, 90]);
             }
         }
-        crate::imaging::save_rgb(&img, &source.join("SCAN_0001.jpg")).unwrap();
+        for n in 1..=scans {
+            crate::imaging::save_rgb(&img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
+        }
         let db = db::init_pool(&data).await.unwrap();
         crate::scan::scan_source(&db, source.clone()).await.unwrap();
         AppState {
@@ -366,6 +403,7 @@ mod tests {
             cancel: AtomicBool::new(false),
             current_task: Mutex::new(None),
             busy: Mutex::new(HashSet::new()),
+            thumb_slots: tokio::sync::Semaphore::new(2),
         }
     }
 
@@ -376,6 +414,51 @@ mod tests {
         let channel = Channel::new(|_| Ok(()));
         run(state, task, vec![1], steps, force, &channel).await.unwrap();
         state.finish();
+    }
+
+    #[test]
+    fn a_batch_is_restored_in_parallel() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 9).await;
+            let ids: Vec<i64> = (1..=9).collect();
+            let steps: Vec<String> = ["organize", "crop", "restore_color"].iter().map(|s| s.to_string()).collect();
+            assert!(worker_count(&steps) >= 1);
+            assert_eq!(worker_count(&["enhance".to_string()]), 2);
+            let task = db::create_task(&state.db, "[]", 9).await.unwrap();
+            db::add_task_items(&state.db, task, &ids).await.unwrap();
+            let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let seen = events.clone();
+            let channel = Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    seen.lock().unwrap().push(json);
+                }
+                Ok(())
+            });
+            assert_eq!(run(&state, task, ids.clone(), steps, false, &channel).await.unwrap(), "completed");
+            state.finish();
+
+            let out = state.output_dir();
+            let mut paths = HashSet::new();
+            for img in db::fetch_images(&state.db, &ids).await.unwrap() {
+                assert_eq!(img.status, "restored");
+                assert_eq!(db::applied_steps(&state.db, img.id).await.unwrap(), ["crop", "restore_color"]);
+                let rel = img.organized_path.unwrap();
+                assert!(out.join(&rel).exists());
+                paths.insert(rel);
+            }
+            assert_eq!(paths.len(), 9);
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (9, 0));
+            // Every photo reports back once, and the last report says all nine.
+            let events = events.lock().unwrap();
+            let progress: Vec<_> = events.iter().filter(|e| e.contains("\"type\":\"progress\"")).collect();
+            assert_eq!(progress.len(), 9);
+            assert!(progress.last().unwrap().contains("\"completed\":9"));
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

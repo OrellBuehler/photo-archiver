@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use anyhow::Result;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
@@ -89,13 +91,25 @@ const MIGRATIONS: &[&str] = &[
        SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.seq > 0
          AND s.seq <= images.history_pos
          AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'orient', 'auto_orient'))",
+    "CREATE INDEX IF NOT EXISTS idx_images_status ON images(status)",
+    "CREATE INDEX IF NOT EXISTS idx_images_date ON images(year, month)",
+    "CREATE INDEX IF NOT EXISTS idx_images_folder ON images(folder)",
+    "CREATE INDEX IF NOT EXISTS idx_history_image ON image_history(image_id, step)",
+    "CREATE INDEX IF NOT EXISTS idx_task_items ON task_items(task_id, image_id)",
+    // A task still marked as running was cut off when the app closed.
+    "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
+       completed_at = datetime('now') WHERE status IN ('running', 'pending')",
 ];
 
 pub async fn init_pool(data_dir: &Path) -> Result<SqlitePool> {
     let db_path = data_dir.join("photo-archiver.db");
     let opts = SqliteConnectOptions::new()
         .filename(&db_path)
-        .create_if_missing(true);
+        .create_if_missing(true)
+        // WAL lets the grid keep reading while a restore writes.
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(15));
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
         .connect_with(opts)
@@ -156,6 +170,16 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     }
 }
 
+/// Listing order. Undated photos always come last.
+fn order_by(f: &ImageFilters) -> &'static str {
+    match f.sort.as_deref() {
+        Some("oldest") => " ORDER BY year IS NULL, year ASC, month IS NULL, month ASC, filename ASC",
+        Some("changed") => " ORDER BY updated_at DESC, id DESC",
+        Some("name") => " ORDER BY filename ASC, id ASC",
+        _ => " ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, filename ASC",
+    }
+}
+
 pub async fn list_images(
     pool: &SqlitePool,
     f: &ImageFilters,
@@ -169,7 +193,7 @@ pub async fn list_images(
     let offset = (page - 1).max(0) * per_page;
     let mut qb = QueryBuilder::new("SELECT * FROM images");
     apply_filters(&mut qb, f);
-    qb.push(" ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, filename ASC");
+    qb.push(order_by(f));
     qb.push(" LIMIT ").push_bind(per_page);
     qb.push(" OFFSET ").push_bind(offset);
     let images = qb.build_query_as::<ImageRecord>().fetch_all(pool).await?;
@@ -181,7 +205,7 @@ pub async fn list_images(
 pub async fn list_image_ids(pool: &SqlitePool, f: &ImageFilters) -> Result<Vec<i64>> {
     let mut qb = QueryBuilder::new("SELECT id FROM images");
     apply_filters(&mut qb, f);
-    qb.push(" ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, filename ASC");
+    qb.push(order_by(f));
     Ok(qb.build_query_scalar().fetch_all(pool).await?)
 }
 
@@ -286,7 +310,7 @@ pub async fn add_task_items(pool: &SqlitePool, task_id: i64, image_ids: &[i64]) 
 
 pub async fn list_tasks(pool: &SqlitePool) -> Result<Vec<TaskRecord>> {
     Ok(
-        sqlx::query_as::<_, TaskRecord>("SELECT * FROM tasks ORDER BY created_at DESC, id DESC")
+        sqlx::query_as::<_, TaskRecord>("SELECT * FROM tasks ORDER BY id DESC LIMIT 50")
             .fetch_all(pool)
             .await?,
     )
@@ -576,12 +600,16 @@ pub async fn images_without_phash(pool: &SqlitePool) -> Result<Vec<(i64, String)
     )
 }
 
-pub async fn set_phash(pool: &SqlitePool, id: i64, phash: &str) -> Result<()> {
-    sqlx::query("UPDATE images SET phash = ? WHERE id = ?")
-        .bind(phash)
-        .bind(id)
-        .execute(pool)
-        .await?;
+pub async fn set_phashes(pool: &SqlitePool, hashes: &[(i64, String)]) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for (id, phash) in hashes {
+        sqlx::query("UPDATE images SET phash = ? WHERE id = ?")
+            .bind(phash)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

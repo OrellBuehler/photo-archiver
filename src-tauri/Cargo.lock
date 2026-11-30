@@ -3542,6 +3542,7 @@ name = "photo-archiver"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "image",
  "image_hasher",
  "imageproc",
@@ -3550,6 +3551,7 @@ dependencies = [
  "log",
  "ndarray 0.17.2",
  "ort",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -3559,6 +3561,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-log",
  "tauri-plugin-opener",
+ "tokio",
  "ureq",
  "walkdir",
 ]

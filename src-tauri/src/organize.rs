@@ -1,9 +1,14 @@
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::Result;
 
 use crate::exif;
 use crate::imaging::{open_rgb, save_rgb};
+
+/// Photos are restored in parallel. Creating a folder for one while pruning the
+/// emptied folder of another must not interleave, so both take this lock.
+static TREE: Mutex<()> = Mutex::new(());
 
 /// Where a photo belongs in the output tree, relative to `output_dir`.
 ///
@@ -38,20 +43,26 @@ pub fn organize(
 ) -> Result<String> {
     let rel = rel_path(album, year, month, base_name);
     let dest = output_dir.join(&rel);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
 
     let is_jpeg = source_abs
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
         .unwrap_or(false);
-    if is_jpeg {
-        std::fs::copy(source_abs, &dest)?;
-    } else {
-        // Decode the foreign format and write an honest JPEG.
-        save_rgb(&open_rgb(source_abs)?, &dest)?;
+    // Decode a foreign format up front, so only the write happens under the lock.
+    let decoded = if is_jpeg { None } else { Some(open_rgb(source_abs)?) };
+    {
+        let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match &decoded {
+            // Write an honest JPEG rather than foreign bytes named `.jpg`.
+            Some(img) => save_rgb(img, &dest)?,
+            None => {
+                std::fs::copy(source_abs, &dest)?;
+            }
+        }
     }
 
     exif::write_provenance(&dest, source_rel, year, month);
@@ -78,6 +89,7 @@ fn sanitize_folder(name: &str) -> String {
 /// Move a file within the output tree, creating the destination folder and
 /// pruning the folders it leaves empty.
 pub fn move_file(output_dir: &Path, from_rel: &str, to_rel: &str) -> Result<()> {
+    let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
     let from = output_dir.join(from_rel);
     let to = output_dir.join(to_rel);
     if let Some(parent) = to.parent() {

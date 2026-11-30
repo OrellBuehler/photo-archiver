@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, GrayImage, Luma, Rgb, RgbImage};
+use rayon::prelude::*;
 use ort::execution_providers::{CPUExecutionProvider, ExecutionProviderDispatch};
 use ort::inputs;
 use ort::session::Session;
@@ -310,24 +311,30 @@ pub fn orient(path: &Path, model_dir: &Path) -> Result<bool> {
 fn detect_scan_lines(img: &RgbImage) -> GrayImage {
     let gray = image::imageops::grayscale(img);
     let (w, h) = gray.dimensions();
-    let half = 2i32; // window 5
+    let half = 2u32; // window 5
     let mut dev = vec![0f32; h as usize];
-    for y in half..(h as i32 - half) {
-        let mut acc = 0f64;
-        for x in 0..w {
-            let mut neigh: Vec<f32> = Vec::with_capacity(4);
-            for dy in -half..=half {
-                if dy == 0 {
-                    continue;
-                }
-                neigh.push(gray.get_pixel(x, (y + dy) as u32)[0] as f32);
-            }
-            neigh.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let median = (neigh[1] + neigh[2]) / 2.0;
-            acc += (gray.get_pixel(x, y as u32)[0] as f32 - median).abs() as f64;
-        }
-        dev[y as usize] = (acc / w as f64) as f32;
+    if h <= 2 * half {
+        return GrayImage::new(w, h);
     }
+    let raw = gray.as_raw();
+    let row = |y: u32| &raw[(y * w) as usize..((y + 1) * w) as usize];
+    dev.par_iter_mut().enumerate().for_each(|(y, d)| {
+        let y = y as u32;
+        if y < half || y >= h - half {
+            return;
+        }
+        let (cur, above, below) = (row(y), [row(y - 2), row(y - 1)], [row(y + 1), row(y + 2)]);
+        let mut acc = 0f64;
+        for x in 0..w as usize {
+            // Median of the four vertical neighbours = mean of the middle two.
+            let mut n = [above[0][x], above[1][x], below[0][x], below[1][x]];
+            n.sort_unstable();
+            let median = (n[1] as f32 + n[2] as f32) / 2.0;
+            acc += (cur[x] as f32 - median).abs() as f64;
+        }
+        *d = (acc / w as f64) as f32;
+    });
+    let half = half as i32;
     let inner: Vec<f32> = dev[half as usize..(h as usize - half as usize)].to_vec();
     let n = inner.len().max(1) as f32;
     let mean = inner.iter().sum::<f32>() / n;

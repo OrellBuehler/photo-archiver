@@ -35,6 +35,8 @@ pub struct ImageFilters {
     pub folder: Option<String>,
     pub search: Option<String>,
     pub year_unknown: bool,
+    /// `newest` (default), `oldest`, `changed` or `name`.
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,7 +165,7 @@ pub enum ProgressEvent {
     ImageStarted { task_id: i64, image_id: i64 },
     StepStarted { task_id: i64, image_id: i64, step: String },
     StepCompleted { task_id: i64, image_id: i64, step: String },
-    Progress { task_id: i64, completed: i64, failed: i64, total: i64 },
+    Progress { task_id: i64, image_id: i64, completed: i64, failed: i64, total: i64 },
     ImageFailed { task_id: i64, image_id: i64, error: String },
     TaskCompleted { task_id: i64, status: String },
 }
