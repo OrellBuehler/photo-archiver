@@ -4,8 +4,11 @@ use anyhow::Result;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage};
 use imageproc::distance_transform::Norm;
-use imageproc::geometric_transformations::{rotate_about_center, Border, Interpolation};
+use imageproc::geometric_transformations::{self as warp, rotate_about_center, Border, Interpolation};
+use imageproc::geometry::min_area_rect;
+use imageproc::point::Point;
 use imageproc::region_labelling::{connected_components, Connectivity};
+use rayon::prelude::*;
 
 const JPEG_QUALITY: u8 = 97;
 
@@ -106,10 +109,11 @@ pub fn crop(path: &Path) -> Result<()> {
     let mask = imageproc::morphology::open(&mask, Norm::LInf, 2);
     let mask = imageproc::morphology::close(&mask, Norm::LInf, 7);
 
-    // Crop to the single largest content region (the photo), ignoring stray blobs.
-    let Some((minx, miny, maxx, maxy)) = largest_component_bbox(&mask) else {
+    // Work with the single largest content region (the print), ignoring stray blobs.
+    let Some(blob) = largest_component(&mask) else {
         return Ok(());
     };
+    let (minx, miny, maxx, maxy) = blob.bbox;
 
     let m = 5i64;
     let x0 = (minx as i64 - m).max(0) as u32;
@@ -122,6 +126,31 @@ pub fn crop(path: &Path) -> Result<()> {
     let area_ratio = (cw as f64 * ch as f64) / (w as f64 * h as f64);
     if !(0.03..=0.985).contains(&area_ratio) {
         return Ok(());
+    }
+
+    // A print that lay crooked on the glass: turn it upright around its own
+    // centre and cut along its edges, instead of keeping a box with bed wedges.
+    if let Some(t) = print_tilt(&blob) {
+        let fill = if white_bg { 255 } else { 0 };
+        let upright = warp::rotate(
+            &img,
+            t.center,
+            -t.degrees.to_radians(),
+            Interpolation::Bilinear,
+            Border::Constant(Rgb([fill, fill, fill])),
+        );
+        // A hair inside the outline, so no sliver of the bed is left.
+        const INSET: f32 = 3.0;
+        let (hw, hh) = (t.width / 2.0 - INSET, t.height / 2.0 - INSET);
+        let rx0 = (t.center.0 - hw).ceil().max(0.0) as u32;
+        let ry0 = (t.center.1 - hh).ceil().max(0.0) as u32;
+        let rx1 = ((t.center.0 + hw).floor() as u32).min(w - 1);
+        let ry1 = ((t.center.1 + hh).floor() as u32).min(h - 1);
+        if rx1 > rx0 + 8 && ry1 > ry0 + 8 {
+            let cropped =
+                image::imageops::crop_imm(&upright, rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1).to_image();
+            return save_rgb(&cropped, path);
+        }
     }
 
     let cropped = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
@@ -146,9 +175,16 @@ fn border_median_luma(gray: &GrayImage) -> u8 {
     vals[vals.len() / 2]
 }
 
-/// Bounding box `(minx, miny, maxx, maxy)` of the largest 8-connected foreground
-/// component in `mask`, or `None` when the mask is empty.
-fn largest_component_bbox(mask: &GrayImage) -> Option<(u32, u32, u32, u32)> {
+/// The largest 8-connected foreground region of a mask.
+struct Blob {
+    /// `(minx, miny, maxx, maxy)`
+    bbox: (u32, u32, u32, u32),
+    area: u32,
+    /// Leftmost and rightmost pixel of every row: enough to trace its outline.
+    outline: Vec<Point<i32>>,
+}
+
+fn largest_component(mask: &GrayImage) -> Option<Blob> {
     let labels = connected_components(mask, Connectivity::Eight, Luma([0u8]));
     let max_label = labels.pixels().map(|p| p[0]).max().unwrap_or(0);
     if max_label == 0 {
@@ -162,20 +198,74 @@ fn largest_component_bbox(mask: &GrayImage) -> Option<(u32, u32, u32, u32)> {
 
     let (w, h) = mask.dimensions();
     let (mut minx, mut miny, mut maxx, mut maxy) = (w, h, 0u32, 0u32);
-    let mut any = false;
-    for (x, y, p) in labels.enumerate_pixels() {
-        if p[0] == best {
-            any = true;
-            minx = minx.min(x);
+    let mut outline = Vec::new();
+    for (y, row) in labels.rows().enumerate() {
+        let mut span: Option<(u32, u32)> = None;
+        for (x, p) in row.enumerate() {
+            if p[0] == best {
+                let x = x as u32;
+                span = Some(span.map_or((x, x), |(lo, _)| (lo, x)));
+            }
+        }
+        if let Some((lo, hi)) = span {
+            let y = y as u32;
+            minx = minx.min(lo);
+            maxx = maxx.max(hi);
             miny = miny.min(y);
-            maxx = maxx.max(x);
             maxy = maxy.max(y);
+            outline.push(Point::new(lo as i32, y as i32));
+            outline.push(Point::new(hi as i32, y as i32));
         }
     }
-    any.then_some((minx, miny, maxx, maxy))
+    (!outline.is_empty()).then_some(Blob {
+        bbox: (minx, miny, maxx, maxy),
+        area: sizes[best as usize],
+        outline,
+    })
+}
+
+/// How a rectangular print lies on the scanner bed.
+struct Tilt {
+    center: (f32, f32),
+    /// Clockwise, between −20° and 20°.
+    degrees: f32,
+    width: f32,
+    height: f32,
+}
+
+/// The tilt of the print, if its outline really is a crooked rectangle. Anything
+/// else (straight prints, torn or irregular shapes) is left to the plain crop.
+fn print_tilt(blob: &Blob) -> Option<Tilt> {
+    let [tl, tr, br, bl] = min_area_rect(&blob.outline);
+    let v = |a: Point<i32>, b: Point<i32>| ((b.x - a.x) as f32, (b.y - a.y) as f32);
+    let (top, side) = (v(tl, tr), v(tl, bl));
+    let (top_len, side_len) = (top.0.hypot(top.1), side.0.hypot(side.1));
+    if top_len < 16.0 || side_len < 16.0 {
+        return None;
+    }
+    // Fold the direction of one edge into (−45°, 45°]; a quarter turn swaps
+    // which edge is the width.
+    let angle = top.1.atan2(top.0).to_degrees();
+    let quarter = (angle / 90.0).round();
+    let degrees = angle - quarter * 90.0;
+    let (width, height) = if quarter as i32 % 2 == 0 { (top_len, side_len) } else { (side_len, top_len) };
+
+    let rectangular = blob.area as f32 / (width * height) >= 0.94;
+    if !rectangular || !(0.3..=20.0).contains(&degrees.abs()) {
+        return None;
+    }
+    Some(Tilt {
+        center: ((tl.x + tr.x + br.x + bl.x) as f32 / 4.0, (tl.y + tr.y + br.y + bl.y) as f32 / 4.0),
+        degrees,
+        width,
+        height,
+    })
 }
 
 // ─── Deskew via Hough lines ───────────────────────────────────────────────────
+
+const MIN_TILT_LINES: usize = 8;
+const TILT_AGREEMENT: f64 = 0.6;
 
 pub fn deskew(path: &Path) -> Result<()> {
     let img = open_rgb(path)?;
@@ -206,12 +296,16 @@ pub fn deskew(path: &Path) -> Result<()> {
             devs.push(d);
         }
     }
-    if devs.is_empty() {
+    // A tilt shows as many lines leaning the same way. A few lines, or lines
+    // pointing every which way, are just the picture — turning by their median
+    // would rotate (and crop) a photo that was straight all along.
+    if devs.len() < MIN_TILT_LINES {
         return Ok(());
     }
     devs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = devs[devs.len() / 2];
-    if median.abs() < 0.5 {
+    let agreeing = devs.iter().filter(|d| (**d - median).abs() <= 1.0).count();
+    if (agreeing as f64) < TILT_AGREEMENT * devs.len() as f64 || !(0.5..=10.0).contains(&median.abs()) {
         return Ok(());
     }
 
@@ -379,38 +473,39 @@ pub fn restore_color(path: &Path) -> Result<()> {
     let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     let n = wu * hu;
-
-    let mut l_ch = vec![0u8; n];
-    let mut a_ch = vec![0f32; n];
-    let mut b_ch = vec![0f32; n];
-    for (i, p) in img.pixels().enumerate() {
-        let (l, a, b) = rgb_to_lab(p[0], p[1], p[2]);
-        l_ch[i] = (l * 2.55).round().clamp(0.0, 255.0) as u8;
-        a_ch[i] = a;
-        b_ch[i] = b;
+    if n == 0 {
+        return Ok(());
     }
 
+    let lin = srgb_lut();
+    let lab: Vec<(u8, f32, f32)> = img
+        .as_raw()
+        .par_chunks_exact(3)
+        .map(|p| {
+            let (l, a, b) = rgb_to_lab(lin, p[0], p[1], p[2]);
+            ((l * 2.55).round().clamp(0.0, 255.0) as u8, a, b)
+        })
+        .collect();
+    let l_ch: Vec<u8> = lab.iter().map(|t| t.0).collect();
     let new_l = clahe(&l_ch, wu, hu, 8, 8, 2.0);
 
-    let a_mean: f32 = a_ch.iter().sum::<f32>() / n as f32;
-    let b_mean: f32 = b_ch.iter().sum::<f32>() / n as f32;
+    let (sum_a, sum_b) = lab
+        .par_iter()
+        .map(|t| (t.1 as f64, t.2 as f64))
+        .reduce(|| (0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1));
+    let (a_mean, b_mean) = ((sum_a / n as f64) as f32, (sum_b / n as f64) as f32);
     let shift_a = if a_mean.abs() >= 3.0 { a_mean } else { 0.0 };
     let shift_b = if b_mean.abs() >= 3.0 { b_mean } else { 0.0 };
 
-    let mut out = RgbImage::new(w, h);
-    for i in 0..n {
+    let mut out = vec![0u8; n * 3];
+    out.par_chunks_exact_mut(3).enumerate().for_each(|(i, px)| {
         let l = new_l[i] as f32 / 2.55;
-        let a = a_ch[i] - shift_a;
-        let b = b_ch[i] - shift_b;
-        let (r, g, bl) = lab_to_rgb(l, a, b);
+        let (r, g, bl) = lab_to_rgb(l, lab[i].1 - shift_a, lab[i].2 - shift_b);
         let (hh, ss, vv) = rgb_to_hsv(r, g, bl);
         let (r2, g2, b2) = hsv_to_rgb(hh, (ss * 1.15).min(1.0), vv);
-        out.put_pixel(
-            (i % wu) as u32,
-            (i / wu) as u32,
-            Rgb([to_u8(r2), to_u8(g2), to_u8(b2)]),
-        );
-    }
+        px.copy_from_slice(&[to_u8(r2), to_u8(g2), to_u8(b2)]);
+    });
+    let out = RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions");
     save_rgb(&out, path)
 }
 
@@ -472,8 +567,8 @@ fn clahe(l: &[u8], w: usize, h: usize, tiles_x: usize, tiles_y: usize, clip_limi
     let mut out = vec![0u8; w * h];
     let clamp_x = |t: i32| t.clamp(0, tiles_x as i32 - 1) as usize;
     let clamp_y = |t: i32| t.clamp(0, tiles_y as i32 - 1) as usize;
-    for y in 0..h {
-        for x in 0..w {
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
             let v = l[y * w + x] as usize;
             let fx = x as f32 / tw as f32 - 0.5;
             let fy = y as f32 / th as f32 - 0.5;
@@ -491,9 +586,9 @@ fn clahe(l: &[u8], w: usize, h: usize, tiles_x: usize, tiles_y: usize, clip_limi
             let m11 = maps[yb * tiles_x + xb][v] as f32;
             let top = m00 * (1.0 - dx) + m01 * dx;
             let bot = m10 * (1.0 - dx) + m11 * dx;
-            out[y * w + x] = (top * (1.0 - dy) + bot * dy).round().clamp(0.0, 255.0) as u8;
+            *px = (top * (1.0 - dy) + bot * dy).round().clamp(0.0, 255.0) as u8;
         }
-    }
+    });
     out
 }
 
@@ -519,10 +614,16 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-fn rgb_to_lab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rl = srgb_to_linear(r as f32 / 255.0);
-    let gl = srgb_to_linear(g as f32 / 255.0);
-    let bl = srgb_to_linear(b as f32 / 255.0);
+/// sRGB byte → linear light, tabulated: it is needed three times per pixel.
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
+
+fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rl = lin[r as usize];
+    let gl = lin[g as usize];
+    let bl = lin[b as usize];
     // sRGB -> XYZ (D65)
     let x = (rl * 0.4124 + gl * 0.3576 + bl * 0.1805) / 0.95047;
     let y = rl * 0.2126 + gl * 0.7152 + bl * 0.0722;
@@ -689,6 +790,81 @@ mod tests {
         // Tight around the ~150x120 photo (+margins), not stretched to the specks.
         assert!(out.width() > 130 && out.width() < 230, "width {}", out.width());
         assert!(out.height() > 100 && out.height() < 200, "height {}", out.height());
+    }
+
+    /// A print lying crooked on the bed comes out upright and edge to edge,
+    /// whichever way it was turned.
+    #[test]
+    fn crop_straightens_a_tilted_print() {
+        let dir = std::env::temp_dir().join("pa_imaging_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, degrees) in [4.0f32, -7.0, 1.2].into_iter().enumerate() {
+            let p = dir.join(format!("crop_tilted_{i}.jpg"));
+            let mut bed = RgbImage::from_pixel(600, 480, Rgb([252, 252, 250]));
+            // A 360x240 print: red left half, blue right half.
+            for y in 120..360 {
+                for x in 120..480 {
+                    bed.put_pixel(x, y, if x < 300 { Rgb([170, 60, 50]) } else { Rgb([50, 80, 160]) });
+                }
+            }
+            let bed = rotate_about_center(
+                &bed,
+                degrees.to_radians(),
+                Interpolation::Bilinear,
+                Border::Constant(Rgb([252, 252, 250])),
+            );
+            save_rgb(&bed, &p).unwrap();
+
+            crop(&p).unwrap();
+            let out = open_rgb(&p).unwrap();
+            let (w, h) = out.dimensions();
+            assert!((340..=362).contains(&w) && (220..=242).contains(&h), "{degrees}°: {w}x{h}");
+            // No bed left in any corner, and the halves are still side by side.
+            for (x, y) in [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)] {
+                let px = out.get_pixel(x, y);
+                assert!(px[1] < 140, "{degrees}°: bed showing at {x},{y}: {px:?}");
+                assert_eq!(px[0] > px[2], x < w / 2, "{degrees}°: halves swapped at {x},{y}");
+            }
+        }
+    }
+
+    fn draw_lines(img: &mut RgbImage, angles: &[f32]) {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        for (i, a) in angles.iter().enumerate() {
+            let y = h * (i as f32 + 1.0) / (angles.len() as f32 + 1.0);
+            let dy = a.to_radians().tan() * w / 2.0;
+            for t in -1..=1 {
+                imageproc::drawing::draw_line_segment_mut(
+                    img,
+                    (20.0, y - dy + t as f32),
+                    (w - 20.0, y + dy + t as f32),
+                    Rgb([30, 30, 30]),
+                );
+            }
+        }
+    }
+
+    /// Straighten turns a photo only when its lines agree on a tilt.
+    #[test]
+    fn deskew_needs_lines_that_agree() {
+        let dir = std::env::temp_dir().join("pa_imaging_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blank = || RgbImage::from_pixel(640, 480, Rgb([225, 220, 210]));
+
+        let tilted = dir.join("deskew_tilted.jpg");
+        let mut img = blank();
+        draw_lines(&mut img, &[3.0; 12]);
+        save_rgb(&img, &tilted).unwrap();
+        deskew(&tilted).unwrap();
+        let (w, h) = image::image_dimensions(&tilted).unwrap();
+        assert!(w < 640 && h < 480, "a clear 3° tilt is levelled: {w}x{h}");
+
+        let busy = dir.join("deskew_busy.jpg");
+        let mut img = blank();
+        draw_lines(&mut img, &[-11.0, 7.0, -4.0, 12.0, 2.0, -8.0, 9.0, -13.0, 5.0, -2.0, 13.0, -6.0]);
+        save_rgb(&img, &busy).unwrap();
+        deskew(&busy).unwrap();
+        assert_eq!(image::image_dimensions(&busy).unwrap(), (640, 480), "mixed directions are left alone");
     }
 
     /// Same idea on a dark scanner background: the black margin must be trimmed.
