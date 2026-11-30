@@ -350,7 +350,7 @@
     {/if}
   </div>
 
-  <div bind:this={stripEl} class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2">
+  <div bind:this={stripEl} data-thumb-root class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2">
     {#each store.images as img (img.id)}
       {@const active = img.id === store.focusedId}
       <button

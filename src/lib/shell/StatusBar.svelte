@@ -11,7 +11,12 @@
   const t = $derived(store.activeTask)
   const done = $derived(t ? t.completed + t.failed : 0)
   const pct = $derived(t && t.total ? (done / t.total) * 100 : 0)
-  const stepLabel = $derived(!t?.currentStep ? 'Starting' : t.currentStep === 'organize' ? 'Filing' : stepName(t.currentStep))
+  const stepLabel = $derived.by(() => {
+    const steps = [...store.runningSteps]
+    if (steps.length === 0) return 'Starting'
+    if (steps.length > 1) return 'Restoring'
+    return steps[0] === 'organize' ? 'Filing' : stepName(steps[0])
+  })
 
   let now = $state(Date.now())
   $effect(() => {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { store, type MenuItem } from '../store.svelte'
+  import { SORTS, store, type MenuItem } from '../store.svelte'
   import { STATUS, dateLabel, plural, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
@@ -37,6 +37,15 @@
     }
     items.push({ label: 'Remove from library', icon: 'trash', hint: 'Del', danger: true, separator: true, run: () => store.deleteTargets() })
     store.menu = { x: e.clientX, y: e.clientY, items }
+  }
+
+  function onSort(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    store.menu = {
+      x: r.left,
+      y: r.bottom + 4,
+      items: SORTS.map((o) => ({ label: o.label, checked: store.sort === o.key, run: () => store.setSort(o.key) })),
+    }
   }
 
   $effect(() => {
@@ -175,6 +184,9 @@
         <button class="btn-sm border-transparent bg-transparent @max-md:hidden" title="Select all (Ctrl+A)" onclick={() => store.selectAll()}>Select all</button>
       {/if}
       <div class="mx-1.5 h-4 w-px bg-line @max-xl:hidden"></div>
+      <button class="btn-sm border-transparent bg-transparent @max-lg:hidden" title="Change the order" aria-haspopup="menu" onclick={onSort}>
+        <Icon name="sort" size={14} />{SORTS.find((o) => o.key === store.sort)?.label}
+      </button>
       <button
         class="icon-btn @max-xl:hidden"
         class:icon-btn-active={store.gridFit}
@@ -207,7 +219,7 @@
     </div>
   </div>
 
-  <div bind:this={scroller} class="min-h-0 flex-1 overflow-y-auto" onwheel={onWheel}>
+  <div bind:this={scroller} data-thumb-root class="min-h-0 flex-1 overflow-y-auto" onwheel={onWheel}>
     {#if store.images.length === 0}
       <div class="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
         {#if store.loading}
@@ -234,7 +246,7 @@
         {/if}
       </div>
     {:else}
-      <div class="grid gap-x-2.5 gap-y-3 p-4" style="grid-template-columns: repeat(auto-fill, minmax({store.gridSize}px, 1fr));">
+      <div class="grid gap-2 p-3" style="grid-template-columns: repeat(auto-fill, minmax({store.gridSize}px, 1fr));">
         {#each store.images as image (image.id)}
           {@const selected = store.selected.has(image.id)}
           {@const focused = store.focusedId === image.id}
@@ -247,26 +259,14 @@
             onclick={(e) => onClick(e, image.id)}
             ondblclick={() => store.openLoupe(image.id)}
             oncontextmenu={(e) => onMenu(e, image)}
-            class="group flex scroll-my-3 flex-col gap-1 text-left outline-none"
+            class="tile group relative flex scroll-my-3 flex-col gap-1.5 rounded-[8px] p-1.5 text-left outline-none transition-colors duration-[110ms] {selected
+              ? 'bg-focus-soft'
+              : 'hover:bg-surface'}"
+            style="box-shadow: inset 0 0 0 {selected ? '2px var(--color-focus)' : focused ? '1.5px var(--border-strong)' : '1px transparent'};"
             title={image.title ?? image.filename}
           >
-            <span
-              class="relative block aspect-square w-full overflow-hidden rounded-[6px] transition-colors {store.gridFit
-                ? 'p-1 group-hover:bg-surface'
-                : 'bg-surface-2'}"
-            >
+            <span class="relative block aspect-square w-full overflow-hidden rounded-[5px] {store.gridFit ? '' : 'bg-surface-2'}">
               <Thumb id={image.id} alt={image.title ?? image.filename} fit={store.gridFit ? 'contain' : 'cover'} />
-
-              <span
-                class="pointer-events-none absolute inset-0 rounded-[6px] transition-shadow duration-[110ms] {selected ? 'bg-focus/10' : ''}"
-                style="box-shadow: {selected
-                  ? 'inset 0 0 0 2px var(--color-focus)'
-                  : focused
-                    ? 'inset 0 0 0 2px var(--border-strong)'
-                    : store.gridFit
-                      ? 'none'
-                      : 'inset 0 0 0 1px rgba(255,255,255,0.05)'};"
-              ></span>
 
               {#if store.processingIds.has(image.id)}
                 <span class="absolute inset-0 grid place-items-center" style="background: var(--bg-overlay);">
@@ -278,12 +278,12 @@
                 role="checkbox"
                 aria-checked={selected}
                 tabindex="-1"
-                class="absolute top-1.5 left-1.5 grid h-[18px] w-[18px] place-items-center rounded-full border-[1.5px] text-white transition-opacity duration-[110ms] {selected
+                class="absolute top-1 left-1 grid h-[18px] w-[18px] place-items-center rounded-full border-[1.5px] text-white transition-opacity duration-[110ms] {selected
                   ? 'opacity-100'
                   : 'opacity-0 group-hover:opacity-100'}"
                 style={selected
                   ? 'border-color: var(--color-focus); background: var(--color-focus);'
-                  : 'border-color: rgba(255,255,255,0.7); background: rgba(12,10,8,0.35);'}
+                  : 'border-color: rgba(255,255,255,0.7); background: rgba(12,10,8,0.45);'}
                 onclick={(e) => {
                   e.stopPropagation()
                   store.click(image.id, e.shiftKey ? 'range' : 'toggle')
@@ -294,16 +294,19 @@
                   <Icon name="check" size={11} stroke={3} />
                 {/if}
               </span>
-
             </span>
 
             <span class="flex w-full items-center gap-1.5 px-0.5 text-[11px] leading-4">
               {#if image.status === 'failed'}
                 <span class="shrink-0 text-danger" title={image.error ?? st?.hint}><Icon name="alertTriangle" size={12} stroke={2.2} /></span>
-              {:else if image.status !== 'new' && st}
-                <span class="h-1.5 w-1.5 shrink-0 rounded-full" style="background: {st.color};" title="{st.label} — {st.hint}"></span>
+              {:else if st}
+                <span
+                  class="h-[7px] w-[7px] shrink-0 rounded-full"
+                  style={image.status === 'new' ? 'box-shadow: inset 0 0 0 1.5px var(--color-ink-faint);' : `background: ${st.color};`}
+                  title="{st.label} — {st.hint}"
+                ></span>
               {/if}
-              <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink-dim' : 'text-ink-faint'}">
+              <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink' : 'text-ink-faint'}">
                 {image.title ?? image.scan_id ?? image.filename}
               </span>
               <span class="shrink-0 tabular-nums {date ? 'text-ink-dim' : 'text-warning/80'}">{date ?? 'no date'}</span>
@@ -324,3 +327,11 @@
     </div>
   {/if}
 </div>
+
+<style>
+  /* Skip layout and paint for tiles far outside the viewport. */
+  .tile {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
+  }
+</style>

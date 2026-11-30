@@ -19,9 +19,14 @@
     (f.year ?? null) === (p.year ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
     f.year_unknown === (p.year_unknown ?? false)
+
+  const total = $derived(store.libraryTotal)
+  const restored = $derived(store.statusCount('restored'))
+  const filed = $derived(store.statusCount('organized'))
+  const pct = $derived(total ? Math.round(((restored + filed) / total) * 100) : 0)
 </script>
 
-{#snippet item(label: string, count: number | null, place: Place, icon?: string, dot?: string, indent = false)}
+{#snippet item(label: string, count: number | null, place: Place, icon?: string, dot?: string, indent = false, todo = false)}
   {@const active = here(place)}
   <button
     type="button"
@@ -39,16 +44,22 @@
     {/if}
     <span class="min-w-0 flex-1 truncate">{label}</span>
     {#if count != null}
-      <span class="text-[11px] tabular-nums {active ? 'text-brand/80' : 'text-ink-faint'}">{count}</span>
+      <span
+        class="text-[11px] tabular-nums {todo && count > 0 && !active
+          ? 'rounded-full bg-brand-soft px-1.5 font-medium text-brand'
+          : active
+            ? 'text-brand/80'
+            : 'text-ink-faint'}">{count}</span
+      >
     {/if}
   </button>
 {/snippet}
 
-<aside class="flex h-full w-[224px] shrink-0 flex-col border-r border-line bg-surface">
+<aside class="flex h-full w-[clamp(184px,17vw,224px)] shrink-0 flex-col border-r border-line bg-surface">
   <nav class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2 py-3">
     <section class="flex flex-col gap-px">
       {@render item('All photos', store.libraryTotal, {}, 'image')}
-      {@render item('Inbox', store.statusCount('new'), { status: 'new' }, 'inbox')}
+      {@render item('Inbox', store.statusCount('new'), { status: 'new' }, 'inbox', undefined, false, true)}
       {#if store.undated > 0}
         {@render item('Needs a date', store.undated, { year_unknown: true }, 'calendarOff')}
       {/if}
@@ -83,6 +94,24 @@
       </section>
     {/if}
   </nav>
+
+  {#if total > 0}
+    <button
+      type="button"
+      class="group flex flex-col gap-1.5 border-t border-line px-4 py-2.5 text-left"
+      title="{restored} restored, {filed} filed, {total - restored - filed} still to do"
+      onclick={() => store.show()}
+    >
+      <span class="flex w-full items-baseline justify-between text-[11px]">
+        <span class="text-ink-dim group-hover:text-ink">Archived</span>
+        <span class="whitespace-nowrap text-ink-faint tabular-nums"><b class="font-medium text-ink">{restored + filed}</b> of {total} · {pct}%</span>
+      </span>
+      <span class="flex h-1 w-full gap-px overflow-hidden rounded-full bg-surface-2">
+        {#if restored}<span style="width: {(restored / total) * 100}%; background: {STATUS.restored.color};"></span>{/if}
+        {#if filed}<span style="width: {(filed / total) * 100}%; background: {STATUS.organized.color};"></span>{/if}
+      </span>
+    </button>
+  {/if}
 
   <div class="flex flex-col gap-px border-t border-line p-2">
     <button
