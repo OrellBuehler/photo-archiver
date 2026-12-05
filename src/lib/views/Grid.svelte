@@ -33,7 +33,8 @@
     )
     if (n === 1) items.push({ label: 'Show in folder', icon: 'external', separator: true, run: () => store.reveal(image.id) })
     if (n > 1 || image.organized_path) {
-      items.push({ label: 'Start over from the scan', icon: 'history', separator: n > 1, run: () => store.resetTargets() })
+      items.push({ label: 'Clear history…', icon: 'history', separator: n > 1, run: () => store.clearHistoryTargets() })
+      items.push({ label: 'Start over from the scan', icon: 'history', run: () => store.resetTargets() })
     }
     items.push({ label: 'Remove from library', icon: 'trash', hint: 'Del', danger: true, separator: true, run: () => store.deleteTargets() })
     store.menu = { x: e.clientX, y: e.clientY, items }

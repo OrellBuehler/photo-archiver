@@ -219,7 +219,8 @@ pub async fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<TaskOut>> {
 pub async fn image_timeline(state: State<'_, AppState>, id: i64) -> CmdResult<ImageTimeline> {
     let pos = db::get_history_pos(&state.db, id).await.map_err(err)?;
     let steps = db::list_snapshots(&state.db, id).await.map_err(err)?;
-    Ok(ImageTimeline { pos, steps })
+    let base_available = db::snapshot_path_at(&state.db, id, 0).await.map_err(err)?.is_some();
+    Ok(ImageTimeline { pos, steps, base_available })
 }
 
 // ─── Image mutations ──────────────────────────────────────────────────────────
@@ -386,6 +387,21 @@ pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResul
     let mut n = 0;
     for img in db::fetch_images(&state.db, &ids).await.map_err(err)? {
         pipeline::reset_image(state.inner(), &img).await.map_err(err)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Delete the stored earlier states of these photos to free space; each keeps
+/// its file as it is now.
+#[tauri::command]
+pub async fn clear_history(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    if ids.iter().any(|&id| state.is_busy(id)) {
+        return Err(BUSY.into());
+    }
+    let mut n = 0;
+    for id in ids {
+        snapshots::clear(state.inner(), id).await.map_err(err)?;
         n += 1;
     }
     Ok(n)

@@ -112,7 +112,7 @@
   }
 </script>
 
-<svelte:window onkeydown={onKey} onclick={releaseFocus} />
+<svelte:window onkeydown={onKey} onclick={releaseFocus} oncontextmenu={(e) => e.preventDefault()} />
 
 <Titlebar />
 

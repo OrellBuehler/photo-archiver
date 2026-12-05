@@ -21,6 +21,7 @@ import {
   setSourceFolder,
   startBatch,
   undoImage,
+  clearHistory,
   goToStep,
   getImage,
   updateImage,
@@ -589,6 +590,26 @@ class AppStore {
   }
 
   /// Throw away the archive copies and every edit; the photos are new again.
+  async clearHistoryTargets() {
+    const ids = this.targetIds
+    if (!ids.length) return
+    const ok = await this.confirm({
+      title: `Clear the history of ${plural(ids.length, 'photo')}?`,
+      message:
+        'The stored earlier states are deleted to free space, so these steps can no longer be undone. The photos stay exactly as they are now, and you can still start over from the scan.',
+      confirmLabel: 'Clear history',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      await clearHistory(ids)
+      this.thumbVersion++
+      this.toast(`History cleared for ${plural(ids.length, 'photo')}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
   async resetTargets() {
     const ids = this.targetIds
     if (!ids.length) return

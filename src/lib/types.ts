@@ -36,12 +36,14 @@ export interface TimelineStep {
   seq: number
   label: string
   created_at: string
+  available: boolean
 }
 
 /// A photo's undo stack; steps with `seq > pos` are currently undone.
 export interface ImageTimeline {
   pos: number
   steps: TimelineStep[]
+  base_available: boolean
 }
 
 export interface ImageListResponse {

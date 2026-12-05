@@ -48,6 +48,7 @@ export const setFolder = (ids: number[], folder: string | null) =>
 
 export const undoImage = (id: number) => invoke<Image>('undo_image', { id })
 export const goToStep = (id: number, seq: number) => invoke<Image>('go_to_step', { id, seq })
+export const clearHistory = (ids: number[]) => invoke<number>('clear_history', { ids })
 export const redoImage = (id: number) => invoke<Image>('redo_image', { id })
 export const resetImages = (ids: number[]) => invoke<number>('reset_images', { ids })
 
