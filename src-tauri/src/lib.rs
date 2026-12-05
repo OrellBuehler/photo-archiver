@@ -31,6 +31,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             use tauri_plugin_log::{Target, TargetKind};
             app.handle().plugin(
@@ -122,6 +124,9 @@ pub fn run() {
             commands::bulk_delete,
             commands::set_folder,
             commands::undo_image,
+            commands::clear_history,
+            commands::go_to_step,
+            commands::get_image,
             commands::redo_image,
             commands::reset_images,
             commands::get_variant,

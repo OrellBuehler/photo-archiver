@@ -2,6 +2,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import { onMount } from 'svelte'
   import { store } from '../store.svelte'
+  import { updater } from '../updater.svelte'
   import Icon from '../ui/Icon.svelte'
 
   const appWindow = getCurrentWindow()
@@ -89,6 +90,15 @@
         onclick={() => store.toggleInspector()}
       >
         <Icon name="panelRight" size={15} />
+      </button>
+    {/if}
+    {#if updater.phase === 'available' || updater.phase === 'ready'}
+      <button
+        class="mr-1 rounded-full bg-brand-soft px-2.5 py-0.5 text-[11px] font-medium text-brand hover:brightness-110"
+        title="Photo Archiver {updater.next?.version} is available"
+        onclick={() => (store.settingsOpen = true)}
+      >
+        {updater.phase === 'ready' ? 'Restart to update' : 'Update available'}
       </button>
     {/if}
     <button class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onclick={() => (store.shortcutsOpen = true)}>

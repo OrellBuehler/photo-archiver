@@ -44,7 +44,31 @@ pub async fn reset(state: &AppState, image_id: i64, organized_abs: &Path) -> Res
 pub async fn ensure_base(state: &AppState, image_id: i64, organized_abs: &Path) -> Result<()> {
     if db::max_snapshot_seq(&state.db, image_id).await? < 0 {
         reset(state, image_id, organized_abs).await?;
+        return Ok(());
     }
+    // After "clear history" the current state has no stored copy; store one so
+    // the step about to run can be undone.
+    let pos = db::get_history_pos(&state.db, image_id).await?;
+    if db::snapshot_path_at(&state.db, image_id, pos).await?.is_none() {
+        let rel = snap_rel(image_id, pos);
+        if copy_into(&state.output_dir(), &rel, organized_abs) {
+            db::set_snapshot_path(&state.db, image_id, pos, &rel).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete every stored state of an image, keeping only the file as it is now.
+/// The step labels stay so the photo keeps its status.
+pub async fn clear(state: &AppState, image_id: i64) -> Result<()> {
+    let output_dir = state.output_dir();
+    let pos = db::get_history_pos(&state.db, image_id).await?;
+    let mut paths = db::take_snapshots_after(&state.db, image_id, pos).await?;
+    paths.extend(db::clear_snapshot_paths(&state.db, image_id).await?);
+    for p in paths {
+        let _ = std::fs::remove_file(output_dir.join(p));
+    }
+    let _ = std::fs::remove_dir(output_dir.join(format!(".snapshots/{image_id}")));
     Ok(())
 }
 

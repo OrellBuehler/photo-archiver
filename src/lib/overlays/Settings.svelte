@@ -6,6 +6,7 @@
   import Spinner from '../ui/Spinner.svelte'
   import Progress from '../ui/Progress.svelte'
   import Modal from './Modal.svelte'
+  import { RELEASES_URL, updater } from '../updater.svelte'
 
   let thumbSize = $state(store.settings?.thumbnail_size ?? 400)
   let models = $state<ModelStatus[]>([])
@@ -140,6 +141,57 @@
       Models run on this computer and download the first time a step needs them.
       {#if dir}Stored in <code class="font-mono select-text">{dir}</code>.{/if}
     </p>
+
+    <h3 class="eyebrow mt-5">Updates</h3>
+    <div class="mt-2 rounded-[8px] border border-line bg-base px-3 py-2.5">
+      <div class="flex items-center gap-3">
+        <div class="min-w-0 flex-1">
+          <p class="text-xs text-ink">
+            {#if updater.phase === 'ready'}
+              Version {updater.next?.version} is installed
+            {:else if updater.next}
+              Version {updater.next.version} is available
+            {:else if updater.phase === 'current'}
+              You're on the latest version
+            {:else}
+              Photo Archiver
+            {/if}
+          </p>
+          <p class="text-[11px] text-ink-faint">
+            Current version {updater.version || '…'}
+            {#if updater.phase === 'ready'}· restart to start using the new one{/if}
+          </p>
+        </div>
+        {#if updater.phase === 'ready'}
+          <button class="btn-sm" onclick={() => updater.restart()}>Restart now</button>
+        {:else if updater.phase === 'downloading'}
+          <span class="flex items-center gap-2 text-[11px] text-ink-dim"><Spinner size={12} />Downloading…</span>
+        {:else if updater.next}
+          <button
+            class="btn-sm"
+            disabled={store.busy}
+            title={store.busy ? 'Wait for the running restore to finish' : 'Download and install'}
+            onclick={() => updater.install()}
+          >
+            <Icon name="download" size={13} />Install update
+          </button>
+        {:else}
+          <button class="btn-sm" disabled={updater.phase === 'checking'} onclick={() => updater.check()}>
+            {#if updater.phase === 'checking'}<Spinner size={12} />Checking…{:else}Check for updates{/if}
+          </button>
+        {/if}
+      </div>
+      {#if updater.phase === 'downloading'}
+        <div class="mt-2"><Progress value={updater.progress} height={3} /></div>
+        <p class="mt-1.5 text-[11px] text-ink-faint">The app may close when the download is done, to install it.</p>
+      {/if}
+      {#if updater.error}
+        <p class="mt-2 text-[11px] leading-snug text-danger select-text">{updater.error}</p>
+        <p class="mt-1 text-[11px] text-ink-faint">
+          You can also download it from <code class="font-mono select-text">{RELEASES_URL}</code>
+        </p>
+      {/if}
+    </div>
 
     <h3 class="eyebrow mt-5">Diagnostics</h3>
     <div class="mt-2 mb-4 flex items-center gap-3 rounded-[8px] border border-line bg-base px-3 py-2.5">

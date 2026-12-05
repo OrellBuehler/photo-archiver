@@ -44,6 +44,18 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/OrellBuehler/photo-archiver/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNGRTE5OTdCNjcwOEE5RkUKUldUK3FRaG5lNW5oUDMxazBaRjludmM2QTBKNHRHNXlwSEFSVUNQNmlMbjdsTldINzBicGQ2ck8K",
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }
