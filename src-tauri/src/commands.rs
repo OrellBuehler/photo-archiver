@@ -109,6 +109,11 @@ pub async fn list_image_ids(
 }
 
 #[tauri::command]
+pub async fn get_image(state: State<'_, AppState>, id: i64) -> CmdResult<Option<ImageRecord>> {
+    db::get_image(&state.db, id).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
@@ -388,7 +393,11 @@ pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResul
 
 // ─── Undo / redo (snapshot stack) ──────────────────────────────────────────────
 
-async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<ImageRecord> {
+async fn go_to_snapshot(
+    state: &AppState,
+    id: i64,
+    pick: impl FnOnce(i64) -> i64,
+) -> CmdResult<ImageRecord> {
     if state.is_busy(id) {
         return Err(BUSY.into());
     }
@@ -402,8 +411,8 @@ async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<Im
 
     let pos = db::get_history_pos(&state.db, id).await.map_err(err)?;
     let max = db::max_snapshot_seq(&state.db, id).await.map_err(err)?;
-    let target = if forward { pos + 1 } else { pos - 1 };
-    if target < 0 || target > max {
+    let target = pick(pos);
+    if target == pos || target < 0 || target > max {
         // Nothing to do — return the unchanged record.
         return Ok(img);
     }
@@ -415,7 +424,7 @@ async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<Im
                 .await
                 .map_err(err)?;
         }
-        db::add_history(&state.db, id, if forward { "redo" } else { "undo" })
+        db::add_history(&state.db, id, if target > pos { "redo" } else { "undo" })
             .await
             .map_err(err)?;
         after_edit(state, &img).await?;
@@ -429,12 +438,18 @@ async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<Im
 
 #[tauri::command]
 pub async fn undo_image(state: State<'_, AppState>, id: i64) -> CmdResult<ImageRecord> {
-    step_snapshot(state.inner(), id, false).await
+    go_to_snapshot(state.inner(), id, |pos| pos - 1).await
 }
 
 #[tauri::command]
 pub async fn redo_image(state: State<'_, AppState>, id: i64) -> CmdResult<ImageRecord> {
-    step_snapshot(state.inner(), id, true).await
+    go_to_snapshot(state.inner(), id, |pos| pos + 1).await
+}
+
+/// Jump straight to one state of a photo's history (0 is the filed copy).
+#[tauri::command]
+pub async fn go_to_step(state: State<'_, AppState>, id: i64, seq: i64) -> CmdResult<ImageRecord> {
+    go_to_snapshot(state.inner(), id, |_| seq).await
 }
 
 #[tauri::command]

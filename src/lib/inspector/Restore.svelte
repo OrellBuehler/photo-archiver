@@ -6,6 +6,7 @@
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
   import Progress from '../ui/Progress.svelte'
+  import History from './History.svelte'
 
   const KNOWN = new Set(PIPELINE_STEPS.map((s) => s.key))
 
@@ -30,6 +31,7 @@
   const targetCount = $derived(store.targetIds.length)
   const useView = $derived(scope === 'view' || targetCount === 0)
   const count = $derived(useView ? store.total : targetCount)
+  const single = $derived(!useView && targetCount === 1 ? (store.images.find((i) => i.id === store.targetIds[0]) ?? null) : null)
   const place = $derived(store.placeLabel + (store.filters.search ? ` matching “${store.filters.search}”` : ''))
 
   function toggle(key: string) {
@@ -214,6 +216,12 @@
         </span>
       </label>
     </section>
+
+    {#if single?.organized_path}
+      <section class="border-t border-line px-3 py-4">
+        <History image={single} />
+      </section>
+    {/if}
   </div>
 
   {#if pending}

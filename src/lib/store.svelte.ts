@@ -21,6 +21,8 @@ import {
   setSourceFolder,
   startBatch,
   undoImage,
+  goToStep,
+  getImage,
   updateImage,
   updateSettings,
 } from './api'
@@ -399,9 +401,19 @@ class AppStore {
       let images = list.images
       const present = new Set(images.map((i) => i.id))
       if (this.focusedId != null && !present.has(this.focusedId)) {
-        if (keep && keep.id === this.focusedId) {
+        // The large view stays on its photo, like a develop screen: a restore
+        // that moves it out of this list must not swap in its neighbour.
+        const pinned =
+          keep && keep.id === this.focusedId
+            ? keep
+            : this.view === 'loupe'
+              ? await getImage(this.focusedId).catch(() => null)
+              : null
+        if (this.focusedId == null || present.has(this.focusedId)) {
+          // Focus moved on while the photo was being looked up.
+        } else if (pinned && pinned.id === this.focusedId) {
           images = [...images]
-          images.splice(Math.min(Math.max(prevIdx, 0), images.length), 0, keep)
+          images.splice(Math.min(Math.max(prevIdx, 0), images.length), 0, pinned)
         } else if (this.view === 'loupe' && images.length) {
           this.focusedId = images[Math.min(Math.max(prevIdx, 0), images.length - 1)].id
           this.selected = new Set([this.focusedId])
@@ -682,9 +694,18 @@ class AppStore {
     }
   }
 
-  async undoRedo(id: number, redo: boolean) {
+  undoRedo(id: number, redo: boolean) {
+    return this.history(id, () => (redo ? redoImage(id) : undoImage(id)))
+  }
+
+  /// Jump to one state of a photo's history; 0 is the filed copy before any step.
+  goToStep(id: number, seq: number) {
+    return this.history(id, () => goToStep(id, seq))
+  }
+
+  private async history(id: number, change: () => Promise<unknown>) {
     try {
-      await (redo ? redoImage(id) : undoImage(id))
+      await change()
       invalidateThumb(id)
       this.thumbVersion++
       await this.refresh()

@@ -122,6 +122,8 @@ pub fn run() {
             commands::bulk_delete,
             commands::set_folder,
             commands::undo_image,
+            commands::go_to_step,
+            commands::get_image,
             commands::redo_image,
             commands::reset_images,
             commands::get_variant,
