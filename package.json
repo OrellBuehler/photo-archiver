@@ -15,7 +15,7 @@
     "@fontsource-variable/newsreader": "^5.3.0",
     "@sveltejs/vite-plugin-svelte": "^7.3.0",
     "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/cli": "^2.11.5",
+    "@tauri-apps/cli": "^2.13.0",
     "@tsconfig/svelte": "^5.0.8",
     "@types/node": "^26.6.2",
     "@typescript/native": "npm:typescript@~7",
@@ -27,7 +27,9 @@
     "vite": "^8.3.0"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.11.1",
-    "@tauri-apps/plugin-dialog": "^2.7.3"
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.7.3",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1"
   }
 }

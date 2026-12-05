@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { updater } from './lib/updater.svelte'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
   import { store } from './lib/store.svelte'
   import Titlebar from './lib/shell/Titlebar.svelte'
@@ -23,6 +24,7 @@
 
   onMount(() => {
     store.init()
+    updater.init()
 
     let unlistenDrop: (() => void) | undefined
     void getCurrentWebview()
