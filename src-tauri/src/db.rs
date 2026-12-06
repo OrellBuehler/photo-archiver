@@ -4,6 +4,7 @@ use anyhow::Result;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
+use crate::dates::{PhotoDate, Precision};
 use crate::models::{
     FilterCountItem, FilterCounts, ImageFilters, ImageRecord, TaskRecord, TimelineStep,
 };
@@ -82,6 +83,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE images ADD COLUMN folder TEXT",
     "ALTER TABLE images ADD COLUMN history_pos INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE images ADD COLUMN error TEXT",
+    // How sure the date is: exact, circa (around the year) or decade (year = its first).
+    "ALTER TABLE images ADD COLUMN date_precision TEXT NOT NULL DEFAULT 'exact'",
     // Statuses are now new → organized (filed) → restored, plus failed.
     "UPDATE images SET status = 'new' WHERE status = 'source'",
     "UPDATE images SET status = 'restored' WHERE status = 'enhanced'",
@@ -142,7 +145,13 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     if f.year_unknown {
         qb.push(" AND year IS NULL");
     } else if let Some(y) = f.year {
-        qb.push(" AND year = ").push_bind(y);
+        qb.push(" AND year = ")
+            .push_bind(y)
+            .push(" AND date_precision <> 'decade'");
+    } else if let Some(d) = f.decade {
+        qb.push(" AND year = ")
+            .push_bind(d)
+            .push(" AND date_precision = 'decade'");
     }
     if let Some(m) = f.month {
         qb.push(" AND month = ").push_bind(m);
@@ -183,15 +192,16 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     }
 }
 
-/// Listing order. Undated photos always come last.
+/// Listing order. Undated photos always come last, and a decade comes after
+/// the other photos of its first year.
 fn order_by(f: &ImageFilters) -> &'static str {
     match f.sort.as_deref() {
         Some("oldest") => {
-            " ORDER BY year IS NULL, year ASC, month IS NULL, month ASC, filename ASC"
+            " ORDER BY year IS NULL, year ASC, month IS NULL, month ASC, date_precision = 'decade', filename ASC"
         }
         Some("changed") => " ORDER BY updated_at DESC, id DESC",
         Some("name") => " ORDER BY filename ASC, id ASC",
-        _ => " ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, filename ASC",
+        _ => " ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, date_precision = 'decade', filename ASC",
     }
 }
 
@@ -233,15 +243,21 @@ pub async fn get_image(pool: &SqlitePool, id: i64) -> Result<Option<ImageRecord>
 }
 
 pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCounts> {
-    // Years: every distinct year across the library, plus an "unknown" bucket.
-    let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT year, COUNT(*) FROM images WHERE year IS NOT NULL GROUP BY year ORDER BY year DESC",
+    // Years: every distinct year across the library (a circa date counts for
+    // its year, a decade is its own `1970s` entry), plus an "unknown" bucket.
+    let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT year, date_precision = 'decade' AS decade, COUNT(*) FROM images
+         WHERE year IS NOT NULL GROUP BY year, decade ORDER BY year DESC, decade",
     )
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(y, c)| FilterCountItem {
-        value: y.to_string(),
+    .map(|(y, decade, c)| FilterCountItem {
+        value: if decade == 1 {
+            format!("{y}s")
+        } else {
+            y.to_string()
+        },
         count: c,
     })
     .collect();
@@ -539,53 +555,57 @@ pub async fn set_image_dimensions(pool: &SqlitePool, id: i64, w: i64, h: i64) ->
 pub async fn update_image_meta(
     pool: &SqlitePool,
     id: i64,
-    year: Option<i64>,
-    month: Option<i64>,
+    date: PhotoDate,
     title: Option<String>,
-    set_year: bool,
-    set_month: bool,
-    set_title: bool,
 ) -> Result<()> {
-    if !set_year && !set_month && !set_title {
-        return Ok(());
-    }
-    let mut qb = QueryBuilder::new("UPDATE images SET updated_at = datetime('now')");
-    if set_year {
-        qb.push(", year = ").push_bind(year);
-    }
-    if set_month {
-        qb.push(", month = ").push_bind(month);
-    }
-    if set_title {
-        qb.push(", title = ").push_bind(title);
-    }
-    qb.push(" WHERE id = ").push_bind(id);
-    qb.build().execute(pool).await?;
+    sqlx::query(
+        "UPDATE images SET year = ?, month = ?, date_precision = ?, title = ?,
+           updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(date.year)
+    .bind(date.month)
+    .bind(date.precision.as_str())
+    .bind(title)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
+/// Change only what is given. A `year` brings its `precision` along, and a
+/// circa or decade date has no month, so any month is cleared. A month on its
+/// own leaves the rough dates alone.
 pub async fn bulk_update_meta(
     pool: &SqlitePool,
     ids: &[i64],
     year: Option<i64>,
     month: Option<i64>,
+    precision: Precision,
     title: Option<String>,
-    set_year: bool,
-    set_month: bool,
-    set_title: bool,
 ) -> Result<u64> {
-    if ids.is_empty() || (!set_year && !set_month && !set_title) {
+    if ids.is_empty() || (year.is_none() && month.is_none() && title.is_none()) {
         return Ok(0);
     }
     let mut qb = QueryBuilder::new("UPDATE images SET updated_at = datetime('now')");
-    if set_year {
-        qb.push(", year = ").push_bind(year);
+    match (year, month) {
+        (Some(y), month) => {
+            qb.push(", year = ").push_bind(y);
+            qb.push(", date_precision = ").push_bind(precision.as_str());
+            if precision != Precision::Exact {
+                qb.push(", month = NULL");
+            } else if let Some(m) = month {
+                qb.push(", month = ").push_bind(m);
+            }
+        }
+        (None, Some(m)) => {
+            qb.push(", month = CASE WHEN date_precision = 'exact' THEN ")
+                .push_bind(m)
+                .push(" ELSE month END");
+        }
+        (None, None) => {}
     }
-    if set_month {
-        qb.push(", month = ").push_bind(month);
-    }
-    if set_title {
-        qb.push(", title = ").push_bind(title);
+    if let Some(t) = title {
+        qb.push(", title = ").push_bind(t);
     }
     qb.push(" WHERE id IN (");
     let mut sep = qb.separated(", ");
@@ -892,6 +912,277 @@ mod tests {
 
             clear_image_files(&pool, 1).await.unwrap();
             assert_eq!(status().await, "new");
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pa_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn add(
+        pool: &SqlitePool,
+        name: &str,
+        year: Option<i64>,
+        month: Option<i64>,
+        precision: Precision,
+    ) -> i64 {
+        sqlx::query(
+            "INSERT INTO images (source_path, filename, year, month, date_precision)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(name)
+        .bind(name)
+        .bind(year)
+        .bind(month)
+        .bind(precision.as_str())
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    async fn dates_of(pool: &SqlitePool, ids: &[i64]) -> Vec<(Option<i64>, Option<i64>, String)> {
+        let mut out = Vec::new();
+        for &id in ids {
+            let img = get_image(pool, id).await.unwrap().unwrap();
+            out.push((img.year, img.month, img.date_precision));
+        }
+        out
+    }
+
+    #[test]
+    fn an_older_database_gains_the_precision_column() {
+        let dir = scratch_dir("db_migrate");
+        tauri::async_runtime::block_on(async {
+            // A library as an earlier version left it: no `date_precision` yet.
+            let opts = SqliteConnectOptions::new()
+                .filename(dir.join("photo-archiver.db"))
+                .create_if_missing(true);
+            let old = SqlitePool::connect_with(opts).await.unwrap();
+            sqlx::query(SCHEMA).execute(&old).await.unwrap();
+            sqlx::query(
+                "INSERT INTO images (source_path, filename, year, month, title) VALUES
+                 ('1978/a.jpg', 'a.jpg', 1978, 6, 'Oma'), ('b.jpg', 'b.jpg', NULL, NULL, NULL)",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+            assert!(sqlx::query("SELECT date_precision FROM images")
+                .fetch_all(&old)
+                .await
+                .is_err());
+            old.close().await;
+
+            for _ in 0..2 {
+                let pool = init_pool(&dir).await.unwrap();
+                let rows: Vec<(i64, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+                    "SELECT id, year, month, date_precision FROM images ORDER BY id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    rows,
+                    [
+                        (1, Some(1978), Some(6), "exact".to_string()),
+                        (2, None, None, "exact".to_string()),
+                    ]
+                );
+                let a = get_image(&pool, 1).await.unwrap().unwrap();
+                assert_eq!(
+                    (a.title.as_deref(), a.date().precision),
+                    (Some("Oma"), Precision::Exact)
+                );
+                pool.close().await;
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rough_dates_sit_under_their_year_and_decade() {
+        let dir = scratch_dir("db_rough");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let (exact, circa, decade) = (Precision::Exact, Precision::Circa, Precision::Decade);
+            let jun75 = add(&pool, "a.jpg", Some(1975), Some(6), exact).await;
+            let y75 = add(&pool, "b.jpg", Some(1975), None, exact).await;
+            let c75 = add(&pool, "c.jpg", Some(1975), None, circa).await;
+            let d70 = add(&pool, "d.jpg", Some(1970), None, decade).await;
+            let d70b = add(&pool, "e.jpg", Some(1970), None, decade).await;
+            let y70 = add(&pool, "f.jpg", Some(1970), None, exact).await;
+            let y80 = add(&pool, "g.jpg", Some(1980), None, exact).await;
+            let none = add(&pool, "h.jpg", None, None, exact).await;
+
+            let ids = |f: ImageFilters| {
+                let pool = &pool;
+                async move {
+                    let mut ids = list_image_ids(pool, &f).await.unwrap();
+                    ids.sort();
+                    ids
+                }
+            };
+            // A circa date belongs to its year, a decade only to its own entry.
+            let in_year = |y| {
+                ids(ImageFilters {
+                    year: Some(y),
+                    ..Default::default()
+                })
+            };
+            assert_eq!(in_year(1975).await, [jun75, y75, c75]);
+            assert_eq!(in_year(1970).await, [y70]);
+            let in_decade = ids(ImageFilters {
+                decade: Some(1970),
+                ..Default::default()
+            });
+            assert_eq!(in_decade.await, [d70, d70b]);
+            // "Needs a date" holds only what has no year at all.
+            let undated = ids(ImageFilters {
+                year_unknown: true,
+                ..Default::default()
+            });
+            assert_eq!(undated.await, [none]);
+
+            let counts = image_stats(&pool, &ImageFilters::default()).await.unwrap();
+            let years: Vec<_> = counts
+                .years
+                .iter()
+                .map(|y| (y.value.as_str(), y.count))
+                .collect();
+            assert_eq!(
+                years,
+                [
+                    ("1980", 1),
+                    ("1975", 3),
+                    ("1970", 1),
+                    ("1970s", 2),
+                    ("unknown", 1)
+                ]
+            );
+            let in_1975 = ImageFilters {
+                year: Some(1975),
+                ..Default::default()
+            };
+            let months = image_stats(&pool, &in_1975).await.unwrap().months;
+            assert_eq!(
+                months
+                    .iter()
+                    .map(|m| (m.value.as_str(), m.count))
+                    .collect::<Vec<_>>(),
+                [("6", 1)]
+            );
+
+            // Newest first: months, then the year as a whole, circa among them, a decade last.
+            let all = ImageFilters::default();
+            assert_eq!(
+                list_image_ids(&pool, &all).await.unwrap(),
+                [y80, jun75, y75, c75, y70, d70, d70b, none]
+            );
+            let oldest = ImageFilters {
+                sort: Some("oldest".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                list_image_ids(&pool, &oldest).await.unwrap(),
+                [y70, d70, d70b, jun75, y75, c75, y80, none]
+            );
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editing_dates_keeps_rough_ones_consistent() {
+        let dir = scratch_dir("db_edit");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let x = add(&pool, "x.jpg", Some(1978), Some(6), Precision::Exact).await;
+            let y = add(&pool, "y.jpg", Some(1975), None, Precision::Circa).await;
+            let z = add(&pool, "z.jpg", Some(1970), None, Precision::Decade).await;
+            let all = [x, y, z];
+            let row = |y, m, p: &str| (Some(y), m, p.to_string());
+
+            // A month on its own only means something for an exact date.
+            bulk_update_meta(&pool, &all, None, Some(9), Precision::Exact, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                dates_of(&pool, &all).await,
+                [
+                    row(1978, Some(9), "exact"),
+                    row(1975, None, "circa"),
+                    row(1970, None, "decade")
+                ]
+            );
+
+            // A rough date replaces the month and the precision along with the year.
+            let n = bulk_update_meta(&pool, &all, Some(1960), Some(2), Precision::Decade, None)
+                .await
+                .unwrap();
+            assert_eq!(n, 3);
+            assert_eq!(
+                dates_of(&pool, &all).await,
+                vec![row(1960, None, "decade"); 3]
+            );
+
+            bulk_update_meta(&pool, &[x], Some(1990), Some(3), Precision::Exact, None)
+                .await
+                .unwrap();
+            bulk_update_meta(
+                &pool,
+                &[y],
+                Some(1991),
+                None,
+                Precision::Exact,
+                Some("Opa".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                dates_of(&pool, &all).await,
+                [
+                    row(1990, Some(3), "exact"),
+                    row(1991, None, "exact"),
+                    row(1960, None, "decade")
+                ]
+            );
+            assert_eq!(
+                get_image(&pool, y).await.unwrap().unwrap().title.as_deref(),
+                Some("Opa")
+            );
+
+            // A new year without a month leaves an exact date's month alone, as before.
+            bulk_update_meta(&pool, &[x], Some(1992), None, Precision::Exact, None)
+                .await
+                .unwrap();
+            assert_eq!(dates_of(&pool, &[x]).await, [row(1992, Some(3), "exact")]);
+
+            // Nothing to change, nothing touched.
+            assert_eq!(
+                bulk_update_meta(&pool, &all, None, None, Precision::Exact, None)
+                    .await
+                    .unwrap(),
+                0
+            );
+
+            // One photo at a time: everything is set, the precision included.
+            let rough = PhotoDate::new(Some(1975), Some(6), Precision::Circa);
+            update_image_meta(&pool, x, rough, Some("Strand".into()))
+                .await
+                .unwrap();
+            assert_eq!(dates_of(&pool, &[x]).await, [row(1975, None, "circa")]);
+            update_image_meta(&pool, x, PhotoDate::new(None, None, Precision::Exact), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                dates_of(&pool, &[x]).await,
+                [(None, None, "exact".to_string())]
+            );
             pool.close().await;
         });
         std::fs::remove_dir_all(&dir).unwrap();

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
+use crate::dates::{PhotoDate, Precision};
+
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ImageRecord {
     pub id: i64,
@@ -12,6 +14,8 @@ pub struct ImageRecord {
     pub height: Option<i64>,
     pub year: Option<i64>,
     pub month: Option<i64>,
+    /// `exact`, `circa` or `decade`; see `dates::Precision`.
+    pub date_precision: String,
     pub title: Option<String>,
     pub status: String,
     pub organized_path: Option<String>,
@@ -25,10 +29,23 @@ pub struct ImageRecord {
     pub updated_at: String,
 }
 
+impl ImageRecord {
+    pub fn date(&self) -> PhotoDate {
+        PhotoDate::new(
+            self.year,
+            self.month,
+            Precision::parse(&self.date_precision),
+        )
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct ImageFilters {
+    /// Photos dated to this year, exactly or circa.
     pub year: Option<i64>,
+    /// Photos dated to the decade starting this year.
+    pub decade: Option<i64>,
     pub month: Option<i64>,
     pub status: Option<String>,
     pub step: Option<String>,

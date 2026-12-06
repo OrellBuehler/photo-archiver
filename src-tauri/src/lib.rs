@@ -1,4 +1,5 @@
 mod commands;
+mod dates;
 mod db;
 mod exif;
 mod hash;

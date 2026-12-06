@@ -5,6 +5,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::dates::{PhotoDate, Precision};
 use crate::models::{
     AppSettings, DuplicateGroup, FilterCounts, ImageFilters, ImageListResponse, ImageRecord,
     ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, TaskOut,
@@ -337,9 +338,13 @@ pub async fn update_image(
     id: i64,
     year: Option<i64>,
     month: Option<i64>,
+    precision: Option<String>,
     title: Option<String>,
 ) -> CmdResult<ImageRecord> {
-    db::update_image_meta(&state.db, id, year, month, title, true, true, true)
+    let precision = precision
+        .as_deref()
+        .map_or(Precision::Exact, Precision::parse);
+    db::update_image_meta(&state.db, id, PhotoDate::new(year, month, precision), title)
         .await
         .map_err(err)?;
     refile_ids(state.inner(), &[id]).await?;
@@ -355,10 +360,14 @@ pub async fn bulk_update(
     ids: Vec<i64>,
     year: Option<i64>,
     month: Option<i64>,
+    precision: Option<String>,
     title: Option<String>,
 ) -> CmdResult<u64> {
-    let (sy, sm, st) = (year.is_some(), month.is_some(), title.is_some());
-    let n = db::bulk_update_meta(&state.db, &ids, year, month, title, sy, sm, st)
+    let precision = precision
+        .as_deref()
+        .map_or(Precision::Exact, Precision::parse);
+    let date = PhotoDate::new(year, month, precision);
+    let n = db::bulk_update_meta(&state.db, &ids, date.year, month, date.precision, title)
         .await
         .map_err(err)?;
     refile_ids(state.inner(), &ids).await?;

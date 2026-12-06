@@ -64,15 +64,14 @@ pub async fn do_organize(
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let (year, month) = (img.year, img.month);
+    let date = img.date();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
             &source_abs,
             &source_rel,
             &out_dir,
             album.as_deref(),
-            year,
-            month,
+            date,
             &bn,
         )
     })
@@ -99,7 +98,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
     else {
         return Ok(None);
     };
-    let new = organize::rel_path(img.folder.as_deref(), img.year, img.month, &base_name(img));
+    let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img));
     if new == old {
         return Ok(Some(old));
     }
@@ -117,12 +116,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
         None => None,
     };
     db::set_image_paths(&state.db, img.id, &new, enhanced.as_deref()).await?;
-    crate::exif::write_provenance(
-        &output_dir.join(&new),
-        &img.source_path,
-        img.year,
-        img.month,
-    );
+    crate::exif::write_provenance(&output_dir.join(&new), &img.source_path, img.date());
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -405,6 +399,7 @@ mod tests {
 
     use image::{Rgb, RgbImage};
 
+    use crate::dates::{PhotoDate, Precision};
     use crate::state::Settings;
 
     async fn setup(root: &Path) -> AppState {
@@ -545,7 +540,8 @@ mod tests {
             assert_eq!(db::list_snapshots(&state.db, 1).await.unwrap().len(), 1);
 
             // Dating the photo moves the cropped copy; no orphan stays behind.
-            db::update_image_meta(&state.db, 1, Some(1978), Some(6), None, true, true, false)
+            let exact = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, exact, None)
                 .await
                 .unwrap();
             refile(&state, &get().await).await.unwrap();
@@ -575,6 +571,72 @@ mod tests {
             let img = get().await;
             assert_eq!((img.status.as_str(), img.organized_path), ("new", None));
             assert!(!out.join(&rel).exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn changing_the_precision_moves_the_filed_copy() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_rough_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            restore(&state, &["organize"], false).await;
+
+            let date = |y, m, p| PhotoDate::new(Some(y), m, p);
+            let steps = [
+                (
+                    date(1975, None, Precision::Circa),
+                    "organized/1975/1975-ca_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, Some(6), Precision::Decade),
+                    "organized/1970s/1970s_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, None, Precision::Exact),
+                    "organized/1975/1975_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, Some(6), Precision::Exact),
+                    "organized/1975/1975-06_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, None, Precision::Circa),
+                    "organized/1975/1975-ca_SCAN_0001_1.jpg",
+                ),
+            ];
+            let mut previous = "organized/unsorted/SCAN_0001_1.jpg".to_string();
+            for (date, want) in steps {
+                db::update_image_meta(&state.db, 1, date, None)
+                    .await
+                    .unwrap();
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(refile(&state, &img).await.unwrap().as_deref(), Some(want));
+                assert_eq!(img.date(), date);
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(img.organized_path.as_deref(), Some(want));
+                assert!(out.join(want).exists());
+                assert!(!out.join(&previous).exists(), "{previous} was left behind");
+                previous = want.to_string();
+            }
+
+            // The copy says what the date really is, and the old folders are gone.
+            let file = std::fs::File::open(out.join(&previous)).unwrap();
+            let exif = ::exif::Reader::new()
+                .read_from_container(&mut std::io::BufReader::new(file))
+                .unwrap();
+            let note = exif
+                .get_field(::exif::Tag::ImageDescription, ::exif::In::PRIMARY)
+                .unwrap();
+            assert!(note
+                .display_value()
+                .to_string()
+                .contains("date: circa 1975"));
+            assert!(!out.join("organized/1970s").exists());
+            assert!(!out.join("organized/unsorted").exists());
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
