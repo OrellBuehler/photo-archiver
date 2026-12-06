@@ -170,6 +170,15 @@
     resetZoom()
   })
 
+  // Moving on to another photo, say by saving a date, ends a crop that was not applied.
+  let croppedId: number | null = null
+  $effect(() => {
+    if (!store.cropping) return void (croppedId = null)
+    const id = store.focusedId
+    if (croppedId == null) croppedId = id
+    else if (id !== croppedId) store.cropping = false
+  })
+
   // Leaving the large view ends a crop that was not applied.
   $effect(() => () => {
     store.cropping = false

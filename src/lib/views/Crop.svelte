@@ -309,7 +309,7 @@
       <span class="eyebrow">Straighten</span>
       <input
         type="range"
-        class="w-40 accent-[var(--color-brand)]"
+        class="w-32 accent-[var(--color-brand)]"
         min={-MAX_ANGLE}
         max={MAX_ANGLE}
         step="0.1"
@@ -339,7 +339,7 @@
     <div class="h-4 w-px bg-line"></div>
     <div class="flex items-center gap-1.5">
       <span class="eyebrow">Shape</span>
-      <select class="input w-[88px]" value={shape} disabled={!nat || saving} aria-label="Shape of the crop" onchange={(e) => pickShape(e.currentTarget.value)}>
+      <select class="input w-[84px]" value={shape} disabled={!nat || saving} aria-label="Shape of the crop" onchange={(e) => pickShape(e.currentTarget.value)}>
         {#each SHAPES as s (s.key)}<option value={s.key}>{s.label}</option>{/each}
       </select>
       <button
