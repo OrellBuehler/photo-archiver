@@ -23,6 +23,7 @@ use ort::value::Tensor;
 use rayon::prelude::*;
 use tauri::ipc::Channel;
 
+use crate::colorize;
 use crate::imaging::{open_rgb, save_rgb};
 use crate::models::{ModelEvent, ModelStatus};
 
@@ -73,8 +74,18 @@ pub const GFPGAN: Model = Model {
     approx_mb: 333,
 };
 
+// DeOldify "artistic" (MIT), converted to ONNX by FaceFusion, who publish it on
+// GitHub and on Hugging Face as the same file.
+pub const DEOLDIFY: Model = Model {
+    key: "deoldify",
+    file: "deoldify.onnx",
+    url: "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/deoldify_artistic.onnx",
+    label: "Colourize (DeOldify)",
+    approx_mb: 243,
+};
+
 /// Every model the pipeline can download, in UI display order.
-pub const MODELS: &[&Model] = &[&RESNET, &LAMA, &SCRFD, &GFPGAN, &ESRGAN];
+pub const MODELS: &[&Model] = &[&RESNET, &LAMA, &SCRFD, &GFPGAN, &DEOLDIFY, &ESRGAN];
 
 static SESSIONS: OnceLock<Mutex<HashMap<&'static str, Session>>> = OnceLock::new();
 // Serialises downloads so two callers never race on the same `.part` file.
@@ -674,4 +685,145 @@ pub fn restore_faces(path: &Path, model_dir: &Path) -> Result<bool> {
     }
     save_rgb(&img, path)?;
     Ok(true)
+}
+
+// ─── Colourization (DeOldify) ──────────────────────────────────────────────────
+
+/// Long side of the copy DeOldify is given. It was trained on small pictures and
+/// colours them best near this size; the colours are spread over the full size.
+const COLORIZE_SIDE: u32 = 512;
+
+/// Paint a black-and-white photo in place. The network sees a small grey copy; its
+/// colours are laid over the photo's own lightness, so nothing of the scan's
+/// detail is lost. With `only_bw`, a photo that is in colour already is left
+/// alone and `false` is returned.
+pub fn colorize(path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
+    let img = open_rgb(path)?;
+    if only_bw && !colorize::is_black_and_white(&img) {
+        return Ok(false);
+    }
+    let (mw, mh) = colorize::model_size(img.width(), img.height(), COLORIZE_SIDE);
+    let input = colorize::model_input(&img, mw, mh);
+    let painted = with_session(&DEOLDIFY, model_dir, |s| {
+        let t = Tensor::from_array((vec![1i64, 3, mh as i64, mw as i64], input))?;
+        let outputs = s.run(inputs![t])?;
+        let (shape, vals) = outputs[0].try_extract_tensor::<f32>()?;
+        if shape.len() != 4 || shape[1] != 3 || shape[2] != mh as i64 || shape[3] != mw as i64 {
+            return Err(anyhow!(
+                "the colourizer returned an unexpected shape {shape:?}"
+            ));
+        }
+        Ok(vals.to_vec())
+    })?;
+    let (a, b) = colorize::chroma_of(&painted, mw, mh);
+    save_rgb(&colorize::merge(&img, &a, &b, mw, mh), path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imaging::{rgb_to_lab, srgb_lut};
+
+    /// The tests that run a real model are ignored, so that CI does not download
+    /// it. To run them: `PHOTO_ARCHIVER_MODEL_DIR=<a folder that holds
+    /// deoldify.onnx> cargo test -- --ignored`; the folder may be empty, then the
+    /// model is downloaded into it.
+    fn model_dir() -> PathBuf {
+        std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR")
+            .map(PathBuf::from)
+            .expect("set PHOTO_ARCHIVER_MODEL_DIR to the folder with deoldify.onnx")
+    }
+
+    fn lab_of(img: &RgbImage) -> Vec<(f32, f32, f32)> {
+        let lin = srgb_lut();
+        img.pixels()
+            .map(|p| rgb_to_lab(lin, p[0], p[1], p[2]))
+            .collect()
+    }
+
+    /// The mean and the largest change of lightness between two pictures, and the
+    /// mean chroma of the second.
+    fn compare(before: &RgbImage, after: &RgbImage) -> (f32, f32, f32) {
+        assert_eq!(before.dimensions(), after.dimensions());
+        let (x, y) = (lab_of(before), lab_of(after));
+        let moved: Vec<f32> = x.iter().zip(&y).map(|(p, q)| (p.0 - q.0).abs()).collect();
+        let n = moved.len() as f32;
+        (
+            moved.iter().sum::<f32>() / n,
+            moved.iter().cloned().fold(0.0, f32::max),
+            y.iter().map(|p| p.1.hypot(p.2)).sum::<f32>() / n,
+        )
+    }
+
+    fn sample() -> RgbImage {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/assets/after-3.webp");
+        open_rgb(&path).unwrap()
+    }
+
+    #[test]
+    #[ignore = "runs the real DeOldify model (255 MB), see model_dir"]
+    fn the_real_model_colours_a_photo_and_keeps_every_bit_of_its_lightness() {
+        let dir = std::env::temp_dir().join(format!("pa_colorize_real_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let models = model_dir();
+
+        // A public-domain print (Library of Congress), as plain grey and at 2000 px.
+        let grey = image::DynamicImage::ImageRgb8(sample())
+            .grayscale()
+            .into_rgb8();
+        let (w, h) = grey.dimensions();
+        let big = image::imageops::resize(&grey, 2000, 2000 * h / w, FilterType::Lanczos3);
+        for (name, photo) in [("small", grey.clone()), ("big", big)] {
+            let path = dir.join(format!("{name}.png"));
+            save_rgb(&photo, &path).unwrap();
+            let started = std::time::Instant::now();
+            assert!(colorize(&path, &models, true).unwrap());
+            println!("{name} {:?}: {:?}", photo.dimensions(), started.elapsed());
+
+            let done = open_rgb(&path).unwrap();
+            let (mean, worst, chroma) = compare(&photo, &done);
+            println!("{name}: lightness moved {mean:.3} on average, {worst:.2} at most; chroma {chroma:.1}");
+            assert!(
+                mean < 0.2 && worst < 1.0,
+                "lightness moved {mean} / {worst}"
+            );
+            assert!(chroma > 5.0, "mean chroma {chroma}");
+        }
+
+        // Skin is warm. Red and blue swapped, or a/b in the wrong order, is not.
+        let done = open_rgb(&dir.join("small.png")).unwrap();
+        let (mut a, mut b, mut n) = (0.0, 0.0, 0.0);
+        for y in 190..300 {
+            for x in 360..500 {
+                let p = done.get_pixel(x, y);
+                let (_, pa, pb) = rgb_to_lab(srgb_lut(), p[0], p[1], p[2]);
+                (a, b, n) = (a + pa, b + pb, n + 1.0);
+            }
+        }
+        println!("face: a {:.1} b {:.1}", a / n, b / n);
+        assert!(
+            a / n > 3.0 && b / n > 3.0,
+            "the face is not warm: a {} b {}",
+            a / n,
+            b / n
+        );
+
+        // A photo in colour is left alone in a batch, and painted when asked for.
+        let colour = dir.join("colour.png");
+        save_rgb(&sample_in_colour(), &colour).unwrap();
+        let bytes = std::fs::read(&colour).unwrap();
+        assert!(!colorize(&colour, &models, true).unwrap());
+        assert_eq!(std::fs::read(&colour).unwrap(), bytes);
+        assert!(colorize(&colour, &models, false).unwrap());
+        assert_ne!(std::fs::read(&colour).unwrap(), bytes);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sample_in_colour() -> RgbImage {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/assets/after-2.webp");
+        open_rgb(&path).unwrap()
+    }
 }
