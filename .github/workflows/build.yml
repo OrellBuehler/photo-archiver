@@ -1,20 +1,26 @@
 name: build
 
-# Publishing a GitHub release builds the installers for all three platforms and
-# uploads them to that release. Manual runs (workflow_dispatch) just build and
-# upload the installers as workflow artifacts, without touching any release.
+# Publishing a GitHub release builds, signs and uploads the installers for all
+# three platforms to that release. Manual runs (workflow_dispatch) build
+# unsigned installers and keep them as workflow artifacts: they run without
+# secrets or write access and never touch a release.
 on:
   workflow_dispatch:
   release:
     types:
       - published
 
-# Needed to upload the built installers to the release.
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build:
+  release:
+    if: github.event_name == 'release'
+    # The signing key is an environment secret, so only this job can read it.
+    environment: release
+    permissions:
+      # Needed to upload the built installers to the release.
+      contents: write
+
     strategy:
       fail-fast: false
       matrix:
@@ -24,9 +30,74 @@ jobs:
           - platform: macos-latest
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf \
+            build-essential \
+            pkg-config \
+            wget
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      # No build cache in this job: a poisoned cache entry would end up in a
+      # signed release.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the app
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signs the update packages; the app only installs updates signed
+          # with this key (public half in tauri.conf.json).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        with:
+          # Uploads the installers to the release that triggered this run.
+          releaseId: ${{ github.event.release.id }}
+          # Everything after -- is passed on to cargo.
+          args: -- --locked
+
+  manual:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+          - platform: ubuntu-22.04
+          - platform: macos-latest
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -55,20 +126,16 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install frontend dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Build the app
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Signs the update packages; the app only installs updates signed
-          # with this key (public half in tauri.conf.json).
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         with:
-          # On a release event this uploads the installers to that release;
-          # on manual runs releaseId is empty, so it only builds.
-          releaseId: ${{ github.event.release.id }}
+          # There is no signing key here and tauri build fails when updater
+          # artifacts are enabled without one, so the override turns them off.
+          # Without a releaseId the action only builds. Everything after -- is
+          # passed on to cargo.
+          args: --config src-tauri/tauri.unsigned.conf.json -- --locked
 
       - name: Upload installers as artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
