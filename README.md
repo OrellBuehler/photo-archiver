@@ -58,7 +58,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 - **Inbox → date → restore → archive.** The sidebar shows what is left: *Inbox*, *Needs a date*, *Failed*.
 - **Fast dating:** <kbd>D</kbd> jumps to the year, <kbd>Enter</kbd> saves and moves to the next photo,
   <kbd>.</kbd> repeats the last date.
-- **Rough dates:** not sure of the year? Type `~1975` (or `c1975`, `ca 1975`, `1975?`) for *around 1975*,
+- **Rough dates:** not sure of the year? Type `ca 1975` (or `c1975`, `~1975`, `1975?`) for *around 1975*,
   or `1970s` (or `197x`) for a whole decade. The *Exact / Circa / Decade* switch next to the year field does
   the same without the keyboard, and <kbd>.</kbd> and batch editing keep it. They read `c. 1975` and `1970s`
   everywhere, a decade has its own entry in the sidebar, and neither counts as *Needs a date*.

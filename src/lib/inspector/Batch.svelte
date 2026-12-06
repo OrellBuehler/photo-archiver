@@ -89,7 +89,7 @@
     </div>
     <PrecisionPick value={form.precision} onpick={(p) => pickPrecision(form, p)} />
     {#if !yearValid}
-      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ~1975 or 1970s.</p>
+      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ca 1975 or 1970s.</p>
     {/if}
     <input class="input" bind:value={form.title} placeholder="Title" onkeydown={(e) => e.key === 'Enter' && apply()} />
     <input

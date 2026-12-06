@@ -28,8 +28,8 @@
         [['D'], 'Type the date'],
         [['Enter'], 'Save and go to the next photo'],
         [['.'], 'Same date as the last photo'],
-        [['~1975'], 'Around a year: c1975, ca 1975, 1975?'],
-        [['1970s'], 'A whole decade: 197x'],
+        [['ca 1975'], 'Around a year: also c1975, ~1975, 1975?'],
+        [['1970s'], 'A whole decade: also 197x'],
       ],
     },
     {

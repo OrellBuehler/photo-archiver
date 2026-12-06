@@ -202,7 +202,7 @@
     </div>
     <PrecisionPick value={form.precision} onpick={pick} />
     {#if !yearValid}
-      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ~1975 or 1970s.</p>
+      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ca 1975 or 1970s.</p>
     {/if}
     <label class="flex flex-col gap-1">
       <span class="eyebrow">Title</span>
@@ -239,7 +239,7 @@
     {/if}
     <p class="text-[11px] leading-snug text-ink-faint">
       <span class="kbd">Enter</span> saves and moves to the next photo. Not sure of the year? Type
-      <span class="kbd">~1975</span> or <span class="kbd">1970s</span>.
+      <span class="kbd">ca 1975</span> or <span class="kbd">1970s</span>.
     </p>
   </section>
 
