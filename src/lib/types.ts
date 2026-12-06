@@ -22,6 +22,14 @@ export interface Image {
   error: string | null
   created_at: string
   updated_at: string
+  /// The scan this photo was cut from, when it came from a scan with several.
+  parent_id: number | null
+  /// Which photo of that scan it is, counting from 1.
+  split_index: number | null
+  split_region: string | null
+  base_path: string | null
+  /// How many photos were cut from this one; above 0 it is a split scan.
+  parts: number
 }
 
 export interface ImageFilters {
@@ -35,6 +43,10 @@ export interface ImageFilters {
   search?: string | null
   sort?: string | null
   year_unknown: boolean
+  /// Only the scans that were split, which every other list leaves out.
+  split?: boolean
+  /// Only the photos cut from this scan.
+  parent?: number | null
 }
 
 export interface TimelineStep {
@@ -49,6 +61,35 @@ export interface ImageTimeline {
   pos: number
   steps: TimelineStep[]
   base_available: boolean
+}
+
+/// A photo's place on a scan: see `regions.ts`.
+export interface Region {
+  x: number
+  y: number
+  w: number
+  h: number
+  angle: number
+}
+
+/// A region the detection found; `confident` says it looks like a whole print.
+export interface Found {
+  region: Region
+  confident: boolean
+}
+
+export interface Detection {
+  width: number
+  height: number
+  regions: Found[]
+}
+
+/// The answer to undoing a split. When some photos were worked on, nothing
+/// happens until it is asked again with `force`.
+export interface Rejoin {
+  rejoined: boolean
+  photos: number
+  edited: number
 }
 
 /// A crop as fractions of the turned frame; see `crop.ts`.
@@ -78,6 +119,8 @@ export interface FilterCounts {
   steps: FilterCountItem[]
   folders: FilterCountItem[]
   total: number
+  /// Scans that were split into photos; they are not part of any other count.
+  split_scans: number
 }
 
 export interface AppSettings {
@@ -112,6 +155,7 @@ export type ProgressEvent =
   | { type: 'step_completed'; task_id: number; image_id: number; step: string }
   | { type: 'progress'; task_id: number; image_id: number; completed: number; failed: number; total: number }
   | { type: 'image_failed'; task_id: number; image_id: number; error: string }
+  | { type: 'image_split'; task_id: number; image_id: number; photos: number }
   | { type: 'task_completed'; task_id: number; status: string }
 
 export interface ModelStatus {
@@ -166,7 +210,11 @@ const STEP_LABELS: Record<string, string> = {
   rotate_left: 'Rotated left',
   rotate_right: 'Rotated right',
   manual_crop: 'Crop by hand',
+  split: 'Split into photos',
 }
+
+/// The step of a batch that splits scans instead of restoring photos.
+export const SPLIT_STEP = 'split'
 
 export function stepLabel(key: string): string {
   return STEP_LABELS[key] ?? PIPELINE_STEPS.find((s) => s.key === key)?.label ?? key

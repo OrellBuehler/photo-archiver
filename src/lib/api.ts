@@ -3,6 +3,7 @@ import type { Precision } from './dates'
 import type {
   AppSettings,
   CropRect,
+  Detection,
   DuplicateGroup,
   FilterCounts,
   Image,
@@ -12,6 +13,8 @@ import type {
   ModelEvent,
   ModelStatus,
   ProgressEvent,
+  Region,
+  Rejoin,
   Task,
 } from './types'
 
@@ -47,6 +50,10 @@ export const bulkRotate = (ids: number[], clockwise: boolean) =>
 
 export const manualCrop = (id: number, angle: number, rect: CropRect) =>
   invoke<Image>('manual_crop', { id, angle, rect })
+
+export const detectRegions = (id: number) => invoke<Detection>('detect_regions', { id })
+export const splitScan = (id: number, regions: Region[]) => invoke<Image[]>('split_scan', { id, regions })
+export const rejoinScan = (id: number, force: boolean) => invoke<Rejoin>('rejoin_scan', { id, force })
 
 export const setFolder = (ids: number[], folder: string | null) =>
   invoke<number>('set_folder', { ids, folder })

@@ -14,11 +14,13 @@ import {
   pickOutputFolder,
   pickSourceFolder,
   redoImage,
+  rejoinScan,
   resetImages,
   revealImage,
   scanSource,
   setFolder,
   setSourceFolder,
+  splitScan,
   startBatch,
   undoImage,
   clearHistory,
@@ -32,6 +34,7 @@ import type { Precision } from './dates'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   MONTHS,
+  SPLIT_STEP,
   STATUS,
   plural,
   type AppSettings,
@@ -42,6 +45,7 @@ import {
   type ModelDownload,
   type ModelEvent,
   type ProgressEvent,
+  type Region,
   type Task,
 } from './types'
 
@@ -52,6 +56,7 @@ const emptyCounts: FilterCounts = {
   steps: [],
   folders: [],
   total: 0,
+  split_scans: 0,
 }
 
 const PAGE = 120
@@ -88,6 +93,10 @@ interface ActiveTask {
   /// The step each photo in flight is on (several are restored at once).
   steps: Record<number, string>
   startedAt: number
+  /// What a batch that splits scans has done so far.
+  splitScans: number
+  splitPhotos: number
+  left: number
 }
 
 export interface Toast {
@@ -164,6 +173,10 @@ class AppStore {
   shortcutsOpen = $state(false)
   /// The large view is cropping its photo by hand.
   cropping = $state(false)
+  /// The large view is marking the photos on a scan to split it.
+  splitting = $state(false)
+  /// The scan whose photos are listed, for the title of that place.
+  scanName = $state('')
 
   /// The date/folder last typed in, for "same as last photo".
   lastMeta = $state<Omit<Meta, 'title'> | null>(loadLastMeta())
@@ -204,9 +217,23 @@ class AppStore {
     return this.images.find((i) => i.id === this.focusedId) ?? null
   }
 
+  /// A photo is being cropped or split by hand in the large view.
+  get editing() {
+    return this.cropping || this.splitting
+  }
+
   get hasPlace() {
     const f = this.filters
-    return f.year != null || f.decade != null || f.month != null || f.status != null || f.folder != null || f.year_unknown
+    return (
+      f.year != null ||
+      f.decade != null ||
+      f.month != null ||
+      f.status != null ||
+      f.folder != null ||
+      f.year_unknown ||
+      !!f.split ||
+      f.parent != null
+    )
   }
 
   get hasFilters() {
@@ -216,6 +243,8 @@ class AppStore {
   /// What the main view is showing, in words.
   get placeLabel() {
     const f = this.filters
+    if (f.split) return 'Split scans'
+    if (f.parent != null) return this.scanName ? `Photos from ${this.scanName}` : 'Photos from one scan'
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
     if (f.year_unknown) return 'Needs a date'
@@ -572,8 +601,22 @@ class AppStore {
     if (this.busy) return this.toast('Wait for the restore to finish first')
     const target = id ?? this.focusedId ?? this.images[0]?.id
     if (target == null) return
+    if (this.images.find((i) => i.id === target)?.parts) return this.toast('This scan is split into photos. Rejoin them to crop it.')
     this.openLoupe(target)
+    this.splitting = false
     this.cropping = true
+  }
+
+  /// Mark the photos on a scan with several, to split it, in the large view.
+  startSplit(id?: number) {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    const target = id ?? this.focusedId ?? this.images[0]?.id
+    if (target == null) return
+    const img = this.images.find((i) => i.id === target)
+    if (img && img.parts > 0) return this.toast('This scan is already split. Rejoin its photos to split it again.')
+    this.openLoupe(target)
+    this.cropping = false
+    this.splitting = true
   }
 
   step(delta: number) {
@@ -739,6 +782,87 @@ class AppStore {
     }
   }
 
+  /// Split a scan into the photos at `regions` and move on to the first one;
+  /// resolves to whether it worked.
+  async splitImage(id: number, regions: Region[]) {
+    const img = this.images.find((i) => i.id === id)
+    if (img?.organized_path) {
+      const ok = await this.confirm({
+        title: 'Split a scan that is already filed?',
+        message:
+          'Its copy in the archive, with every step on it, is replaced by the photos cut from the scan. The photos can be rejoined later, but the old copy does not come back.',
+        confirmLabel: 'Split',
+        danger: true,
+      })
+      if (!ok) return false
+    }
+    try {
+      const photos = await splitScan(id, regions)
+      invalidateThumb(id)
+      this.thumbVersion++
+      this.click(photos[0].id)
+      await this.refresh(photos[0])
+      this.toast(`Split into ${plural(photos.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Put a split scan back together. When some of its photos were worked on,
+  /// that is asked about first.
+  async rejoin(scanId: number) {
+    try {
+      let r = await rejoinScan(scanId, false)
+      if (!r.rejoined) {
+        const ok = await this.confirm({
+          title: 'Rejoin the scan?',
+          message: `${r.edited === r.photos ? (r.photos === 1 ? 'The photo' : `All ${r.photos} photos`) : `${r.edited} of ${r.photos} photos`} cut from it ${r.edited === 1 ? 'was' : 'were'} worked on since: filed, restored, or given a date, title or folder of their own. Rejoining removes ${r.photos === 1 ? 'it' : 'them'} with that work and puts the whole scan back in the inbox. The scan file itself is never touched.`,
+          confirmLabel: 'Rejoin',
+          danger: true,
+        })
+        if (!ok) return false
+        r = await rejoinScan(scanId, true)
+      }
+      this.bustThumbs()
+      const scan = await getImage(scanId)
+      if (this.filters.parent != null) await this.show({ status: 'new' })
+      else {
+        this.focusedId = scanId
+        this.selected = new Set([scanId])
+        await this.refresh(scan ?? undefined)
+        if (this.filters.split && this.counts.split_scans === 0) await this.show({ status: 'new' })
+      }
+      if (this.view !== 'loupe' && scan && this.images.some((i) => i.id === scanId)) this.click(scanId)
+      this.toast(`Rejoined ${plural(r.photos, 'photo')} into the scan`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Go to the whole scan a photo was cut from.
+  async showScan(photo: Image) {
+    if (photo.parent_id == null) return
+    try {
+      const scan = await getImage(photo.parent_id)
+      if (!scan) return
+      await this.show({ split: true })
+      this.click(scan.id)
+      this.openLoupe(scan.id)
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// List the photos cut from a split scan.
+  showParts(scan: Image) {
+    this.scanName = scan.scan_id ?? scan.filename.replace(/\.[^.]*$/, '')
+    return this.show({ parent: scan.id })
+  }
+
   async setFolderTargets(folder: string | null) {
     const ids = this.targetIds
     if (!ids.length) return
@@ -793,6 +917,9 @@ class AppStore {
           status: 'running',
           steps: {},
           startedAt: Date.now(),
+          splitScans: 0,
+          splitPhotos: 0,
+          left: 0,
         }
         break
       case 'image_started':
@@ -815,6 +942,13 @@ class AppStore {
         }
         break
       }
+      case 'image_split':
+        if (!this.activeTask) break
+        if (e.photos > 0) {
+          this.activeTask.splitScans++
+          this.activeTask.splitPhotos += e.photos
+        } else this.activeTask.left++
+        break
       case 'task_completed':
         if (this.activeTask) this.activeTask.status = e.status
         break
@@ -834,19 +968,36 @@ class AppStore {
 
   /// Run the clean-up `steps` on `ids`. Photos are always filed first; steps a
   /// photo already has are skipped unless `force` starts it over.
-  async restore(ids: number[], steps: string[], force = false) {
+  restore(ids: number[], steps: string[], force = false) {
+    return this.run(ids, ['organize', ...steps], force, (t) => {
+      const done = `${plural(t.completed, 'photo')} done`
+      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done`)
+      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
+      else this.toast(done, 'success')
+    })
+  }
+
+  /// Look for scans with several photos among `ids` and split those that clearly
+  /// show two or more prints. The others are left alone.
+  splitMany(ids: number[]) {
+    return this.run(ids, [SPLIT_STEP], false, (t) => {
+      const made = `Split ${plural(t.splitScans, 'scan')} into ${plural(t.splitPhotos, 'photo')}`
+      const rest = t.left ? ` · ${t.left} left alone` : ''
+      if (t.status === 'cancelled') this.toast(`Stopped · ${made}${rest}`)
+      else if (t.failed) this.toast(`${made}${rest} · ${t.failed} could not be read`, 'error')
+      else if (t.splitScans === 0)
+        this.toast('No scan clearly showed several photos. Open one and press S to mark them by hand.')
+      else this.toast(`${made}${rest}`, 'success')
+    })
+  }
+
+  private async run(ids: number[], steps: string[], force: boolean, report: (t: ActiveTask) => void) {
     if (this.busy || ids.length === 0) return
     const channel = new Channel<ProgressEvent>()
     channel.onmessage = (e) => this.onProgress(e)
     try {
-      await startBatch(ids, ['organize', ...steps], force, channel)
-      const t = this.activeTask
-      if (t) {
-        const done = `${plural(t.completed, 'photo')} done`
-        if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done`)
-        else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
-        else this.toast(done, 'success')
-      }
+      await startBatch(ids, steps, force, channel)
+      if (this.activeTask) report(this.activeTask)
     } catch (e) {
       this.fail(e)
     } finally {

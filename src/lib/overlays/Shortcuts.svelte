@@ -38,6 +38,7 @@
         [['['], 'Rotate left'],
         [[']'], 'Rotate right'],
         [['X'], 'Crop and straighten by hand'],
+        [['S'], 'Split a scan with several photos'],
         [['Del'], 'Remove from library'],
         [['R'], 'Restore panel'],
         [['I'], 'Info panel'],
@@ -59,6 +60,15 @@
         [['Enter'], 'Apply the crop'],
         [['Esc'], 'Cancel'],
         [['Double-click'], 'Back to the whole photo'],
+      ],
+    },
+    {
+      title: 'Split a scan',
+      items: [
+        [['Enter'], 'Split into the photos marked'],
+        [['Esc'], 'Cancel'],
+        [['Del'], 'Remove the selected frame'],
+        [['Drag'], 'Mark one more photo'],
       ],
     },
     {
