@@ -96,6 +96,9 @@ jobs:
     permissions:
       # Needed to upload the built installers to the release.
       contents: write
+      # Needed to sign and store the build provenance attestations.
+      id-token: write
+      attestations: write
 
     strategy:
       fail-fast: false
@@ -153,6 +156,21 @@ jobs:
           releaseId: ${{ github.event.release.id }}
           # Everything after -- is passed on to cargo.
           args: -- --locked
+
+      # Verify a download with: gh attestation verify <file> --repo <owner>/<repo>
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          # The installers and update packages uploaded above. Each platform
+          # only builds its own, so the other patterns match nothing.
+          subject-path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
 
   manual:
     if: github.event_name == 'workflow_dispatch'
