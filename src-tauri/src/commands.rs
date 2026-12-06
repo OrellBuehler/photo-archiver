@@ -7,11 +7,12 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::models::{
-    AppSettings, CropRect, DuplicateGroup, FilterCounts, ImageFilters, ImageListResponse,
-    ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, TaskOut,
+    AppSettings, CropRect, Detection, DuplicateGroup, FilterCounts, ImageFilters,
+    ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
+    Rejoin, TaskOut,
 };
 use crate::state::AppState;
-use crate::{db, hash, imaging, ml, pipeline, scan, snapshots, thumbnails};
+use crate::{db, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -136,8 +137,7 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     } else if let Some(p) = &img.organized_path {
         output_dir.join(p)
     } else {
-        let source = state.source_dir().ok_or("No source folder selected")?;
-        source.join(&img.source_path)
+        split::scan_path(&state, &img).await.map_err(err)?
     };
     let size = state.thumbnail_size();
 
@@ -239,6 +239,7 @@ pub async fn image_timeline(state: State<'_, AppState>, id: i64) -> CmdResult<Im
 // ─── Image mutations ──────────────────────────────────────────────────────────
 
 const BUSY: &str = "This photo is being restored right now";
+const SPLIT: &str = "This scan was split into separate photos; work on those instead";
 
 /// The organized copy was just rewritten by hand: drop the stale upscale,
 /// re-derive the status and let the thumbnail regenerate.
@@ -266,7 +267,9 @@ async fn refile_ids(state: &AppState, ids: &[i64]) -> CmdResult<()> {
 /// The organized copy an edit works on, filed from the scan first if it is not
 /// there yet.
 async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf> {
-    let source_dir = state.source_dir().ok_or("No source folder selected")?;
+    if img.parts > 0 {
+        return Err(SPLIT.into());
+    }
     let output_dir = state.output_dir();
     let rel = match img
         .organized_path
@@ -274,7 +277,7 @@ async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf>
         .filter(|r| output_dir.join(r).exists())
     {
         Some(r) => r,
-        None => pipeline::do_organize(state, img, &source_dir, &output_dir)
+        None => pipeline::do_organize(state, img, &output_dir)
             .await
             .map_err(err)?,
     };
@@ -390,6 +393,28 @@ pub async fn manual_crop(
     crop_one(state.inner(), id, angle, rect).await
 }
 
+/// The photos the detection finds on a scan, for the split editor to start from.
+#[tauri::command]
+pub async fn detect_regions(state: State<'_, AppState>, id: i64) -> CmdResult<Detection> {
+    split::detect(&state, id).await.map_err(err)
+}
+
+/// Split a scan into the photos at `regions`, and return them.
+#[tauri::command]
+pub async fn split_scan(
+    state: State<'_, AppState>,
+    id: i64,
+    regions: Vec<Region>,
+) -> CmdResult<Vec<ImageRecord>> {
+    split::split(&state, id, regions).await.map_err(err)
+}
+
+/// Put a split scan back together; its photos go.
+#[tauri::command]
+pub async fn rejoin_scan(state: State<'_, AppState>, id: i64, force: bool) -> CmdResult<Rejoin> {
+    split::rejoin(&state, id, force).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn update_image(
     state: State<'_, AppState>,
@@ -432,25 +457,23 @@ pub async fn bulk_update(
     Ok(n)
 }
 
-#[tauri::command]
-pub async fn bulk_delete(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+/// Remove photos from the library, with the files made from them. A scan that was
+/// split goes with its photos, never on its own.
+pub(crate) async fn delete_photos(state: &AppState, ids: &[i64]) -> CmdResult<u64> {
     if ids.iter().any(|&id| state.is_busy(id)) {
         return Err(BUSY.into());
     }
-    let recs = db::fetch_images(&state.db, &ids).await.map_err(err)?;
-    let output_dir = state.output_dir();
-    let thumbs = state.thumbnails_dir();
-    for r in &recs {
-        if let Some(p) = &r.organized_path {
-            let _ = std::fs::remove_file(output_dir.join(p));
-        }
-        if let Some(p) = &r.enhanced_path {
-            let _ = std::fs::remove_file(output_dir.join(p));
-        }
-        let _ = std::fs::remove_file(thumbs.join(format!("{}.jpg", r.id)));
-        let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", r.id)));
+    let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
+    if recs.iter().any(|r| r.parts > 0) {
+        return Err("A scan that was split goes with its photos: rejoin it first".into());
     }
-    db::delete_images(&state.db, &ids).await.map_err(err)
+    split::discard(state, &recs);
+    db::delete_images(&state.db, ids).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn bulk_delete(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    delete_photos(state.inner(), &ids).await
 }
 
 #[tauri::command]
@@ -580,7 +603,7 @@ pub async fn get_variant(
     let path = match variant.as_str() {
         "enhanced" => img.enhanced_path.map(|p| output_dir.join(p)),
         "organized" => img.organized_path.map(|p| output_dir.join(p)),
-        _ => state.source_dir().map(|s| s.join(&img.source_path)),
+        _ => Some(split::scan_path(&state, &img).await.map_err(err)?),
     }
     .ok_or("Variant not available")?;
 
@@ -787,9 +810,11 @@ pub async fn reveal_image(app: AppHandle, state: State<'_, AppState>, id: i64) -
         .into_iter()
         .flatten()
         .map(|p| output_dir.join(p))
-        .find(|p| p.exists())
-        .or_else(|| state.source_dir().map(|s| s.join(&img.source_path)))
-        .ok_or("No file to show")?;
+        .find(|p| p.exists());
+    let path = match path {
+        Some(p) => p,
+        None => split::original(&state, &img).await.map_err(err)?,
+    };
     app.opener().reveal_item_in_dir(path).map_err(err)
 }
 

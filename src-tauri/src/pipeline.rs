@@ -28,6 +28,10 @@ pub const STEP_ORDER: &[&str] = &[
 /// for `crop` and `deskew`: a photo framed by hand is never framed again.
 pub const MANUAL_CROP: &str = "manual_crop";
 
+/// A batch with this step splits scans that hold several photos instead of
+/// restoring photos.
+pub const SPLIT: &str = "split";
+
 /// Whether `step` is already part of what an image has been through. `applied`
 /// holds the labels of the history up to where the image is now.
 fn already_done(applied: &[String], step: &str) -> bool {
@@ -65,13 +69,8 @@ fn run_step_blocking(step: &str, path: &Path, model_dir: &Path) -> Result<bool> 
     }
 }
 
-pub async fn do_organize(
-    state: &AppState,
-    img: &ImageRecord,
-    source_dir: &Path,
-    output_dir: &Path,
-) -> Result<String> {
-    let source_abs = source_dir.join(&img.source_path);
+pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path) -> Result<String> {
+    let source_abs = crate::split::scan_path(state, img).await?;
     let source_rel = img.source_path.clone();
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
@@ -168,7 +167,6 @@ async fn process_image(
     img_id: i64,
     steps: &[String],
     force: bool,
-    source_dir: &Path,
     output_dir: &Path,
     channel: &Channel<ProgressEvent>,
 ) -> Result<()> {
@@ -178,6 +176,10 @@ async fn process_image(
             .ok_or_else(|| anyhow!("image not found"))
     };
     let mut img = fetch().await?;
+    // A split scan stands behind its photos, which are what gets restored.
+    if img.parts > 0 {
+        return Ok(());
+    }
     if force {
         reset_image(state, &img).await?;
         img = fetch().await?;
@@ -210,7 +212,7 @@ async fn process_image(
         let rel = match organized_rel.clone() {
             Some(r) => r,
             None => {
-                let r = do_organize(state, &img, source_dir, output_dir).await?;
+                let r = do_organize(state, &img, output_dir).await?;
                 organized_rel = Some(r.clone());
                 r
             }
@@ -279,12 +281,33 @@ async fn process_image(
     Ok(())
 }
 
+/// Split one scan of a batch on the prints that are clearly there. A scan that
+/// is left alone is reported with no photos.
+async fn split_scan(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let photos = crate::split::auto(state, img_id).await? as i64;
+    let _ = channel.send(ProgressEvent::ImageSplit {
+        task_id,
+        image_id: img_id,
+        photos,
+    });
+    Ok(())
+}
+
 const ML_STEPS: &[&str] = &["auto_orient", "remove_lines", "restore_faces", "enhance"];
 
 /// How many photos to work on at once. Inference already uses every core and
 /// its tensors are large, so AI recipes stay nearly serial.
 fn worker_count(steps: &[String]) -> usize {
-    if steps.iter().any(|s| ML_STEPS.contains(&s.as_str())) {
+    // Splitting holds whole scans in memory, a few at a time.
+    if steps
+        .iter()
+        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT)
+    {
         return 2;
     }
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -300,9 +323,9 @@ pub async fn run(
     force: bool,
     channel: &Channel<ProgressEvent>,
 ) -> Result<String> {
-    let source_dir = state
-        .source_dir()
-        .ok_or_else(|| anyhow!("No source folder selected"))?;
+    if state.source_dir().is_none() {
+        return Err(anyhow!("No source folder selected"));
+    }
     let output_dir = state.output_dir();
     let _ = std::fs::create_dir_all(&output_dir);
 
@@ -320,7 +343,8 @@ pub async fn run(
     let cancelled = AtomicBool::new(false);
     // A bookkeeping (database) error stops the whole task, not just one photo.
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let (steps, source_dir, output_dir) = (&steps, &source_dir, &output_dir);
+    let splitting = steps.iter().any(|s| s == SPLIT);
+    let (steps, output_dir) = (&steps, &output_dir);
     let (completed_ref, failed_ref, cancelled_ref, fatal_ref) =
         (&completed, &failed, &cancelled, &fatal);
 
@@ -336,11 +360,12 @@ pub async fn run(
                     image_id: img_id,
                 });
                 db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
-                match process_image(
-                    state, task_id, img_id, steps, force, source_dir, output_dir, channel,
-                )
-                .await
-                {
+                let worked = if splitting {
+                    split_scan(state, task_id, img_id, channel).await
+                } else {
+                    process_image(state, task_id, img_id, steps, force, output_dir, channel).await
+                };
+                match worked {
                     Ok(()) => {
                         completed_ref.fetch_add(1, Ordering::SeqCst);
                         db::set_task_item(&state.db, task_id, img_id, "completed", None, None)

@@ -11,6 +11,7 @@ mod pipeline;
 mod regions;
 mod scan;
 mod snapshots;
+mod split;
 mod state;
 mod thumbnails;
 
@@ -124,6 +125,9 @@ pub fn run() {
             commands::image_timeline,
             commands::bulk_rotate,
             commands::manual_crop,
+            commands::detect_regions,
+            commands::split_scan,
+            commands::rejoin_scan,
             commands::update_image,
             commands::bulk_update,
             commands::bulk_delete,
