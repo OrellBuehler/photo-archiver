@@ -4,7 +4,9 @@ use anyhow::Result;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage};
 use imageproc::distance_transform::Norm;
-use imageproc::geometric_transformations::{self as warp, rotate_about_center, Border, Interpolation};
+use imageproc::geometric_transformations::{
+    self as warp, rotate_about_center, Border, Interpolation,
+};
 use imageproc::geometry::min_area_rect;
 use imageproc::point::Point;
 use imageproc::region_labelling::{connected_components, Connectivity};
@@ -148,7 +150,8 @@ pub fn crop(path: &Path) -> Result<()> {
         let ry1 = ((t.center.1 + hh).floor() as u32).min(h - 1);
         if rx1 > rx0 + 8 && ry1 > ry0 + 8 {
             let cropped =
-                image::imageops::crop_imm(&upright, rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1).to_image();
+                image::imageops::crop_imm(&upright, rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1)
+                    .to_image();
             return save_rgb(&cropped, path);
         }
     }
@@ -248,14 +251,21 @@ fn print_tilt(blob: &Blob) -> Option<Tilt> {
     let angle = top.1.atan2(top.0).to_degrees();
     let quarter = (angle / 90.0).round();
     let degrees = angle - quarter * 90.0;
-    let (width, height) = if quarter as i32 % 2 == 0 { (top_len, side_len) } else { (side_len, top_len) };
+    let (width, height) = if quarter as i32 % 2 == 0 {
+        (top_len, side_len)
+    } else {
+        (side_len, top_len)
+    };
 
     let rectangular = blob.area as f32 / (width * height) >= 0.94;
     if !rectangular || !(0.3..=20.0).contains(&degrees.abs()) {
         return None;
     }
     Some(Tilt {
-        center: ((tl.x + tr.x + br.x + bl.x) as f32 / 4.0, (tl.y + tr.y + br.y + bl.y) as f32 / 4.0),
+        center: (
+            (tl.x + tr.x + br.x + bl.x) as f32 / 4.0,
+            (tl.y + tr.y + br.y + bl.y) as f32 / 4.0,
+        ),
         degrees,
         width,
         height,
@@ -305,7 +315,9 @@ pub fn deskew(path: &Path) -> Result<()> {
     devs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = devs[devs.len() / 2];
     let agreeing = devs.iter().filter(|d| (**d - median).abs() <= 1.0).count();
-    if (agreeing as f64) < TILT_AGREEMENT * devs.len() as f64 || !(0.5..=10.0).contains(&median.abs()) {
+    if (agreeing as f64) < TILT_AGREEMENT * devs.len() as f64
+        || !(0.5..=10.0).contains(&median.abs())
+    {
         return Ok(());
     }
 
@@ -415,7 +427,8 @@ fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
     }
     let mut filled = vec![false; (w * h) as usize];
     let idx = |x: u32, y: u32| (y * w + x) as usize;
-    let is_unknown = |x: u32, y: u32, filled: &[bool]| mask.get_pixel(x, y)[0] > 0 && !filled[idx(x, y)];
+    let is_unknown =
+        |x: u32, y: u32, filled: &[bool]| mask.get_pixel(x, y)[0] > 0 && !filled[idx(x, y)];
 
     for _ in 0..40 {
         if todo.is_empty() {
@@ -788,8 +801,16 @@ mod tests {
         crop(&p).unwrap();
         let out = open_rgb(&p).unwrap();
         // Tight around the ~150x120 photo (+margins), not stretched to the specks.
-        assert!(out.width() > 130 && out.width() < 230, "width {}", out.width());
-        assert!(out.height() > 100 && out.height() < 200, "height {}", out.height());
+        assert!(
+            out.width() > 130 && out.width() < 230,
+            "width {}",
+            out.width()
+        );
+        assert!(
+            out.height() > 100 && out.height() < 200,
+            "height {}",
+            out.height()
+        );
     }
 
     /// A print lying crooked on the bed comes out upright and edge to edge,
@@ -804,7 +825,15 @@ mod tests {
             // A 360x240 print: red left half, blue right half.
             for y in 120..360 {
                 for x in 120..480 {
-                    bed.put_pixel(x, y, if x < 300 { Rgb([170, 60, 50]) } else { Rgb([50, 80, 160]) });
+                    bed.put_pixel(
+                        x,
+                        y,
+                        if x < 300 {
+                            Rgb([170, 60, 50])
+                        } else {
+                            Rgb([50, 80, 160])
+                        },
+                    );
                 }
             }
             let bed = rotate_about_center(
@@ -818,12 +847,19 @@ mod tests {
             crop(&p).unwrap();
             let out = open_rgb(&p).unwrap();
             let (w, h) = out.dimensions();
-            assert!((340..=362).contains(&w) && (220..=242).contains(&h), "{degrees}°: {w}x{h}");
+            assert!(
+                (340..=362).contains(&w) && (220..=242).contains(&h),
+                "{degrees}°: {w}x{h}"
+            );
             // No bed left in any corner, and the halves are still side by side.
             for (x, y) in [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)] {
                 let px = out.get_pixel(x, y);
                 assert!(px[1] < 140, "{degrees}°: bed showing at {x},{y}: {px:?}");
-                assert_eq!(px[0] > px[2], x < w / 2, "{degrees}°: halves swapped at {x},{y}");
+                assert_eq!(
+                    px[0] > px[2],
+                    x < w / 2,
+                    "{degrees}°: halves swapped at {x},{y}"
+                );
             }
         }
     }
@@ -861,10 +897,19 @@ mod tests {
 
         let busy = dir.join("deskew_busy.jpg");
         let mut img = blank();
-        draw_lines(&mut img, &[-11.0, 7.0, -4.0, 12.0, 2.0, -8.0, 9.0, -13.0, 5.0, -2.0, 13.0, -6.0]);
+        draw_lines(
+            &mut img,
+            &[
+                -11.0, 7.0, -4.0, 12.0, 2.0, -8.0, 9.0, -13.0, 5.0, -2.0, 13.0, -6.0,
+            ],
+        );
         save_rgb(&img, &busy).unwrap();
         deskew(&busy).unwrap();
-        assert_eq!(image::image_dimensions(&busy).unwrap(), (640, 480), "mixed directions are left alone");
+        assert_eq!(
+            image::image_dimensions(&busy).unwrap(),
+            (640, 480),
+            "mixed directions are left alone"
+        );
     }
 
     /// Same idea on a dark scanner background: the black margin must be trimmed.

@@ -71,8 +71,8 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             std::fs::create_dir_all(data_dir.join("thumbnails"))?;
 
-            let pool =
-                tauri::async_runtime::block_on(db::init_pool(&data_dir)).map_err(|e| e.to_string())?;
+            let pool = tauri::async_runtime::block_on(db::init_pool(&data_dir))
+                .map_err(|e| e.to_string())?;
 
             let source_dir = tauri::async_runtime::block_on(db::get_setting(&pool, "source_dir"))
                 .map_err(|e| e.to_string())?
@@ -99,7 +99,9 @@ pub fn run() {
                 current_task: Mutex::new(None),
                 busy: Mutex::new(HashSet::new()),
                 thumb_slots: tokio::sync::Semaphore::new(
-                    std::thread::available_parallelism().map_or(2, |n| n.get()).min(8),
+                    std::thread::available_parallelism()
+                        .map_or(2, |n| n.get())
+                        .min(8),
                 ),
             });
 
