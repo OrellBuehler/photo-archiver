@@ -686,13 +686,15 @@ mod tests {
             let t = db::get_task(&state.db, task).await.unwrap().unwrap();
             assert_eq!((t.completed_images, t.failed_images), (9, 0));
             // Every photo reports back once, and the last report says all nine.
-            let events = events.lock().unwrap();
-            let progress: Vec<_> = events
-                .iter()
-                .filter(|e| e.contains("\"type\":\"progress\""))
-                .collect();
-            assert_eq!(progress.len(), 9);
-            assert!(progress.last().unwrap().contains("\"completed\":9"));
+            {
+                let events = events.lock().unwrap();
+                let progress: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"progress\""))
+                    .collect();
+                assert_eq!(progress.len(), 9);
+                assert!(progress.last().unwrap().contains("\"completed\":9"));
+            }
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

@@ -94,14 +94,13 @@ static DOWNLOADS: OnceLock<Mutex<()>> = OnceLock::new();
 /// Execution providers tried in order; ORT falls back to the next if one fails
 /// to load. GPU backends are opt-in build features and always fall back to CPU.
 fn execution_providers() -> Vec<ExecutionProviderDispatch> {
-    #[allow(unused_mut)]
-    let mut providers = Vec::new();
-    #[cfg(feature = "cuda")]
-    providers.push(ort::execution_providers::CUDAExecutionProvider::default().build());
-    #[cfg(feature = "directml")]
-    providers.push(ort::execution_providers::DirectMLExecutionProvider::default().build());
-    providers.push(CPUExecutionProvider::default().build());
-    providers
+    vec![
+        #[cfg(feature = "cuda")]
+        ort::execution_providers::CUDAExecutionProvider::default().build(),
+        #[cfg(feature = "directml")]
+        ort::execution_providers::DirectMLExecutionProvider::default().build(),
+        CPUExecutionProvider::default().build(),
+    ]
 }
 
 /// Stream `model` to disk if absent, reporting `(downloaded, total)` as it goes.

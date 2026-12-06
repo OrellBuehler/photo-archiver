@@ -704,20 +704,20 @@ fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
                     cnt += 1;
                 }
             }
-            if cnt > 0 {
-                out.put_pixel(
-                    x,
-                    y,
-                    Rgb([
-                        (sum[0] / cnt) as u8,
-                        (sum[1] / cnt) as u8,
-                        (sum[2] / cnt) as u8,
-                    ]),
-                );
-                filled[idx(x, y)] = true;
-            } else {
+            if cnt == 0 {
                 next.push((x, y));
+                continue;
             }
+            out.put_pixel(
+                x,
+                y,
+                Rgb([
+                    (sum[0] / cnt) as u8,
+                    (sum[1] / cnt) as u8,
+                    (sum[2] / cnt) as u8,
+                ]),
+            );
+            filled[idx(x, y)] = true;
         }
         todo = next;
     }
