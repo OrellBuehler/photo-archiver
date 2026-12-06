@@ -49,6 +49,12 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 
 - Works on one photo, a selection, or everything in the current view — several photos at a time.
 - **Resumable:** steps a photo already has are skipped, so re-running a recipe only does what is missing.
+- **Crop and straighten by hand** when the automatic result is off: press <kbd>X</kbd> in the large view (or
+  use the button in the restore panel or the right-click menu), drag the corners, edges or the whole
+  rectangle, turn the photo with the slider or draw a line along something that should be level, and press
+  <kbd>Enter</kbd>. The crop never leaves the photo, so there are no empty corners. It counts as *Crop borders*
+  and *Straighten* for that photo, so a recipe never redoes them; undo takes it back, and *Start over* discards it.
+  If the automatic crop already cut too much, go back one step in the history first.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
 - The AI models are downloaded once on first use (about 700 MB for all five) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them.
@@ -98,6 +104,7 @@ Supported input formats: JPEG, PNG, TIFF, WebP, BMP and GIF.
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
+| <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo the last step |
 | <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Space</kbd>, <kbd>Shift</kbd>+arrows | Select |
