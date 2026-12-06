@@ -29,15 +29,19 @@ import {
   manualCrop,
   updateImage,
   updateSettings,
+  convertiblePhotos,
 } from './api'
 import type { Precision } from './dates'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
+  ARCHIVE_FORMATS,
+  CONVERT_STEP,
   MONTHS,
   SPLIT_STEP,
   STATUS,
   plural,
   type AppSettings,
+  type ArchiveFormat,
   type CropRect,
   type FilterCounts,
   type Image,
@@ -170,6 +174,8 @@ class AppStore {
   gridSize = $state(loadPref('gridSize', 150))
   gridFit = $state(loadPref('gridFit', true))
   settingsOpen = $state(false)
+  /// Filed photos that are not in the archive format of the settings.
+  convertible = $state<number[]>([])
   shortcutsOpen = $state(false)
   /// The large view is cropping its photo by hand.
   cropping = $state(false)
@@ -425,8 +431,25 @@ class AppStore {
   }
 
   async setThumbnailSize(size: number) {
-    this.settings = await updateSettings(size)
+    this.settings = await updateSettings({ thumbnailSize: size })
     this.bustThumbs()
+  }
+
+  async setArchiveFormat(format: ArchiveFormat) {
+    try {
+      this.settings = await updateSettings({ archiveFormat: format })
+      await this.refreshConvertible()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  async refreshConvertible() {
+    try {
+      this.convertible = await convertiblePhotos()
+    } catch (e) {
+      this.fail(e)
+    }
   }
 
   // ── Listing ─────────────────────────────────────────────────────────────────
@@ -989,6 +1012,30 @@ class AppStore {
         this.toast('No scan clearly showed several photos. Open one and press S to mark them by hand.')
       else this.toast(`${made}${rest}`, 'success')
     })
+  }
+
+  /// Write the filed photos that are in another format again in the archive
+  /// format. Their steps and undo history stay.
+  async convertArchive() {
+    const ids = [...this.convertible]
+    const target = ARCHIVE_FORMATS.find((f) => f.key === this.settings?.archive_format)
+    if (this.busy || !target || ids.length === 0) return
+    const lossy = target.key === 'jpeg'
+    const ok = await this.confirm({
+      title: `Convert ${plural(ids.length, 'photo')} to ${target.label}?`,
+      message: `${ids.length === 1 ? 'It is' : 'They are'} written again as ${target.label} from how ${ids.length === 1 ? 'it looks' : 'they look'} now, and the old file${ids.length === 1 ? ' is' : 's are'} removed. Every step stays and can still be undone.${lossy ? ' JPEG loses a little quality, and what it loses does not come back.' : ' The files take more disk space.'} Your scans are not touched. You can stop it, and convert back the same way.`,
+      confirmLabel: 'Convert',
+      danger: lossy,
+    })
+    if (!ok) return
+    this.settingsOpen = false
+    await this.run(ids, [CONVERT_STEP], false, (t) => {
+      const done = `${plural(t.completed, 'photo')} converted to ${target.label}`
+      if (t.status === 'cancelled') this.toast(`Stopped · ${done}`)
+      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
+      else this.toast(done, 'success')
+    })
+    await this.refreshConvertible()
   }
 
   private async run(ids: number[], steps: string[], force: boolean, report: (t: ActiveTask) => void) {

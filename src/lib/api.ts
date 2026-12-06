@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Precision } from './dates'
 import type {
   AppSettings,
+  ArchiveFormat,
   CropRect,
   Detection,
   DuplicateGroup,
@@ -84,15 +85,17 @@ export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids
 
 export async function getVariant(id: number, variant: string): Promise<string> {
   const buf = await invoke<ArrayBuffer>('get_variant', { id, variant })
-  return URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }))
+  const png = new Uint8Array(buf.slice(0, 4))[1] === 0x50
+  return URL.createObjectURL(new Blob([buf], { type: png ? 'image/png' : 'image/jpeg' }))
 }
 
 export const scanDuplicates = () => invoke<number>('scan_duplicates')
 export const findDuplicates = (threshold: number) =>
   invoke<DuplicateGroup[]>('find_duplicates', { threshold })
 export const pickOutputFolder = () => invoke<AppSettings | null>('pick_output_folder')
-export const updateSettings = (thumbnailSize: number) =>
-  invoke<AppSettings>('update_settings', { thumbnailSize })
+export const updateSettings = (patch: { thumbnailSize?: number; archiveFormat?: ArchiveFormat }) =>
+  invoke<AppSettings>('update_settings', patch)
+export const convertiblePhotos = () => invoke<number[]>('convertible_photos')
 
 export const listModels = () => invoke<ModelStatus[]>('list_models')
 export const modelsDir = () => invoke<string>('models_dir')

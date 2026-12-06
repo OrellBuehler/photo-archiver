@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listModels, logDir, modelsDir, openLogDir } from '../api'
   import { store } from '../store.svelte'
-  import type { ModelDownload, ModelStatus } from '../types'
+  import { ARCHIVE_FORMATS, plural, type ArchiveFormat, type ModelDownload, type ModelStatus } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
   import Progress from '../ui/Progress.svelte'
@@ -14,6 +14,7 @@
   let logs = $state('')
 
   load()
+  store.refreshConvertible()
 
   async function load() {
     try {
@@ -24,6 +25,7 @@
   }
 
   const missing = $derived(models.filter((m) => !m.downloaded))
+  const format = $derived(ARCHIVE_FORMATS.find((f) => f.key === store.settings?.archive_format) ?? ARCHIVE_FORMATS[0])
   const thumbDirty = $derived(Number(thumbSize) !== store.settings?.thumbnail_size)
 
   async function saveThumb() {
@@ -80,6 +82,30 @@
   </div>
 {/snippet}
 
+{#snippet formatCtl()}
+  <select
+    class="input w-32"
+    value={format.key}
+    disabled={store.busy}
+    title={store.busy ? 'Wait for the running restore to finish' : undefined}
+    onchange={(e) => store.setArchiveFormat(e.currentTarget.value as ArchiveFormat)}
+  >
+    {#each ARCHIVE_FORMATS as f (f.key)}<option value={f.key}>{f.label}</option>{/each}
+  </select>
+  <p class="mt-1.5 text-[11px] leading-snug text-ink-dim">{format.hint}</p>
+  {#if store.convertible.length > 0}
+    <div class="mt-2 flex items-center gap-3 rounded-[8px] border border-line bg-base px-3 py-2">
+      <p class="min-w-0 flex-1 text-[11px] leading-snug text-ink-dim">
+        {plural(store.convertible.length, 'filed photo')}
+        {store.convertible.length === 1 ? 'is' : 'are'} in another format.
+      </p>
+      <button class="btn-sm shrink-0" disabled={store.busy} onclick={() => store.convertArchive()}>
+        Convert to {format.label}…
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet thumbCtl()}
   <div class="flex items-center gap-2">
     <input type="number" min="100" max="1000" step="50" bind:value={thumbSize} class="input w-24 tabular-nums" />
@@ -94,6 +120,15 @@
     <div class="divide-y divide-line">
       {@render row('Scans', 'Where your scanned photos live. Never modified.', sourceCtl)}
       {@render row('Archive', 'Filed and restored copies are written here, by folder and year.', outputCtl)}
+    </div>
+
+    <h3 class="eyebrow mt-5">Archive copies</h3>
+    <div class="divide-y divide-line">
+      {@render row(
+        'File type',
+        'Used for photos filed from now on. Photos already filed keep theirs until you convert them. The 4× upscale is always a JPEG.',
+        formatCtl,
+      )}
     </div>
 
     <h3 class="eyebrow mt-5">Library</h3>

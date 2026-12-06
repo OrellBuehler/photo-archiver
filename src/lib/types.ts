@@ -123,10 +123,34 @@ export interface FilterCounts {
   split_scans: number
 }
 
+export type ArchiveFormat = 'jpeg' | 'tiff' | 'png'
+
+export const ARCHIVE_FORMATS: { key: ArchiveFormat; label: string; ext: string; hint: string }[] = [
+  {
+    key: 'jpeg',
+    label: 'JPEG',
+    ext: 'jpg',
+    hint: 'Small files that every photo library reads. Each step saves the photo again and loses a little quality.',
+  },
+  {
+    key: 'tiff',
+    label: 'TIFF',
+    ext: 'tif',
+    hint: 'Loses nothing, however many steps a photo goes through, but the files are several times bigger. Photo libraries read them, with fewer previews.',
+  },
+  {
+    key: 'png',
+    label: 'PNG',
+    ext: 'png',
+    hint: 'Loses nothing either, and opens everywhere, but the files are several times bigger than JPEG.',
+  },
+]
+
 export interface AppSettings {
   source_dir: string | null
   output_dir: string | null
   thumbnail_size: number
+  archive_format: ArchiveFormat
 }
 
 export interface Task {
@@ -211,10 +235,14 @@ const STEP_LABELS: Record<string, string> = {
   rotate_right: 'Rotated right',
   manual_crop: 'Crop by hand',
   split: 'Split into photos',
+  convert: 'Converting',
 }
 
 /// The step of a batch that splits scans instead of restoring photos.
 export const SPLIT_STEP = 'split'
+
+/// The step of a batch that writes the filed photos again in the archive format.
+export const CONVERT_STEP = 'convert'
 
 export function stepLabel(key: string): string {
   return STEP_LABELS[key] ?? PIPELINE_STEPS.find((s) => s.key === key)?.label ?? key
