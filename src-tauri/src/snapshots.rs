@@ -1,6 +1,7 @@
-//! Per-image undo/redo stack. Each snapshot is a full JPEG of the organized
-//! file at a point in time, stored under `<output>/.snapshots/<image_id>/<seq>.jpg`.
-//! `images.history_pos` points at the currently-active seq.
+//! Per-image undo/redo stack. Each snapshot is a full copy of the organized
+//! file at a point in time, in the format it had then, stored under
+//! `<output>/.snapshots/<image_id>/<seq>.<ext>`. `images.history_pos` points at
+//! the currently-active seq.
 //!
 //! Snapshotting is best-effort: a failed file copy simply skips that snapshot
 //! rather than failing the surrounding pipeline step.
@@ -10,10 +11,12 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::db;
+use crate::imaging::{open_oriented, save_rgb, ArchiveFormat};
 use crate::state::AppState;
 
-fn snap_rel(image_id: i64, seq: i64) -> String {
-    format!(".snapshots/{image_id}/{seq}.jpg")
+fn snap_rel(image_id: i64, seq: i64, organized_abs: &Path) -> String {
+    let ext = ArchiveFormat::of(organized_abs).ext();
+    format!(".snapshots/{image_id}/{seq}.{ext}")
 }
 
 fn copy_into(output_dir: &Path, rel: &str, src: &Path) -> bool {
@@ -34,7 +37,7 @@ pub async fn reset(state: &AppState, image_id: i64, organized_abs: &Path) -> Res
     {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
-    let rel = snap_rel(image_id, 0);
+    let rel = snap_rel(image_id, 0, organized_abs);
     if copy_into(&output_dir, &rel, organized_abs) {
         db::add_snapshot(&state.db, image_id, 0, "base", &rel).await?;
     }
@@ -56,7 +59,7 @@ pub async fn ensure_base(state: &AppState, image_id: i64, organized_abs: &Path) 
         .await?
         .is_none()
     {
-        let rel = snap_rel(image_id, pos);
+        let rel = snap_rel(image_id, pos, organized_abs);
         if copy_into(&state.output_dir(), &rel, organized_abs) {
             db::set_snapshot_path(&state.db, image_id, pos, &rel).await?;
         }
@@ -95,7 +98,7 @@ pub async fn record(
         let _ = std::fs::remove_file(output_dir.join(p));
     }
     let next = pos + 1;
-    let rel = snap_rel(image_id, next);
+    let rel = snap_rel(image_id, next, organized_abs);
     if copy_into(&output_dir, &rel, organized_abs) {
         db::add_snapshot(&state.db, image_id, next, label, &rel).await?;
         db::set_history_pos(&state.db, image_id, next).await?;
@@ -104,7 +107,9 @@ pub async fn record(
 }
 
 /// Restore the organized file to the snapshot at `seq`, returning whether it
-/// succeeded. The caller is responsible for updating `history_pos`.
+/// succeeded. A snapshot in another format than the file now has (the archive
+/// was converted since) is written again in the file's format. The caller is
+/// responsible for updating `history_pos`.
 pub async fn restore_to(
     state: &AppState,
     image_id: i64,
@@ -119,6 +124,12 @@ pub async fn restore_to(
     if !src.exists() {
         return Ok(false);
     }
-    std::fs::copy(&src, organized_abs)?;
+    if ArchiveFormat::of(&src) == ArchiveFormat::of(organized_abs) {
+        std::fs::copy(&src, organized_abs)?;
+    } else {
+        let to = organized_abs.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || save_rgb(&open_oriented(&src)?, &to))
+            .await??;
+    }
     Ok(true)
 }

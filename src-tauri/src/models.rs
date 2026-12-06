@@ -176,6 +176,7 @@ pub struct AppSettings {
     pub source_dir: Option<String>,
     pub output_dir: Option<String>,
     pub thumbnail_size: u32,
+    pub archive_format: String,
 }
 
 #[derive(Debug, Clone, FromRow)]

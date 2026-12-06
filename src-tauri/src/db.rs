@@ -572,6 +572,16 @@ pub async fn set_image_paths(
     Ok(())
 }
 
+/// Every photo that has a filed copy, with its path. A scan that was split has
+/// none: its photos do.
+pub async fn filed_photos(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, organized_path FROM images WHERE organized_path IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn set_image_organized(pool: &SqlitePool, id: i64, path: &str) -> Result<()> {
     sqlx::query("UPDATE images SET organized_path = ?, updated_at = datetime('now') WHERE id = ?")
         .bind(path)

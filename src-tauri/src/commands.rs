@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, State};
@@ -6,13 +6,14 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::dates::{PhotoDate, Precision};
+use crate::imaging::ArchiveFormat;
 use crate::models::{
     AppSettings, CropRect, Detection, DuplicateGroup, FilterCounts, ImageFilters,
     ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
     Rejoin, TaskOut,
 };
 use crate::state::AppState;
-use crate::{db, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
+use crate::{db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -300,10 +301,15 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let abs2 = abs.clone();
-    tauri::async_runtime::spawn_blocking(move || imaging::rotate(&abs, clockwise))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
+    let (source, date) = (img.source_path.clone(), img.date());
+    tauri::async_runtime::spawn_blocking(move || {
+        imaging::rotate(&abs, clockwise)?;
+        exif::write_provenance(&abs, &source, date);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
 
     let step = if clockwise {
         "rotate_right"
@@ -342,10 +348,15 @@ pub(crate) async fn crop_one(
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
-    tauri::async_runtime::spawn_blocking(move || imaging::crop_by_hand(&target, angle, rect))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
+    let (source, date) = (img.source_path.clone(), img.date());
+    tauri::async_runtime::spawn_blocking(move || {
+        imaging::crop_by_hand(&target, angle, rect)?;
+        exif::write_provenance(&target, &source, date);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
 
     if let Ok((w, h)) = image::image_dimensions(&abs) {
         db::set_image_dimensions(&state.db, id, w as i64, h as i64)
@@ -556,6 +567,8 @@ pub(crate) async fn go_to_snapshot(
         db::set_history_pos(&state.db, id, target)
             .await
             .map_err(err)?;
+        // The state came back with the date and source it was saved with.
+        exif::write_provenance(&abs, &img.source_path, img.date());
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)
                 .await
@@ -723,28 +736,54 @@ pub async fn pick_output_folder(
     Ok(Some(state.settings_dto()))
 }
 
+/// Change the settings that are given. The archive format applies to photos
+/// filed from now on; `convertible_photos` lists the ones it leaves behind.
 #[tauri::command]
 pub async fn update_settings(
     state: State<'_, AppState>,
-    thumbnail_size: u32,
+    thumbnail_size: Option<u32>,
+    archive_format: Option<String>,
 ) -> CmdResult<AppSettings> {
-    let size = thumbnail_size.clamp(100, 1000);
-    let changed = {
-        let mut s = state.settings.lock().unwrap();
-        let changed = s.thumbnail_size != size;
-        s.thumbnail_size = size;
-        changed
-    };
-    if changed {
-        // Cached thumbnails were made at the old size; let them regenerate.
-        let dir = state.thumbnails_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
+    if let Some(size) = thumbnail_size.map(|s| s.clamp(100, 1000)) {
+        let changed = {
+            let mut s = state.settings.lock().unwrap();
+            let changed = s.thumbnail_size != size;
+            s.thumbnail_size = size;
+            changed
+        };
+        if changed {
+            // Cached thumbnails were made at the old size; let them regenerate.
+            let dir = state.thumbnails_dir();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        db::set_setting(&state.db, "thumbnail_size", &size.to_string())
+            .await
+            .map_err(err)?;
     }
-    db::set_setting(&state.db, "thumbnail_size", &size.to_string())
-        .await
-        .map_err(err)?;
+    if let Some(format) = archive_format.as_deref().map(ArchiveFormat::parse) {
+        // A batch decides the format of each photo as it gets to it.
+        if state.running.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Wait for the running restore to finish".into());
+        }
+        state.settings.lock().unwrap().archive_format = format;
+        db::set_setting(&state.db, "archive_format", format.as_str())
+            .await
+            .map_err(err)?;
+    }
     Ok(state.settings_dto())
+}
+
+/// The filed photos that are not in the archive format of the settings.
+#[tauri::command]
+pub async fn convertible_photos(state: State<'_, AppState>) -> CmdResult<Vec<i64>> {
+    let format = state.archive_format();
+    let filed = db::filed_photos(&state.db).await.map_err(err)?;
+    Ok(filed
+        .into_iter()
+        .filter(|(_, path)| ArchiveFormat::of(Path::new(path)) != format)
+        .map(|(id, _)| id)
+        .collect())
 }
 
 // ─── ML models ────────────────────────────────────────────────────────────────

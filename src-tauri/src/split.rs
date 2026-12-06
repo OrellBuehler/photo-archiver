@@ -343,6 +343,7 @@ mod tests {
                 source_dir: Some(source),
                 output_dir: Some(root.join("archive")),
                 thumbnail_size: 200,
+                archive_format: Default::default(),
             }),
             data_dir: data,
             running: AtomicBool::new(false),

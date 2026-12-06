@@ -6,6 +6,7 @@ use anyhow::{anyhow, Result};
 use futures_util::stream::{self, StreamExt};
 use tauri::ipc::Channel;
 
+use crate::imaging::ArchiveFormat;
 use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
 use crate::{db, imaging, organize, snapshots};
@@ -31,6 +32,10 @@ pub const MANUAL_CROP: &str = "manual_crop";
 /// A batch with this step splits scans that hold several photos instead of
 /// restoring photos.
 pub const SPLIT: &str = "split";
+
+/// A batch with this step writes the photos that are already filed again in the
+/// archive format the setting asks for.
+pub const CONVERT: &str = "convert";
 
 /// Whether `step` is already part of what an image has been through. `applied`
 /// holds the labels of the history up to where the image is now.
@@ -76,6 +81,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     let bn = base_name(img);
     let album = img.folder.clone();
     let date = img.date();
+    let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
             &source_abs,
@@ -84,6 +90,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
             album.as_deref(),
             date,
             &bn,
+            format,
         )
     })
     .await??;
@@ -93,8 +100,19 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     Ok(rel)
 }
 
+/// `rel` with its extension swapped for `ext`.
+fn with_ext(rel: &str, ext: &str) -> String {
+    match rel.rfind('.') {
+        Some(dot) => format!("{}.{ext}", &rel[..dot]),
+        None => format!("{rel}.{ext}"),
+    }
+}
+
+/// The upscaled copy of a photo is a JPEG whatever the archive format is: it is
+/// far larger than the photo, and the pixels it adds are not ones a lossless
+/// file would be keeping.
 fn enhanced_rel(organized_rel: &str) -> String {
-    organized_rel.replacen("organized/", "enhanced/", 1)
+    with_ext(&organized_rel.replacen("organized/", "enhanced/", 1), "jpg")
 }
 
 /// Move an already-filed photo (and its upscaled copy) to where its current
@@ -109,7 +127,9 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
     else {
         return Ok(None);
     };
-    let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img));
+    // The file stays in the format it has, whatever the setting says now.
+    let format = ArchiveFormat::of(Path::new(&old));
+    let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
         return Ok(Some(old));
     }
@@ -247,8 +267,14 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
+            let (source, date) = (img.source_path.clone(), img.date());
             let did = tauri::async_runtime::spawn_blocking(move || {
-                run_step_blocking(&step_owned, &abs, &md)
+                let did = run_step_blocking(&step_owned, &abs, &md)?;
+                // Writing the pixels again drops what was in the file's EXIF.
+                if did {
+                    crate::exif::write_provenance(&abs, &source, date);
+                }
+                Ok::<_, anyhow::Error>(did)
             })
             .await??;
             // Snapshot the new organized state so the step can be undone.
@@ -308,6 +334,67 @@ async fn split_scan(
     Ok(())
 }
 
+/// Write a filed photo again in `format`, from the state it is in now, and drop
+/// the old file. Its undo history is left as it is: older states stay in the
+/// format they were saved in and are converted back when they are returned to.
+/// Returns false if there was nothing to do.
+pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat) -> Result<bool> {
+    let output_dir = state.output_dir();
+    let Some(old) = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    else {
+        return Ok(false);
+    };
+    if ArchiveFormat::of(Path::new(&old)) == format {
+        return Ok(false);
+    }
+    let new = with_ext(&old, format.ext());
+    let (from, to) = (output_dir.join(&old), output_dir.join(&new));
+    let (source, date) = (img.source_path.clone(), img.date());
+    let (read, written) = (from.clone(), to);
+    let (w, h) = tauri::async_runtime::spawn_blocking(move || {
+        let pixels = imaging::open_oriented(&read)?;
+        if let Err(e) = imaging::save_rgb(&pixels, &written) {
+            let _ = std::fs::remove_file(&written);
+            return Err(e);
+        }
+        crate::exif::write_provenance(&written, &source, date);
+        Ok::<_, anyhow::Error>(pixels.dimensions())
+    })
+    .await??;
+    db::set_image_organized(&state.db, img.id, &new).await?;
+    db::set_image_dimensions(&state.db, img.id, w as i64, h as i64).await?;
+    let _ = std::fs::remove_file(from);
+    let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
+    Ok(true)
+}
+
+/// One photo of a convert batch.
+async fn convert_photo(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: CONVERT.to_string(),
+    });
+    let img = db::get_image(&state.db, img_id)
+        .await?
+        .ok_or_else(|| anyhow!("image not found"))?;
+    convert(state, &img, state.archive_format()).await?;
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: CONVERT.to_string(),
+    });
+    Ok(())
+}
+
 const ML_STEPS: &[&str] = &["auto_orient", "remove_lines", "restore_faces", "enhance"];
 
 /// How many photos to work on at once. Inference already uses every core and
@@ -354,6 +441,7 @@ pub async fn run(
     // A bookkeeping (database) error stops the whole task, not just one photo.
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let splitting = steps.iter().any(|s| s == SPLIT);
+    let converting = steps.iter().any(|s| s == CONVERT);
     let (steps, output_dir) = (&steps, &output_dir);
     let (completed_ref, failed_ref, cancelled_ref, fatal_ref) =
         (&completed, &failed, &cancelled, &fatal);
@@ -372,6 +460,8 @@ pub async fn run(
                 db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
                 let worked = if splitting {
                     split_scan(state, task_id, img_id, channel).await
+                } else if converting {
+                    convert_photo(state, task_id, img_id, channel).await
                 } else {
                     process_image(state, task_id, img_id, steps, force, output_dir, channel).await
                 };
@@ -476,6 +566,7 @@ mod tests {
                 source_dir: Some(source),
                 output_dir: Some(root.join("archive")),
                 thumbnail_size: 200,
+                archive_format: Default::default(),
             }),
             data_dir: data,
             running: AtomicBool::new(false),
@@ -933,6 +1024,321 @@ mod tests {
                 .contains("date: circa 1975"));
             assert!(!out.join("organized/1970s").exists());
             assert!(!out.join("organized/unsorted").exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn set_format(state: &AppState, format: ArchiveFormat) {
+        state.settings.lock().unwrap().archive_format = format;
+    }
+
+    fn pixels(state: &AppState, rel: &str) -> RgbImage {
+        crate::imaging::open_rgb(&state.output_dir().join(rel)).unwrap()
+    }
+
+    fn text(path: &Path, tag: ::exif::Tag) -> Option<String> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .ok()?;
+        match &exif.get_field(tag, ::exif::In::PRIMARY)?.value {
+            ::exif::Value::Ascii(v) => Some(String::from_utf8_lossy(&v[0]).into_owned()),
+            _ => None,
+        }
+    }
+
+    async fn snapshot_rel(state: &AppState, seq: i64) -> String {
+        db::snapshot_path_at(&state.db, 1, seq)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_upscaled_copy_is_a_jpeg_whatever_the_archive_is() {
+        for (organized, enhanced) in [
+            ("organized/unsorted/a_1.jpg", "enhanced/unsorted/a_1.jpg"),
+            (
+                "organized/Wedding/1978/1978-06_a.b_1.tif",
+                "enhanced/Wedding/1978/1978-06_a.b_1.jpg",
+            ),
+            (
+                "organized/1970s/1970s_a_1.png",
+                "enhanced/1970s/1970s_a_1.jpg",
+            ),
+        ] {
+            assert_eq!(enhanced_rel(organized), enhanced);
+        }
+    }
+
+    #[test]
+    fn a_jpeg_archive_keeps_its_scan_and_its_date_through_the_steps() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_jpeg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, june, None)
+                .await
+                .unwrap();
+            restore(&state, &["organize"], false).await;
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            let rel = img.organized_path.unwrap();
+            assert_eq!(rel, "organized/1978/1978-06_SCAN_0001_1.jpg");
+            assert_eq!(
+                pixels(&state, &rel),
+                crate::imaging::open_rgb(&state.source_dir().unwrap().join("SCAN_0001.jpg"))
+                    .unwrap()
+            );
+
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let abs = state.output_dir().join(&rel);
+            assert_eq!(
+                text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                Some("Source: SCAN_0001.jpg")
+            );
+            for seq in 0..=2 {
+                assert_eq!(
+                    snapshot_rel(&state, seq).await,
+                    format!(".snapshots/1/{seq}.jpg")
+                );
+            }
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_in_a_tiff_or_png_archive_works_like_any_other() {
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_lossless_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup(&root).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let scan = state.source_dir().unwrap().join("SCAN_0001.jpg");
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None)
+                    .await
+                    .unwrap();
+
+                restore(&state, &["organize"], false).await;
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                let rel = img.organized_path.unwrap();
+                assert_eq!(rel, format!("organized/1978/1978-06_SCAN_0001_1.{ext}"));
+                let filed = pixels(&state, &rel);
+                assert_eq!(filed, crate::imaging::open_rgb(&scan).unwrap());
+                assert_eq!(
+                    snapshot_rel(&state, 0).await,
+                    format!(".snapshots/1/0.{ext}")
+                );
+
+                restore(&state, &["organize", "crop", "restore_color"], false).await;
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
+                assert_eq!(img.status, "restored");
+                let tip = pixels(&state, &rel);
+                assert!(tip.width() < 240 && tip.height() < 180);
+                assert_eq!(
+                    db::applied_steps(&state.db, 1).await.unwrap(),
+                    ["crop", "restore_color"]
+                );
+                for seq in 0..=2 {
+                    let snap = snapshot_rel(&state, seq).await;
+                    assert_eq!(snap, format!(".snapshots/1/{seq}.{ext}"));
+                    assert!(out.join(snap).exists());
+                }
+
+                // The date and the source are still in the file after two steps.
+                let abs = out.join(&rel);
+                assert_eq!(
+                    text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1978:06:01 00:00:00")
+                );
+                assert_eq!(
+                    text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Source: SCAN_0001.jpg")
+                );
+
+                // Undo and redo give back exactly the pixels, since nothing was lossy.
+                let (id, state_ref) = (1, &state);
+                crate::commands::go_to_snapshot(state_ref, id, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(pixels(&state, &rel), filed);
+                assert_eq!(
+                    text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1978:06:01 00:00:00")
+                );
+                crate::commands::go_to_snapshot(state_ref, id, |_| 2)
+                    .await
+                    .unwrap();
+                assert_eq!(pixels(&state, &rel), tip);
+
+                // Dating it again moves the file and keeps its format.
+                let year = PhotoDate::new(Some(1979), None, Precision::Exact);
+                db::update_image_meta(&state.db, 1, year, None)
+                    .await
+                    .unwrap();
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                let moved = refile(&state, &img).await.unwrap().unwrap();
+                assert_eq!(moved, format!("organized/1979/1979_SCAN_0001_1.{ext}"));
+                assert!(!out.join(&rel).exists());
+                assert_eq!(pixels(&state, &moved), tip);
+                assert_eq!(
+                    text(&out.join(&moved), ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1979:01:01 00:00:00")
+                );
+
+                // The grid, the large view and the duplicate finder read it.
+                let abs = out.join(&moved);
+                let shown = crate::imaging::displayable(&abs).unwrap();
+                match format {
+                    ArchiveFormat::Png => assert_eq!(shown, std::fs::read(&abs).unwrap()),
+                    _ => assert_eq!(shown[..2], [0xFF, 0xD8], "a TIFF is shown as a JPEG"),
+                }
+                let dest = root.join("thumb.jpg");
+                assert!(!crate::thumbnails::ensure_thumbnail(&abs, &dest, 64)
+                    .unwrap()
+                    .is_empty());
+                let (a, b) = (
+                    crate::hash::phash(&abs).unwrap(),
+                    crate::hash::phash(&out.join(&moved)).unwrap(),
+                );
+                assert_eq!(a, b);
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn converting_the_archive_keeps_every_step_to_go_back_to() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_convert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, june, None)
+                .await
+                .unwrap();
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let jpeg = get().await.organized_path.unwrap();
+            assert_eq!(jpeg, "organized/1978/1978-06_SCAN_0001_1.jpg");
+            let tip = pixels(&state, &jpeg);
+            let base = pixels(&state, &snapshot_rel(&state, 0).await);
+
+            // Nothing is converted until it is asked for.
+            set_format(&state, ArchiveFormat::Tiff);
+            assert_eq!(get().await.organized_path.as_deref(), Some(jpeg.as_str()));
+            let filed = db::filed_photos(&state.db).await.unwrap();
+            assert_eq!(filed, [(1, jpeg.clone())]);
+
+            restore(&state, &[CONVERT], false).await;
+            let img = get().await;
+            let tiff = "organized/1978/1978-06_SCAN_0001_1.tif";
+            assert_eq!(img.organized_path.as_deref(), Some(tiff));
+            assert!(!out.join(&jpeg).exists());
+            assert_eq!(pixels(&state, tiff), tip);
+            assert_eq!(
+                text(&out.join(tiff), ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                (img.status.as_str(), img.width, img.height),
+                (
+                    "restored",
+                    Some(tip.width() as i64),
+                    Some(tip.height() as i64)
+                )
+            );
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                ["crop", "restore_color"]
+            );
+            assert_eq!(snapshot_rel(&state, 0).await, ".snapshots/1/0.jpg");
+            assert_eq!(snapshot_rel(&state, 2).await, ".snapshots/1/2.jpg");
+
+            // Going back reaches the old states, written in the new format.
+            crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, tiff), base);
+            crate::commands::go_to_snapshot(&state, 1, |_| 2)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, tiff), tip);
+
+            // Work done afterwards is saved in the new format, next to the old states.
+            crate::commands::go_to_snapshot(&state, 1, |_| 1)
+                .await
+                .unwrap();
+            restore(&state, &["organize", "remove_dust"], false).await;
+            assert_eq!(snapshot_rel(&state, 2).await, ".snapshots/1/2.tif");
+            assert_eq!(snapshot_rel(&state, 1).await, ".snapshots/1/1.jpg");
+
+            // A photo that is in the format already is left alone, and a date
+            // change moves it without changing its format.
+            let year = PhotoDate::new(Some(1979), None, Precision::Exact);
+            db::update_image_meta(&state.db, 1, year, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                refile(&state, &get().await).await.unwrap().as_deref(),
+                Some("organized/1979/1979_SCAN_0001_1.tif")
+            );
+            assert!(!convert(&state, &get().await, ArchiveFormat::Tiff)
+                .await
+                .unwrap());
+
+            // And back again, to a JPEG.
+            let before = pixels(&state, &get().await.organized_path.unwrap());
+            set_format(&state, ArchiveFormat::Jpeg);
+            restore(&state, &[CONVERT], false).await;
+            let back = get().await.organized_path.unwrap();
+            assert_eq!(back, "organized/1979/1979_SCAN_0001_1.jpg");
+            assert!(!out.join("organized/1979/1979_SCAN_0001_1.tif").exists());
+            let after = pixels(&state, &back);
+            assert_eq!(after.dimensions(), before.dimensions());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_converted_stays_as_it_was() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_convert_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let abs = state.output_dir().join(&rel);
+            std::fs::write(&abs, b"not a picture").unwrap();
+
+            set_format(&state, ArchiveFormat::Png);
+            restore(&state, &[CONVERT], false).await;
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(img.status, "failed");
+            assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
+            assert_eq!(std::fs::read(&abs).unwrap(), b"not a picture");
+            assert!(!abs.with_extension("png").exists());
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

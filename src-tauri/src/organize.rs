@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::exif;
-use crate::imaging::{open_rgb, save_rgb};
+use crate::imaging::{open_oriented, save_rgb, ArchiveFormat};
 
 /// Photos are restored in parallel. Creating a folder for one while pruning the
 /// emptied folder of another must not interleave, so both take this lock.
@@ -16,30 +16,38 @@ static TREE: Mutex<()> = Mutex::new(());
 /// `album` is an optional user-assigned top-level folder (e.g. "Wedding").
 /// A rough date shows in the name: `1975/1975-ca_<name>.jpg` for circa and
 /// `1970s/1970s_<name>.jpg` for a decade. `base_name` ends in the photo's id,
-/// which keeps every path unique whatever the date.
-pub fn rel_path(album: Option<&str>, date: PhotoDate, base_name: &str) -> String {
+/// which keeps every path unique whatever the date; the extension is the
+/// format's.
+pub fn rel_path(
+    album: Option<&str>,
+    date: PhotoDate,
+    base_name: &str,
+    format: ArchiveFormat,
+) -> String {
+    let ext = format.ext();
     let album = album.map(str::trim).filter(|a| !a.is_empty());
     let top = match album {
         Some(a) => format!("organized/{}", sanitize_folder(a)),
         None => "organized".to_string(),
     };
     match (album, date.year, date.month, date.precision) {
-        (_, Some(y), _, Precision::Decade) => format!("{top}/{y}s/{y}s_{base_name}.jpg"),
-        (_, Some(y), _, Precision::Circa) => format!("{top}/{y}/{y}-ca_{base_name}.jpg"),
+        (_, Some(y), _, Precision::Decade) => format!("{top}/{y}s/{y}s_{base_name}.{ext}"),
+        (_, Some(y), _, Precision::Circa) => format!("{top}/{y}/{y}-ca_{base_name}.{ext}"),
         (_, Some(y), Some(m), Precision::Exact) => {
-            format!("{top}/{y}/{y}-{m:02}_{base_name}.jpg")
+            format!("{top}/{y}/{y}-{m:02}_{base_name}.{ext}")
         }
-        (_, Some(y), None, Precision::Exact) => format!("{top}/{y}/{y}_{base_name}.jpg"),
-        (Some(_), None, _, _) => format!("{top}/{base_name}.jpg"),
-        (None, None, _, _) => format!("organized/unsorted/{base_name}.jpg"),
+        (_, Some(y), None, Precision::Exact) => format!("{top}/{y}/{y}_{base_name}.{ext}"),
+        (Some(_), None, _, _) => format!("{top}/{base_name}.{ext}"),
+        (None, None, _, _) => format!("organized/unsorted/{base_name}.{ext}"),
     }
 }
 
 /// Copy a source image into the organized output tree and tag it.
 /// Returns the organized path relative to `output_dir`.
 ///
-/// Non-JPEG sources are decoded and re-encoded to JPEG so the `.jpg` output is
-/// always a valid JPEG rather than foreign bytes under a misleading extension.
+/// A JPEG scan filed as JPEG is copied as it is. Anything else is decoded, turned
+/// the way its EXIF says and written in `format`, so the file is always what its
+/// extension says rather than foreign bytes under a misleading name.
 pub fn organize(
     source_abs: &Path,
     source_rel: &str,
@@ -47,20 +55,22 @@ pub fn organize(
     album: Option<&str>,
     date: PhotoDate,
     base_name: &str,
+    format: ArchiveFormat,
 ) -> Result<String> {
-    let rel = rel_path(album, date, base_name);
+    let rel = rel_path(album, date, base_name, format);
     let dest = output_dir.join(&rel);
 
-    let is_jpeg = source_abs
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
-        .unwrap_or(false);
+    let copy_as_is = format == ArchiveFormat::Jpeg
+        && source_abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            .unwrap_or(false);
     // Decode a foreign format up front, so only the write happens under the lock.
-    let decoded = if is_jpeg {
+    let decoded = if copy_as_is {
         None
     } else {
-        Some(open_rgb(source_abs)?)
+        Some(open_oriented(source_abs)?)
     };
     {
         let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -68,7 +78,6 @@ pub fn organize(
             std::fs::create_dir_all(parent)?;
         }
         match &decoded {
-            // Write an honest JPEG rather than foreign bytes named `.jpg`.
             Some(img) => save_rgb(img, &dest)?,
             None => {
                 std::fs::copy(source_abs, &dest)?;
@@ -129,6 +138,10 @@ mod tests {
 
     fn date(year: Option<i64>, month: Option<i64>, precision: Precision) -> PhotoDate {
         PhotoDate::new(year, month, precision)
+    }
+
+    fn rel_path(album: Option<&str>, date: PhotoDate, base_name: &str) -> String {
+        super::rel_path(album, date, base_name, ArchiveFormat::Jpeg)
     }
 
     #[test]
@@ -227,5 +240,100 @@ mod tests {
         assert!(!out.join("organized/unsorted").exists());
         assert!(out.join("organized").exists());
         std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn the_format_only_changes_the_extension() {
+        let dates = [
+            date(Some(1978), Some(6), Precision::Exact),
+            date(Some(1975), None, Precision::Circa),
+            date(Some(1970), None, Precision::Decade),
+            date(None, None, Precision::Exact),
+        ];
+        for album in [None, Some("Wedding")] {
+            for d in dates {
+                let jpg = rel_path(album, d, "a_1");
+                let stem = jpg.strip_suffix(".jpg").unwrap();
+                for (format, ext) in [(ArchiveFormat::Tiff, "tif"), (ArchiveFormat::Png, "png")] {
+                    assert_eq!(
+                        super::rel_path(album, d, "a_1", format),
+                        format!("{stem}.{ext}")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_is_filed_in_the_format_asked_for() {
+        use image::{Rgb, RgbImage};
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+
+        let dir = std::env::temp_dir().join(format!("pa_org_fmt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = RgbImage::from_pixel(40, 30, Rgb([60, 90, 120]));
+        img.put_pixel(0, 0, Rgb([250, 10, 10]));
+        let scan = dir.join("SCAN_0001.jpg");
+        save_rgb(&img, &scan).unwrap();
+        // The scanner says the photo lies on its side.
+        let mut md = Metadata::new();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(&scan).unwrap();
+        let june = date(Some(1978), Some(6), Precision::Exact);
+
+        let out = dir.join("archive");
+        let kept = organize(
+            &scan,
+            "1978/SCAN_0001.jpg",
+            &out,
+            None,
+            june,
+            "a_1",
+            ArchiveFormat::Jpeg,
+        )
+        .unwrap();
+        assert_eq!(kept, "organized/1978/1978-06_a_1.jpg");
+        assert_eq!(
+            image::image_dimensions(out.join(&kept)).unwrap(),
+            (40, 30),
+            "a JPEG filed as JPEG is the scan as it is, turned later by the orient step"
+        );
+
+        for (format, ext) in [(ArchiveFormat::Tiff, "tif"), (ArchiveFormat::Png, "png")] {
+            let rel =
+                organize(&scan, "1978/SCAN_0001.jpg", &out, None, june, "a_1", format).unwrap();
+            assert_eq!(rel, format!("organized/1978/1978-06_a_1.{ext}"));
+            let filed = out.join(&rel);
+            assert_eq!(ArchiveFormat::of(&filed), format);
+            let pixels = crate::imaging::open_rgb(&filed).unwrap();
+            assert_eq!(
+                pixels.dimensions(),
+                (30, 40),
+                "turned upright, which only a tag could say"
+            );
+            let corner = pixels.get_pixel(29, 0).0;
+            assert!(
+                corner[0] > 200 && corner[1] < 60,
+                "{format:?} corner {corner:?}"
+            );
+            assert_eq!(crate::exif::read_orientation(&filed), None);
+
+            let mut reader = std::io::BufReader::new(std::fs::File::open(&filed).unwrap());
+            let exif = ::exif::Reader::new()
+                .read_from_container(&mut reader)
+                .unwrap();
+            let text = |tag| match &exif.get_field(tag, ::exif::In::PRIMARY).unwrap().value {
+                ::exif::Value::Ascii(v) => String::from_utf8_lossy(&v[0]).into_owned(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(text(::exif::Tag::DateTimeOriginal), "1978:06:01 00:00:00");
+            assert_eq!(
+                text(::exif::Tag::ImageDescription),
+                "Source: 1978/SCAN_0001.jpg"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
