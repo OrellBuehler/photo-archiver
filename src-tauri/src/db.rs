@@ -139,11 +139,15 @@ pub async fn init_pool(data_dir: &Path) -> Result<SqlitePool> {
         .max_connections(5)
         .connect_with(opts)
         .await?;
-    sqlx::query(SCHEMA).execute(&pool).await?;
+    // One connection for all of it: another one that had looked at the tables
+    // before they changed would prepare queries against the old columns.
+    let mut conn = pool.acquire().await?;
+    sqlx::query(SCHEMA).execute(&mut *conn).await?;
     for stmt in MIGRATIONS {
         // Ignore "duplicate column" on databases that already have the column.
-        let _ = sqlx::query(*stmt).execute(&pool).await;
+        let _ = sqlx::query(*stmt).execute(&mut *conn).await;
     }
+    drop(conn);
     Ok(pool)
 }
 
