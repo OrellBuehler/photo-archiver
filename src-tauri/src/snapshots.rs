@@ -28,7 +28,10 @@ fn copy_into(output_dir: &Path, rel: &str, src: &Path) -> bool {
 /// file. Called whenever the organized copy is (re)created from source.
 pub async fn reset(state: &AppState, image_id: i64, organized_abs: &Path) -> Result<()> {
     let output_dir = state.output_dir();
-    for p in db::take_all_snapshots(&state.db, image_id).await.unwrap_or_default() {
+    for p in db::take_all_snapshots(&state.db, image_id)
+        .await
+        .unwrap_or_default()
+    {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
     let rel = snap_rel(image_id, 0);
@@ -49,7 +52,10 @@ pub async fn ensure_base(state: &AppState, image_id: i64, organized_abs: &Path) 
     // After "clear history" the current state has no stored copy; store one so
     // the step about to run can be undone.
     let pos = db::get_history_pos(&state.db, image_id).await?;
-    if db::snapshot_path_at(&state.db, image_id, pos).await?.is_none() {
+    if db::snapshot_path_at(&state.db, image_id, pos)
+        .await?
+        .is_none()
+    {
         let rel = snap_rel(image_id, pos);
         if copy_into(&state.output_dir(), &rel, organized_abs) {
             db::set_snapshot_path(&state.db, image_id, pos, &rel).await?;
@@ -82,7 +88,10 @@ pub async fn record(
 ) -> Result<()> {
     let output_dir = state.output_dir();
     let pos = db::get_history_pos(&state.db, image_id).await?;
-    for p in db::take_snapshots_after(&state.db, image_id, pos).await.unwrap_or_default() {
+    for p in db::take_snapshots_after(&state.db, image_id, pos)
+        .await
+        .unwrap_or_default()
+    {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
     let next = pos + 1;

@@ -55,7 +55,10 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| self.data_dir.join("output"));
         AppSettings {
-            source_dir: s.source_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            source_dir: s
+                .source_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             output_dir: Some(output_dir.to_string_lossy().into_owned()),
             thumbnail_size: s.thumbnail_size,
         }
