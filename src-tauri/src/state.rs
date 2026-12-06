@@ -5,12 +5,14 @@ use std::sync::Mutex;
 
 use sqlx::SqlitePool;
 
+use crate::imaging::ArchiveFormat;
 use crate::models::AppSettings;
 
 pub struct Settings {
     pub source_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
     pub thumbnail_size: u32,
+    pub archive_format: ArchiveFormat,
 }
 
 pub struct AppState {
@@ -46,6 +48,10 @@ impl AppState {
         self.settings.lock().unwrap().thumbnail_size
     }
 
+    pub fn archive_format(&self) -> ArchiveFormat {
+        self.settings.lock().unwrap().archive_format
+    }
+
     pub fn settings_dto(&self) -> AppSettings {
         let s = self.settings.lock().unwrap();
         // Derive the output dir from this same guard — calling self.output_dir()
@@ -55,9 +61,13 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| self.data_dir.join("output"));
         AppSettings {
-            source_dir: s.source_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            source_dir: s
+                .source_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             output_dir: Some(output_dir.to_string_lossy().into_owned()),
             thumbnail_size: s.thumbnail_size,
+            archive_format: s.archive_format.as_str().to_string(),
         }
     }
 

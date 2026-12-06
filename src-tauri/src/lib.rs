@@ -1,14 +1,19 @@
+mod colorize;
 mod commands;
+mod dates;
 mod db;
 mod exif;
 mod hash;
+mod heic;
 mod imaging;
 mod ml;
 mod models;
 mod organize;
 mod pipeline;
+mod regions;
 mod scan;
 mod snapshots;
+mod split;
 mod state;
 mod thumbnails;
 
@@ -31,6 +36,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             use tauri_plugin_log::{Target, TargetKind};
             app.handle().plugin(
@@ -68,8 +75,8 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             std::fs::create_dir_all(data_dir.join("thumbnails"))?;
 
-            let pool =
-                tauri::async_runtime::block_on(db::init_pool(&data_dir)).map_err(|e| e.to_string())?;
+            let pool = tauri::async_runtime::block_on(db::init_pool(&data_dir))
+                .map_err(|e| e.to_string())?;
 
             let source_dir = tauri::async_runtime::block_on(db::get_setting(&pool, "source_dir"))
                 .map_err(|e| e.to_string())?
@@ -82,6 +89,10 @@ pub fn run() {
                     .map_err(|e| e.to_string())?
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(400);
+            let archive_format =
+                tauri::async_runtime::block_on(db::get_setting(&pool, "archive_format"))
+                    .map_err(|e| e.to_string())?
+                    .map_or_else(Default::default, |v| imaging::ArchiveFormat::parse(&v));
 
             app.manage(AppState {
                 db: pool,
@@ -89,6 +100,7 @@ pub fn run() {
                     source_dir,
                     output_dir,
                     thumbnail_size,
+                    archive_format,
                 }),
                 data_dir,
                 running: AtomicBool::new(false),
@@ -96,7 +108,9 @@ pub fn run() {
                 current_task: Mutex::new(None),
                 busy: Mutex::new(HashSet::new()),
                 thumb_slots: tokio::sync::Semaphore::new(
-                    std::thread::available_parallelism().map_or(2, |n| n.get()).min(8),
+                    std::thread::available_parallelism()
+                        .map_or(2, |n| n.get())
+                        .min(8),
                 ),
             });
 
@@ -105,6 +119,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ping,
             commands::get_settings,
+            commands::convertible_photos,
             commands::pick_source_folder,
             commands::set_source_folder,
             commands::scan_source,
@@ -117,11 +132,18 @@ pub fn run() {
             commands::list_tasks,
             commands::image_timeline,
             commands::bulk_rotate,
+            commands::manual_crop,
+            commands::detect_regions,
+            commands::split_scan,
+            commands::rejoin_scan,
             commands::update_image,
             commands::bulk_update,
             commands::bulk_delete,
             commands::set_folder,
             commands::undo_image,
+            commands::clear_history,
+            commands::go_to_step,
+            commands::get_image,
             commands::redo_image,
             commands::reset_images,
             commands::get_variant,

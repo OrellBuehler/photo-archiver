@@ -6,11 +6,18 @@ use anyhow::{anyhow, Result};
 use futures_util::stream::{self, StreamExt};
 use tauri::ipc::Channel;
 
+use crate::imaging::ArchiveFormat;
 use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
 use crate::{db, imaging, organize, snapshots};
 
 /// Canonical execution order; requested steps run in this order regardless of input order.
+///
+/// `colorize` comes after everything that cleans the grey picture: its colours are
+/// guessed from lightness alone, so dust and scan lines would be painted too, and
+/// "Restore colour" would take part of the guessed colour away again as a cast. It
+/// comes before `restore_faces`, which then works on a photo in colour, and before
+/// `enhance`, which upscales what the photo has become.
 pub const STEP_ORDER: &[&str] = &[
     "organize",
     "orient",
@@ -20,9 +27,40 @@ pub const STEP_ORDER: &[&str] = &[
     "restore_color",
     "remove_dust",
     "remove_lines",
+    "colorize",
     "restore_faces",
     "enhance",
 ];
+
+/// A crop and straighten made by hand. It is recorded as one step, and stands in
+/// for `crop` and `deskew`: a photo framed by hand is never framed again.
+pub const MANUAL_CROP: &str = "manual_crop";
+
+/// Paints a black-and-white photo. Only a photo asked for on its own is painted
+/// whatever it looks like: in a batch, one that is in colour already is left alone.
+pub const COLORIZE: &str = "colorize";
+
+/// What a batch records for a photo that is in colour, so that it is not looked
+/// at again. It counts as `COLORIZE` having been dealt with, but is not a restore.
+pub const COLORIZE_SKIPPED: &str = "colorize_skipped";
+
+/// A batch with this step splits scans that hold several photos instead of
+/// restoring photos.
+pub const SPLIT: &str = "split";
+
+/// A batch with this step writes the photos that are already filed again in the
+/// archive format the setting asks for.
+pub const CONVERT: &str = "convert";
+
+/// Whether `step` is already part of what an image has been through. `applied`
+/// holds the labels of the history up to where the image is now.
+fn already_done(applied: &[String], step: &str) -> bool {
+    applied.iter().any(|s| {
+        s == step
+            || (s == MANUAL_CROP && matches!(step, "crop" | "deskew"))
+            || (s == COLORIZE_SKIPPED && step == COLORIZE)
+    })
+}
 
 pub fn base_name(img: &ImageRecord) -> String {
     let stem = if let Some(s) = &img.scan_id {
@@ -38,8 +76,9 @@ pub fn base_name(img: &ImageRecord) -> String {
     format!("{stem}_{}", img.id)
 }
 
-/// Run a single in-place step. Returns whether it was handled.
-fn run_step_blocking(step: &str, path: &Path, model_dir: &Path) -> Result<bool> {
+/// Run a single in-place step. Returns whether it changed the photo; for
+/// `colorize` that is false when the photo is in colour and `only_bw` is set.
+fn run_step_blocking(step: &str, path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
     match step {
         "orient" => imaging::orient(path).map(|_| true),
         "crop" => imaging::crop(path).map(|_| true),
@@ -48,32 +87,29 @@ fn run_step_blocking(step: &str, path: &Path, model_dir: &Path) -> Result<bool> 
         "remove_dust" => imaging::remove_dust(path).map(|_| true),
         "auto_orient" => crate::ml::orient(path, model_dir),
         "remove_lines" => crate::ml::remove_lines(path, model_dir),
+        COLORIZE => crate::ml::colorize(path, model_dir, only_bw),
         "restore_faces" => crate::ml::restore_faces(path, model_dir),
         _ => Ok(false),
     }
 }
 
-pub async fn do_organize(
-    state: &AppState,
-    img: &ImageRecord,
-    source_dir: &Path,
-    output_dir: &Path,
-) -> Result<String> {
-    let source_abs = source_dir.join(&img.source_path);
+pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path) -> Result<String> {
+    let source_abs = crate::split::scan_path(state, img).await?;
     let source_rel = img.source_path.clone();
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let (year, month) = (img.year, img.month);
+    let date = img.date();
+    let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
             &source_abs,
             &source_rel,
             &out_dir,
             album.as_deref(),
-            year,
-            month,
+            date,
             &bn,
+            format,
         )
     })
     .await??;
@@ -83,8 +119,19 @@ pub async fn do_organize(
     Ok(rel)
 }
 
+/// `rel` with its extension swapped for `ext`.
+fn with_ext(rel: &str, ext: &str) -> String {
+    match rel.rfind('.') {
+        Some(dot) => format!("{}.{ext}", &rel[..dot]),
+        None => format!("{rel}.{ext}"),
+    }
+}
+
+/// The upscaled copy of a photo is a JPEG whatever the archive format is: it is
+/// far larger than the photo, and the pixels it adds are not ones a lossless
+/// file would be keeping.
 fn enhanced_rel(organized_rel: &str) -> String {
-    organized_rel.replacen("organized/", "enhanced/", 1)
+    with_ext(&organized_rel.replacen("organized/", "enhanced/", 1), "jpg")
 }
 
 /// Move an already-filed photo (and its upscaled copy) to where its current
@@ -92,15 +139,25 @@ fn enhanced_rel(organized_rel: &str) -> String {
 /// path if the photo has a copy on disk.
 pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String>> {
     let output_dir = state.output_dir();
-    let Some(old) = img.organized_path.clone().filter(|r| output_dir.join(r).exists()) else {
+    let Some(old) = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    else {
         return Ok(None);
     };
-    let new = organize::rel_path(img.folder.as_deref(), img.year, img.month, &base_name(img));
+    // The file stays in the format it has, whatever the setting says now.
+    let format = ArchiveFormat::of(Path::new(&old));
+    let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
         return Ok(Some(old));
     }
     organize::move_file(&output_dir, &old, &new)?;
-    let enhanced = match img.enhanced_path.as_ref().filter(|e| output_dir.join(e).exists()) {
+    let enhanced = match img
+        .enhanced_path
+        .as_ref()
+        .filter(|e| output_dir.join(e).exists())
+    {
         Some(e) => {
             let to = enhanced_rel(&new);
             organize::move_file(&output_dir, e, &to)?;
@@ -109,7 +166,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
         None => None,
     };
     db::set_image_paths(&state.db, img.id, &new, enhanced.as_deref()).await?;
-    crate::exif::write_provenance(&output_dir.join(&new), &img.source_path, img.year, img.month);
+    crate::exif::write_provenance(&output_dir.join(&new), &img.source_path, img.date());
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -127,7 +184,10 @@ pub async fn drop_enhanced(state: &AppState, img: &ImageRecord) -> Result<()> {
 /// so it is an untouched new photo again. The scan itself is never touched.
 pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     let output_dir = state.output_dir();
-    for p in [&img.organized_path, &img.enhanced_path].into_iter().flatten() {
+    for p in [&img.organized_path, &img.enhanced_path]
+        .into_iter()
+        .flatten()
+    {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
     db::take_all_snapshots(&state.db, img.id).await?;
@@ -137,16 +197,25 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     Ok(())
 }
 
+/// How a batch treats each of its photos.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// Start over from the scan instead of doing what is missing.
+    force: bool,
+    /// The photo was asked for by itself, not as one of several: it is colourized
+    /// whatever it looks like, also if an earlier batch passed it over as being in
+    /// colour.
+    alone: bool,
+}
+
 /// Bring one image up to date with the requested steps. Steps already baked
-/// into its copy are skipped, so re-running a recipe only does what is missing;
-/// `force` starts over from the scan instead.
+/// into its copy are skipped, so re-running a recipe only does what is missing.
 async fn process_image(
     state: &AppState,
     task_id: i64,
     img_id: i64,
     steps: &[String],
-    force: bool,
-    source_dir: &Path,
+    ask: Ask,
     output_dir: &Path,
     channel: &Channel<ProgressEvent>,
 ) -> Result<()> {
@@ -156,15 +225,25 @@ async fn process_image(
             .ok_or_else(|| anyhow!("image not found"))
     };
     let mut img = fetch().await?;
-    if force {
+    // A split scan stands behind its photos, which are what gets restored.
+    if img.parts > 0 {
+        return Ok(());
+    }
+    if ask.force {
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
-    let mut organized_rel = img.organized_path.clone().filter(|r| output_dir.join(r).exists());
-    let applied = match organized_rel {
+    let mut organized_rel = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists());
+    let mut applied = match organized_rel {
         Some(_) => db::applied_steps(&state.db, img_id).await?,
         None => Vec::new(),
     };
+    if ask.alone {
+        applied.retain(|s| s != COLORIZE_SKIPPED);
+    }
     let model_dir = state.models_dir();
     let mut changed = false;
     let mut enhanced_now = false;
@@ -185,7 +264,7 @@ async fn process_image(
         let rel = match organized_rel.clone() {
             Some(r) => r,
             None => {
-                let r = do_organize(state, &img, source_dir, output_dir).await?;
+                let r = do_organize(state, &img, output_dir).await?;
                 organized_rel = Some(r.clone());
                 r
             }
@@ -209,7 +288,7 @@ async fn process_image(
                 enhanced_now = true;
                 true
             }
-        } else if applied.iter().any(|s| s == step) {
+        } else if already_done(&applied, step) {
             false
         } else {
             let abs = output_dir.join(&rel);
@@ -220,14 +299,29 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
+            let (source, date) = (img.source_path.clone(), img.date());
             let did = tauri::async_runtime::spawn_blocking(move || {
-                run_step_blocking(&step_owned, &abs, &md)
+                let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
+                // Writing the pixels again drops what was in the file's EXIF.
+                if did {
+                    crate::exif::write_provenance(&abs, &source, date);
+                }
+                Ok::<_, anyhow::Error>(did)
             })
             .await??;
             // Snapshot the new organized state so the step can be undone.
             if did {
                 snapshots::record(state, img_id, step, &abs_for_snap).await?;
                 changed = true;
+            } else if step == COLORIZE {
+                // In colour already: say so in its history, so it is not looked at again.
+                log::info!("image {img_id} is in colour, colourize left it alone");
+                snapshots::record(state, img_id, COLORIZE_SKIPPED, &abs_for_snap).await?;
+                db::add_history(&state.db, img_id, COLORIZE_SKIPPED).await?;
+                let _ = channel.send(ProgressEvent::ImageInColour {
+                    task_id,
+                    image_id: img_id,
+                });
             }
             did
         };
@@ -254,12 +348,110 @@ async fn process_image(
     Ok(())
 }
 
-const ML_STEPS: &[&str] = &["auto_orient", "remove_lines", "restore_faces", "enhance"];
+/// Split one scan of a batch on the prints that are clearly there. A scan that
+/// is left alone is reported with no photos.
+async fn split_scan(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: SPLIT.to_string(),
+    });
+    let photos = crate::split::auto(state, img_id).await? as i64;
+    let _ = channel.send(ProgressEvent::ImageSplit {
+        task_id,
+        image_id: img_id,
+        photos,
+    });
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: SPLIT.to_string(),
+    });
+    Ok(())
+}
+
+/// Write a filed photo again in `format`, from the state it is in now, and drop
+/// the old file. Its undo history is left as it is: older states stay in the
+/// format they were saved in and are converted back when they are returned to.
+/// Returns false if there was nothing to do.
+pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat) -> Result<bool> {
+    let output_dir = state.output_dir();
+    let Some(old) = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    else {
+        return Ok(false);
+    };
+    if ArchiveFormat::of(Path::new(&old)) == format {
+        return Ok(false);
+    }
+    let new = with_ext(&old, format.ext());
+    let (from, to) = (output_dir.join(&old), output_dir.join(&new));
+    let (source, date) = (img.source_path.clone(), img.date());
+    let (read, written) = (from.clone(), to);
+    let (w, h) = tauri::async_runtime::spawn_blocking(move || {
+        let pixels = imaging::open_oriented(&read)?;
+        if let Err(e) = imaging::save_rgb(&pixels, &written) {
+            let _ = std::fs::remove_file(&written);
+            return Err(e);
+        }
+        crate::exif::write_provenance(&written, &source, date);
+        Ok::<_, anyhow::Error>(pixels.dimensions())
+    })
+    .await??;
+    db::set_image_organized(&state.db, img.id, &new).await?;
+    db::set_image_dimensions(&state.db, img.id, w as i64, h as i64).await?;
+    let _ = std::fs::remove_file(from);
+    let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
+    Ok(true)
+}
+
+/// One photo of a convert batch.
+async fn convert_photo(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: CONVERT.to_string(),
+    });
+    let img = db::get_image(&state.db, img_id)
+        .await?
+        .ok_or_else(|| anyhow!("image not found"))?;
+    convert(state, &img, state.archive_format()).await?;
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: CONVERT.to_string(),
+    });
+    Ok(())
+}
+
+const ML_STEPS: &[&str] = &[
+    "auto_orient",
+    "remove_lines",
+    COLORIZE,
+    "restore_faces",
+    "enhance",
+];
 
 /// How many photos to work on at once. Inference already uses every core and
 /// its tensors are large, so AI recipes stay nearly serial.
 fn worker_count(steps: &[String]) -> usize {
-    if steps.iter().any(|s| ML_STEPS.contains(&s.as_str())) {
+    // Splitting holds whole scans in memory, a few at a time.
+    if steps
+        .iter()
+        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT)
+    {
         return 2;
     }
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -275,9 +467,9 @@ pub async fn run(
     force: bool,
     channel: &Channel<ProgressEvent>,
 ) -> Result<String> {
-    let source_dir = state
-        .source_dir()
-        .ok_or_else(|| anyhow!("No source folder selected"))?;
+    if state.source_dir().is_none() {
+        return Err(anyhow!("No source folder selected"));
+    }
     let output_dir = state.output_dir();
     let _ = std::fs::create_dir_all(&output_dir);
 
@@ -295,8 +487,15 @@ pub async fn run(
     let cancelled = AtomicBool::new(false);
     // A bookkeeping (database) error stops the whole task, not just one photo.
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let (steps, source_dir, output_dir) = (&steps, &source_dir, &output_dir);
-    let (completed_ref, failed_ref, cancelled_ref, fatal_ref) = (&completed, &failed, &cancelled, &fatal);
+    let splitting = steps.iter().any(|s| s == SPLIT);
+    let converting = steps.iter().any(|s| s == CONVERT);
+    let ask = Ask {
+        force,
+        alone: total == 1,
+    };
+    let (steps, output_dir) = (&steps, &output_dir);
+    let (completed_ref, failed_ref, cancelled_ref, fatal_ref) =
+        (&completed, &failed, &cancelled, &fatal);
 
     stream::iter(image_ids)
         .for_each_concurrent(workers, |img_id| async move {
@@ -305,22 +504,34 @@ pub async fn run(
                 return;
             }
             let outcome: Result<()> = async {
-                let _ = channel.send(ProgressEvent::ImageStarted { task_id, image_id: img_id });
+                let _ = channel.send(ProgressEvent::ImageStarted {
+                    task_id,
+                    image_id: img_id,
+                });
                 db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
-                match process_image(state, task_id, img_id, steps, force, source_dir, output_dir, channel)
-                    .await
-                {
+                let worked = if splitting {
+                    split_scan(state, task_id, img_id, channel).await
+                } else if converting {
+                    convert_photo(state, task_id, img_id, channel).await
+                } else {
+                    process_image(state, task_id, img_id, steps, ask, output_dir, channel).await
+                };
+                match worked {
                     Ok(()) => {
                         completed_ref.fetch_add(1, Ordering::SeqCst);
-                        db::set_task_item(&state.db, task_id, img_id, "completed", None, None).await?;
+                        db::set_task_item(&state.db, task_id, img_id, "completed", None, None)
+                            .await?;
                     }
                     Err(e) => {
                         failed_ref.fetch_add(1, Ordering::SeqCst);
                         let msg = e.to_string();
                         log::error!("task {task_id} image {img_id} failed: {msg}");
-                        db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg)).await?;
+                        db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg))
+                            .await?;
                         db::set_image_failed(&state.db, img_id, &msg).await?;
-                        let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
+                        let _ = std::fs::remove_file(
+                            state.thumbnails_dir().join(format!("{img_id}.jpg")),
+                        );
                         let _ = channel.send(ProgressEvent::ImageFailed {
                             task_id,
                             image_id: img_id,
@@ -328,7 +539,10 @@ pub async fn run(
                         });
                     }
                 }
-                let (c, f) = (completed_ref.load(Ordering::SeqCst), failed_ref.load(Ordering::SeqCst));
+                let (c, f) = (
+                    completed_ref.load(Ordering::SeqCst),
+                    failed_ref.load(Ordering::SeqCst),
+                );
                 db::update_task_counts(&state.db, task_id, c, f).await?;
                 let _ = channel.send(ProgressEvent::Progress {
                     task_id,
@@ -351,7 +565,11 @@ pub async fn run(
         return Err(e);
     }
     let (completed, failed) = (completed.into_inner(), failed.into_inner());
-    let status = if cancelled.into_inner() { "cancelled" } else { "completed" };
+    let status = if cancelled.into_inner() {
+        "cancelled"
+    } else {
+        "completed"
+    };
     log::info!("task {task_id} {status}: {completed} done, {failed} failed");
     db::set_task_status(&state.db, task_id, status, None).await?;
     let _ = channel.send(ProgressEvent::TaskCompleted {
@@ -369,6 +587,8 @@ mod tests {
 
     use image::{Rgb, RgbImage};
 
+    use crate::dates::{PhotoDate, Precision};
+    use crate::models::{CropRect, ImageFilters};
     use crate::state::Settings;
 
     async fn setup(root: &Path) -> AppState {
@@ -397,6 +617,7 @@ mod tests {
                 source_dir: Some(source),
                 output_dir: Some(root.join("archive")),
                 thumbnail_size: 200,
+                archive_format: Default::default(),
             }),
             data_dir: data,
             running: AtomicBool::new(false),
@@ -412,7 +633,9 @@ mod tests {
         let task = db::create_task(&state.db, "[]", 1).await.unwrap();
         db::add_task_items(&state.db, task, &[1]).await.unwrap();
         let channel = Channel::new(|_| Ok(()));
-        run(state, task, vec![1], steps, force, &channel).await.unwrap();
+        run(state, task, vec![1], steps, force, &channel)
+            .await
+            .unwrap();
         state.finish();
     }
 
@@ -423,7 +646,10 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let state = setup_n(&root, 9).await;
             let ids: Vec<i64> = (1..=9).collect();
-            let steps: Vec<String> = ["organize", "crop", "restore_color"].iter().map(|s| s.to_string()).collect();
+            let steps: Vec<String> = ["organize", "crop", "restore_color"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             assert!(worker_count(&steps) >= 1);
             assert_eq!(worker_count(&["enhance".to_string()]), 2);
             let task = db::create_task(&state.db, "[]", 9).await.unwrap();
@@ -436,14 +662,22 @@ mod tests {
                 }
                 Ok(())
             });
-            assert_eq!(run(&state, task, ids.clone(), steps, false, &channel).await.unwrap(), "completed");
+            assert_eq!(
+                run(&state, task, ids.clone(), steps, false, &channel)
+                    .await
+                    .unwrap(),
+                "completed"
+            );
             state.finish();
 
             let out = state.output_dir();
             let mut paths = HashSet::new();
             for img in db::fetch_images(&state.db, &ids).await.unwrap() {
                 assert_eq!(img.status, "restored");
-                assert_eq!(db::applied_steps(&state.db, img.id).await.unwrap(), ["crop", "restore_color"]);
+                assert_eq!(
+                    db::applied_steps(&state.db, img.id).await.unwrap(),
+                    ["crop", "restore_color"]
+                );
                 let rel = img.organized_path.unwrap();
                 assert!(out.join(&rel).exists());
                 paths.insert(rel);
@@ -452,10 +686,15 @@ mod tests {
             let t = db::get_task(&state.db, task).await.unwrap().unwrap();
             assert_eq!((t.completed_images, t.failed_images), (9, 0));
             // Every photo reports back once, and the last report says all nine.
-            let events = events.lock().unwrap();
-            let progress: Vec<_> = events.iter().filter(|e| e.contains("\"type\":\"progress\"")).collect();
-            assert_eq!(progress.len(), 9);
-            assert!(progress.last().unwrap().contains("\"completed\":9"));
+            {
+                let events = events.lock().unwrap();
+                let progress: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"progress\""))
+                    .collect();
+                assert_eq!(progress.len(), 9);
+                assert!(progress.last().unwrap().contains("\"completed\":9"));
+            }
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
@@ -463,7 +702,8 @@ mod tests {
 
     #[test]
     fn rerun_skips_done_steps_and_edits_refile() {
-        let root: PathBuf = std::env::temp_dir().join(format!("pa_pipeline_{}", std::process::id()));
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_pipeline_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         tauri::async_runtime::block_on(async {
             let state = setup(&root).await;
@@ -474,7 +714,10 @@ mod tests {
             restore(&state, &["organize"], false).await;
             let img = get().await;
             assert_eq!(img.status, "organized");
-            assert_eq!(img.organized_path.as_deref(), Some("organized/unsorted/SCAN_0001_1.jpg"));
+            assert_eq!(
+                img.organized_path.as_deref(),
+                Some("organized/unsorted/SCAN_0001_1.jpg")
+            );
 
             restore(&state, &["organize", "crop"], false).await;
             let img = get().await;
@@ -489,7 +732,8 @@ mod tests {
             assert_eq!(db::list_snapshots(&state.db, 1).await.unwrap().len(), 1);
 
             // Dating the photo moves the cropped copy; no orphan stays behind.
-            db::update_image_meta(&state.db, 1, Some(1978), Some(6), None, true, true, false)
+            let exact = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, exact, None)
                 .await
                 .unwrap();
             refile(&state, &get().await).await.unwrap();
@@ -510,12 +754,971 @@ mod tests {
             let img = get().await;
             assert_eq!(img.status, "organized");
             assert!(db::applied_steps(&state.db, 1).await.unwrap().is_empty());
-            assert_eq!(image::image_dimensions(out.join(img.organized_path.clone().unwrap())).unwrap(), (240, 180));
+            assert_eq!(
+                image::image_dimensions(out.join(img.organized_path.clone().unwrap())).unwrap(),
+                (240, 180)
+            );
 
             reset_image(&state, &img).await.unwrap();
             let img = get().await;
             assert_eq!((img.status.as_str(), img.organized_path), ("new", None));
             assert!(!out.join(&rel).exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_crop_by_hand_counts_as_crop_and_straighten() {
+        let done = |applied: &[&str], step| {
+            let applied: Vec<String> = applied.iter().map(|s| s.to_string()).collect();
+            already_done(&applied, step)
+        };
+        assert!(done(&["manual_crop"], "crop"));
+        assert!(done(&["manual_crop"], "deskew"));
+        assert!(done(&["rotate_left", "manual_crop"], "crop"));
+        // Only those two: colour, dust and the rest still run.
+        for step in [
+            "orient",
+            "auto_orient",
+            "restore_color",
+            "remove_dust",
+            "enhance",
+        ] {
+            assert!(!done(&["manual_crop"], step), "{step}");
+        }
+        // An automatic crop does not stand in for a straighten, nor a turn for a crop.
+        assert!(done(&["crop"], "crop"));
+        assert!(!done(&["crop"], "deskew"));
+        assert!(!done(&["rotate_left", "rotate_right"], "crop"));
+        assert!(!done(&[], "crop"));
+    }
+
+    #[test]
+    fn colourizing_comes_after_the_clean_up_and_before_faces_and_the_upscale() {
+        let at = |step: &str| STEP_ORDER.iter().position(|s| *s == step).unwrap();
+        for before in [
+            "crop",
+            "auto_orient",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "remove_lines",
+        ] {
+            assert!(at(before) < at(COLORIZE), "{before}");
+        }
+        for after in ["restore_faces", "enhance"] {
+            assert!(at(COLORIZE) < at(after), "{after}");
+        }
+        // The upscale stays last, and the steps are each there once.
+        assert_eq!(STEP_ORDER.last(), Some(&"enhance"));
+        let once: HashSet<_> = STEP_ORDER.iter().collect();
+        assert_eq!(once.len(), STEP_ORDER.len());
+        // It is a model, so a batch of it runs a couple of photos at a time.
+        assert_eq!(worker_count(&[COLORIZE.to_string()]), 2);
+    }
+
+    #[test]
+    fn a_colour_photo_passed_over_counts_as_dealt_with_for_colourize_only() {
+        let done = |applied: &[&str], step| {
+            let applied: Vec<String> = applied.iter().map(|s| s.to_string()).collect();
+            already_done(&applied, step)
+        };
+        assert!(done(&[COLORIZE_SKIPPED], COLORIZE));
+        assert!(done(&["crop", COLORIZE_SKIPPED], COLORIZE));
+        assert!(done(&[COLORIZE], COLORIZE));
+        assert!(!done(&[], COLORIZE));
+        for step in [
+            "crop",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "restore_faces",
+        ] {
+            assert!(!done(&[COLORIZE_SKIPPED], step), "{step}");
+        }
+        // Passing over is not the step itself, and not a restore.
+        assert!(!done(&[COLORIZE_SKIPPED], "colorizer"));
+        assert!(!done(&[COLORIZE], COLORIZE_SKIPPED));
+    }
+
+    /// Run `steps` over `ids` and give back the progress events of the batch.
+    async fn batch(state: &AppState, ids: &[i64], steps: &[&str]) -> Vec<String> {
+        let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+        let task = db::create_task(&state.db, "[]", ids.len() as i64)
+            .await
+            .unwrap();
+        db::add_task_items(&state.db, task, ids).await.unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                seen.lock().unwrap().push(json);
+            }
+            Ok(())
+        });
+        run(state, task, ids.to_vec(), steps, false, &channel)
+            .await
+            .unwrap();
+        state.finish();
+        let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+        assert_eq!((t.completed_images, t.failed_images), (ids.len() as i64, 0));
+        let events = events.lock().unwrap().clone();
+        events
+    }
+
+    #[test]
+    fn a_batch_leaves_photos_in_colour_alone_once_and_for_all() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_in_colour_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            let ids = [1, 2, 3];
+            let applied = |id: i64| {
+                let db = state.db.clone();
+                async move { db::applied_steps(&db, id).await.unwrap() }
+            };
+            let stack = |id: i64| {
+                let db = state.db.clone();
+                async move { db::list_snapshots(&db, id).await.unwrap().len() }
+            };
+            let in_colour = |events: &[String]| {
+                events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"image_in_colour\""))
+                    .count()
+            };
+
+            // Photos in colour are not painted, and need no model to be told: none
+            // is downloaded. They are not failures, and not "restored" either.
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 3);
+            assert!(!state.models_dir().exists());
+            for id in ids {
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!((img.status.as_str(), img.error), ("organized", None));
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                assert_eq!(stack(id).await, 1);
+                let rel = img.organized_path.unwrap();
+                assert_eq!(
+                    pixels(&state, &rel),
+                    pixels(&state, &snapshot_rel_of(&state, id, 0).await)
+                );
+            }
+
+            // Run again: it is not looked at again, nothing new is stored.
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                assert_eq!(stack(id).await, 1);
+            }
+
+            // Other steps still run on it, and colourize is still not tried.
+            let events = batch(&state, &ids, &["organize", "crop", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED, "crop"]);
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.status, "restored");
+            }
+            assert!(!state.models_dir().exists());
+
+            // Undoing it back to before makes the photo open to being looked at once more.
+            for id in ids {
+                crate::commands::go_to_snapshot(&state, id, |_| 0)
+                    .await
+                    .unwrap();
+                assert!(applied(id).await.is_empty());
+            }
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 3);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.status, "organized");
+            }
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Lightness moved between two states of a photo, on average, and the chroma
+    /// the second has.
+    fn drift(before: &RgbImage, after: &RgbImage) -> (f32, f32) {
+        let lin = crate::imaging::srgb_lut();
+        let lab = |img: &RgbImage| -> Vec<(f32, f32, f32)> {
+            img.pixels()
+                .map(|p| crate::imaging::rgb_to_lab(lin, p[0], p[1], p[2]))
+                .collect()
+        };
+        let (x, y) = (lab(before), lab(after));
+        let n = x.len() as f32;
+        (
+            x.iter()
+                .zip(&y)
+                .map(|(p, q)| (p.0 - q.0).abs())
+                .sum::<f32>()
+                / n,
+            y.iter().map(|p| p.1.hypot(p.2)).sum::<f32>() / n,
+        )
+    }
+
+    #[test]
+    #[ignore = "runs the real DeOldify model (255 MB): set PHOTO_ARCHIVER_MODEL_DIR to the folder with deoldify.onnx"]
+    fn the_real_model_colours_the_grey_photos_of_a_batch_and_one_picked_by_hand() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_paint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 2).await;
+            // Scan 1 is in colour. Scan 2 is a public-domain print, grey.
+            let scan = state.source_dir().unwrap().join("SCAN_0002.jpg");
+            let print = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/assets/after-3.webp");
+            let grey = image::DynamicImage::ImageRgb8(crate::imaging::open_rgb(&print).unwrap())
+                .grayscale()
+                .resize(450, 450, image::imageops::FilterType::Lanczos3)
+                .into_rgb8();
+            crate::imaging::save_rgb(&grey, &scan).unwrap();
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            let id_of = |name: &str| {
+                let (db, name) = (state.db.clone(), name.to_string());
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT id FROM images WHERE filename = ?")
+                        .bind(name)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap()
+                }
+            };
+            let (colour_id, grey_id) = (id_of("SCAN_0001.jpg").await, id_of("SCAN_0002.jpg").await);
+            for id in [colour_id, grey_id] {
+                db::update_image_meta(&state.db, id, june, None)
+                    .await
+                    .unwrap();
+            }
+            let models = std::path::PathBuf::from(
+                std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").expect("PHOTO_ARCHIVER_MODEL_DIR"),
+            );
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            let (from, to) = (
+                models.join("deoldify.onnx"),
+                state.models_dir().join("deoldify.onnx"),
+            );
+            std::fs::hard_link(&from, &to)
+                .or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+                .unwrap();
+
+            let get = |id: i64| {
+                let db = state.db.clone();
+                async move { db::get_image(&db, id).await.unwrap().unwrap() }
+            };
+            let applied = |id: i64| {
+                let db = state.db.clone();
+                async move { db::applied_steps(&db, id).await.unwrap() }
+            };
+            let stack = |id: i64| {
+                let db = state.db.clone();
+                async move { db::list_snapshots(&db, id).await.unwrap().len() }
+            };
+            let tip = |id: i64| {
+                let state = &state;
+                async move { pixels(state, &get(id).await.organized_path.unwrap()) }
+            };
+            let in_colour = |events: &[String]| {
+                events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"image_in_colour\""))
+                    .count()
+            };
+
+            // In a batch the grey photo is painted and the one in colour is not.
+            let events = batch(&state, &[colour_id, grey_id], &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 1);
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED]);
+            assert_eq!(applied(grey_id).await, [COLORIZE]);
+            assert_eq!(get(colour_id).await.status, "organized");
+            assert_eq!(get(grey_id).await.status, "restored");
+            assert_eq!((stack(colour_id).await, stack(grey_id).await), (1, 1));
+            let base = pixels(&state, &snapshot_rel_of(&state, grey_id, 0).await);
+            let painted = tip(grey_id).await;
+            let (moved, chroma) = drift(&base, &painted);
+            println!("batch: lightness moved {moved:.3}, chroma {chroma:.1}");
+            assert!(moved < 0.5, "lightness moved {moved}");
+            assert!(chroma > 5.0, "chroma {chroma}");
+            let abs = state
+                .output_dir()
+                .join(get(grey_id).await.organized_path.unwrap());
+            assert_eq!(
+                text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                Some("Source: SCAN_0002.jpg")
+            );
+            let colour = tip(colour_id).await;
+
+            // Run again: nothing happens.
+            let events = batch(&state, &[colour_id, grey_id], &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            assert_eq!((stack(colour_id).await, stack(grey_id).await), (1, 1));
+            assert_eq!(tip(grey_id).await, painted);
+
+            // One photo picked by hand is painted though it is in colour, also
+            // after a batch passed it over.
+            batch(&state, &[colour_id], &["organize", COLORIZE]).await;
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED, COLORIZE]);
+            assert_eq!(stack(colour_id).await, 2);
+            let repainted = tip(colour_id).await;
+            assert_ne!(repainted, colour);
+            let (moved, _) = drift(&colour, &repainted);
+            assert!(moved < 0.5, "lightness moved {moved}");
+
+            // And it is one step to undo.
+            crate::commands::go_to_snapshot(&state, colour_id, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(tip(colour_id).await, colour);
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED]);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_crop_by_hand_is_one_undoable_step_that_recipes_leave_alone() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_hand_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            let size = || async {
+                let rel = get().await.organized_path.unwrap();
+                image::image_dimensions(out.join(rel)).unwrap()
+            };
+            let applied = || async { db::applied_steps(&state.db, 1).await.unwrap() };
+            let stack = || async { db::list_snapshots(&state.db, 1).await.unwrap().len() };
+            let state_ref = &state;
+            let hand = |angle: f64| async move {
+                let rect = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(state_ref, 1, angle, rect).await
+            };
+
+            // A photo that was never filed is filed, then cropped, as a step of its own.
+            assert_eq!(get().await.status, "new");
+            let thumb = state.thumbnails_dir().join("1.jpg");
+            std::fs::write(&thumb, b"stale").unwrap();
+            let img = hand(0.0).await.unwrap();
+            assert_eq!(img.status, "restored");
+            assert_eq!((img.width, img.height), (Some(120), Some(90)));
+            assert_eq!(size().await, (120, 90));
+            assert_eq!(applied().await, ["manual_crop"]);
+            assert_eq!(stack().await, 1);
+            assert!(
+                !thumb.exists(),
+                "the thumbnail is made again from the new copy"
+            );
+            let by_step = ImageFilters {
+                step: Some("manual_crop".into()),
+                ..Default::default()
+            };
+            assert_eq!(db::list_image_ids(&state.db, &by_step).await.unwrap(), [1]);
+
+            // A recipe asking for the automatic crop and straighten leaves it be.
+            restore(&state, &["organize", "crop", "deskew"], false).await;
+            assert_eq!(applied().await, ["manual_crop"]);
+            assert_eq!((size().await, stack().await), ((120, 90), 1));
+            // …but the other steps still run on top of it.
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            assert_eq!(applied().await, ["manual_crop", "restore_color"]);
+            assert_eq!(size().await, (120, 90));
+
+            // Undo brings the full copy back, and now the recipe does crop it.
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 2)
+                .await
+                .unwrap();
+            assert_eq!((size().await, applied().await.len()), ((240, 180), 0));
+            assert_eq!(get().await.status, "organized");
+            restore(&state, &["organize", "crop"], false).await;
+            assert_eq!(applied().await, ["crop"]);
+            let auto = size().await;
+            assert!(
+                auto.0 < 240 && auto.1 < 180 && auto != (120, 90),
+                "{auto:?}"
+            );
+
+            // By hand on top of the automatic crop; the recipe does neither again.
+            hand(2.5).await.unwrap();
+            assert_eq!(applied().await, ["crop", "manual_crop"]);
+            let framed = size().await;
+            assert!(framed.0 < auto.0 && framed.1 < auto.1, "{framed:?}");
+            restore(&state, &["organize", "crop", "deskew"], false).await;
+            assert_eq!(applied().await, ["crop", "manual_crop"]);
+            assert_eq!((size().await, stack().await), (framed, 2));
+
+            // Undo and redo walk over it like over any step.
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                (size().await, applied().await),
+                (auto, ["crop"].map(String::from).to_vec())
+            );
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                .await
+                .unwrap();
+            assert_eq!((size().await, applied().await.len()), (framed, 2));
+            let img = get().await;
+            assert_eq!(
+                (img.width, img.height),
+                (Some(framed.0 as i64), Some(framed.1 as i64))
+            );
+
+            // A crop that cannot be made changes nothing; neither does a busy photo.
+            let bad = CropRect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 1.0,
+            };
+            assert!(crate::commands::crop_one(&state, 1, 0.0, bad)
+                .await
+                .is_err());
+            assert!(hand(60.0).await.is_err());
+            state.set_busy(&[1]);
+            assert!(hand(0.0).await.is_err());
+            state.release(1);
+            assert_eq!(
+                (size().await, applied().await.len(), stack().await),
+                (framed, 2, 2)
+            );
+
+            // Starting over goes back to the scan and forgets the crop by hand.
+            restore(&state, &["organize"], true).await;
+            assert_eq!((size().await, applied().await.len()), ((240, 180), 0));
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn iphone_photos_are_scanned_filed_and_shown_and_a_broken_one_only_fails_itself() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_heic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let (source, out) = (state.source_dir().unwrap(), state.output_dir());
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            std::fs::create_dir_all(source.join("1978/06")).unwrap();
+            std::fs::copy(
+                fixtures.join("iphone-like.heic"),
+                source.join("IMG_0001.HEIC"),
+            )
+            .unwrap();
+            std::fs::copy(
+                fixtures.join("plain.heic"),
+                source.join("1978/06/SCAN_0002_Strand.heif"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.join("IMG_0003.heic"),
+                b"\0\0\0\x18ftypheic\0\0\0\0heic",
+            )
+            .unwrap();
+            assert_eq!(
+                crate::scan::scan_source(&state.db, source.clone())
+                    .await
+                    .unwrap(),
+                3
+            );
+
+            let by_name = |name: &str| {
+                let name = name.to_string();
+                let db = state.db.clone();
+                async move {
+                    let id: i64 = sqlx::query_scalar("SELECT id FROM images WHERE filename = ?")
+                        .bind(name)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap();
+                    db::get_image(&db, id).await.unwrap().unwrap()
+                }
+            };
+            let (phone, strand, broken) = (
+                by_name("IMG_0001.HEIC").await,
+                by_name("SCAN_0002_Strand.heif").await,
+                by_name("IMG_0003.heic").await,
+            );
+            // The size is that of the photo as shown, turned; a broken one has none.
+            assert_eq!((phone.width, phone.height), (Some(120), Some(180)));
+            assert_eq!((strand.width, strand.height), (Some(96), Some(64)));
+            assert_eq!((strand.year, strand.month), (Some(1978), Some(6)));
+            assert_eq!((broken.width, broken.height), (None, None));
+
+            // Thumbnails, the large view and duplicate finding all take them.
+            let thumb = state.thumbnails_dir().join("phone.jpg");
+            let jpeg =
+                crate::thumbnails::ensure_thumbnail(&source.join("IMG_0001.HEIC"), &thumb, 64)
+                    .unwrap();
+            assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+            assert_eq!(image::image_dimensions(&thumb).unwrap(), (43, 64));
+            let shown = crate::imaging::displayable(&source.join("IMG_0001.HEIC")).unwrap();
+            assert_eq!(shown[..2], [0xFF, 0xD8]);
+            assert!(crate::hash::phash(&source.join("IMG_0001.HEIC")).is_ok());
+            assert!(crate::hash::phash(&source.join("IMG_0003.heic")).is_err());
+
+            // Restoring works for the two and fails the third, and only that one.
+            let ids = [phone.id, strand.id, broken.id];
+            let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+            db::add_task_items(&state.db, task, &ids).await.unwrap();
+            let steps = ["organize", "orient", "crop"].map(String::from).to_vec();
+            let channel = Channel::new(|_| Ok(()));
+            run(&state, task, ids.to_vec(), steps, false, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (2, 1));
+
+            let phone = by_name("IMG_0001.HEIC").await;
+            let filed = out.join(phone.organized_path.as_ref().unwrap());
+            assert!(phone
+                .organized_path
+                .unwrap()
+                .ends_with(&format!("IMG_0001_{}.jpg", phone.id)));
+            assert_eq!(std::fs::read(&filed).unwrap()[..2], [0xFF, 0xD8]);
+            let (w, h) = image::image_dimensions(&filed).unwrap();
+            assert!(w <= 120 && h <= 180 && h > w, "{w}×{h}");
+            let strand = by_name("SCAN_0002_Strand.heif").await;
+            assert_eq!(
+                strand.organized_path,
+                Some(format!(
+                    "organized/1978/1978-06_SCAN_0002_{}.jpg",
+                    strand.id
+                ))
+            );
+            assert_eq!(strand.status, "restored");
+            let broken = by_name("IMG_0003.heic").await;
+            assert_eq!(broken.status, "failed");
+            assert!(broken.error.unwrap().contains("HEIC"));
+            assert!(broken.organized_path.is_none());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn changing_the_precision_moves_the_filed_copy() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_rough_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            restore(&state, &["organize"], false).await;
+
+            let date = |y, m, p| PhotoDate::new(Some(y), m, p);
+            let steps = [
+                (
+                    date(1975, None, Precision::Circa),
+                    "organized/1975/1975-ca_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, Some(6), Precision::Decade),
+                    "organized/1970s/1970s_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, None, Precision::Exact),
+                    "organized/1975/1975_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, Some(6), Precision::Exact),
+                    "organized/1975/1975-06_SCAN_0001_1.jpg",
+                ),
+                (
+                    date(1975, None, Precision::Circa),
+                    "organized/1975/1975-ca_SCAN_0001_1.jpg",
+                ),
+            ];
+            let mut previous = "organized/unsorted/SCAN_0001_1.jpg".to_string();
+            for (date, want) in steps {
+                db::update_image_meta(&state.db, 1, date, None)
+                    .await
+                    .unwrap();
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(refile(&state, &img).await.unwrap().as_deref(), Some(want));
+                assert_eq!(img.date(), date);
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(img.organized_path.as_deref(), Some(want));
+                assert!(out.join(want).exists());
+                assert!(!out.join(&previous).exists(), "{previous} was left behind");
+                previous = want.to_string();
+            }
+
+            // The copy says what the date really is, and the old folders are gone.
+            let file = std::fs::File::open(out.join(&previous)).unwrap();
+            let exif = ::exif::Reader::new()
+                .read_from_container(&mut std::io::BufReader::new(file))
+                .unwrap();
+            let note = exif
+                .get_field(::exif::Tag::ImageDescription, ::exif::In::PRIMARY)
+                .unwrap();
+            assert!(note
+                .display_value()
+                .to_string()
+                .contains("date: circa 1975"));
+            assert!(!out.join("organized/1970s").exists());
+            assert!(!out.join("organized/unsorted").exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn set_format(state: &AppState, format: ArchiveFormat) {
+        state.settings.lock().unwrap().archive_format = format;
+    }
+
+    fn pixels(state: &AppState, rel: &str) -> RgbImage {
+        crate::imaging::open_rgb(&state.output_dir().join(rel)).unwrap()
+    }
+
+    fn text(path: &Path, tag: ::exif::Tag) -> Option<String> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .ok()?;
+        match &exif.get_field(tag, ::exif::In::PRIMARY)?.value {
+            ::exif::Value::Ascii(v) => Some(String::from_utf8_lossy(&v[0]).into_owned()),
+            _ => None,
+        }
+    }
+
+    async fn snapshot_rel(state: &AppState, seq: i64) -> String {
+        snapshot_rel_of(state, 1, seq).await
+    }
+
+    async fn snapshot_rel_of(state: &AppState, id: i64, seq: i64) -> String {
+        db::snapshot_path_at(&state.db, id, seq)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_upscaled_copy_is_a_jpeg_whatever_the_archive_is() {
+        for (organized, enhanced) in [
+            ("organized/unsorted/a_1.jpg", "enhanced/unsorted/a_1.jpg"),
+            (
+                "organized/Wedding/1978/1978-06_a.b_1.tif",
+                "enhanced/Wedding/1978/1978-06_a.b_1.jpg",
+            ),
+            (
+                "organized/1970s/1970s_a_1.png",
+                "enhanced/1970s/1970s_a_1.jpg",
+            ),
+        ] {
+            assert_eq!(enhanced_rel(organized), enhanced);
+        }
+    }
+
+    #[test]
+    fn a_jpeg_archive_keeps_its_scan_and_its_date_through_the_steps() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_jpeg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, june, None)
+                .await
+                .unwrap();
+            restore(&state, &["organize"], false).await;
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            let rel = img.organized_path.unwrap();
+            assert_eq!(rel, "organized/1978/1978-06_SCAN_0001_1.jpg");
+            assert_eq!(
+                pixels(&state, &rel),
+                crate::imaging::open_rgb(&state.source_dir().unwrap().join("SCAN_0001.jpg"))
+                    .unwrap()
+            );
+
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let abs = state.output_dir().join(&rel);
+            assert_eq!(
+                text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                Some("Source: SCAN_0001.jpg")
+            );
+            for seq in 0..=2 {
+                assert_eq!(
+                    snapshot_rel(&state, seq).await,
+                    format!(".snapshots/1/{seq}.jpg")
+                );
+            }
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_in_a_tiff_or_png_archive_works_like_any_other() {
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_lossless_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup(&root).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let scan = state.source_dir().unwrap().join("SCAN_0001.jpg");
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None)
+                    .await
+                    .unwrap();
+
+                restore(&state, &["organize"], false).await;
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                let rel = img.organized_path.unwrap();
+                assert_eq!(rel, format!("organized/1978/1978-06_SCAN_0001_1.{ext}"));
+                let filed = pixels(&state, &rel);
+                assert_eq!(filed, crate::imaging::open_rgb(&scan).unwrap());
+                assert_eq!(
+                    snapshot_rel(&state, 0).await,
+                    format!(".snapshots/1/0.{ext}")
+                );
+
+                restore(&state, &["organize", "crop", "restore_color"], false).await;
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
+                assert_eq!(img.status, "restored");
+                let tip = pixels(&state, &rel);
+                assert!(tip.width() < 240 && tip.height() < 180);
+                assert_eq!(
+                    db::applied_steps(&state.db, 1).await.unwrap(),
+                    ["crop", "restore_color"]
+                );
+                for seq in 0..=2 {
+                    let snap = snapshot_rel(&state, seq).await;
+                    assert_eq!(snap, format!(".snapshots/1/{seq}.{ext}"));
+                    assert!(out.join(snap).exists());
+                }
+
+                // The date and the source are still in the file after two steps.
+                let abs = out.join(&rel);
+                assert_eq!(
+                    text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1978:06:01 00:00:00")
+                );
+                assert_eq!(
+                    text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Source: SCAN_0001.jpg")
+                );
+
+                // Undo and redo give back exactly the pixels, since nothing was lossy.
+                let (id, state_ref) = (1, &state);
+                crate::commands::go_to_snapshot(state_ref, id, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(pixels(&state, &rel), filed);
+                assert_eq!(
+                    text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1978:06:01 00:00:00")
+                );
+                crate::commands::go_to_snapshot(state_ref, id, |_| 2)
+                    .await
+                    .unwrap();
+                assert_eq!(pixels(&state, &rel), tip);
+
+                // A crop by hand is one more state in the same format.
+                let rect = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                let framed = crate::commands::crop_one(&state, 1, 0.0, rect)
+                    .await
+                    .unwrap();
+                let by_hand = pixels(&state, &rel);
+                assert!(by_hand.width() < tip.width() && by_hand.height() < tip.height());
+                assert_eq!(
+                    (framed.width, framed.height),
+                    (Some(by_hand.width() as i64), Some(by_hand.height() as i64))
+                );
+                assert_eq!(
+                    snapshot_rel(&state, 3).await,
+                    format!(".snapshots/1/3.{ext}")
+                );
+                assert_eq!(
+                    text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Source: SCAN_0001.jpg")
+                );
+
+                // Dating it again moves the file and keeps its format.
+                let year = PhotoDate::new(Some(1979), None, Precision::Exact);
+                db::update_image_meta(&state.db, 1, year, None)
+                    .await
+                    .unwrap();
+                let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                let moved = refile(&state, &img).await.unwrap().unwrap();
+                assert_eq!(moved, format!("organized/1979/1979_SCAN_0001_1.{ext}"));
+                assert!(!out.join(&rel).exists());
+                assert_eq!(pixels(&state, &moved), by_hand);
+                assert_eq!(
+                    text(&out.join(&moved), ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1979:01:01 00:00:00")
+                );
+
+                // The grid, the large view and the duplicate finder read it.
+                let abs = out.join(&moved);
+                let shown = crate::imaging::displayable(&abs).unwrap();
+                match format {
+                    ArchiveFormat::Png => assert_eq!(shown, std::fs::read(&abs).unwrap()),
+                    _ => assert_eq!(shown[..2], [0xFF, 0xD8], "a TIFF is shown as a JPEG"),
+                }
+                let dest = root.join("thumb.jpg");
+                assert!(!crate::thumbnails::ensure_thumbnail(&abs, &dest, 64)
+                    .unwrap()
+                    .is_empty());
+                let (a, b) = (
+                    crate::hash::phash(&abs).unwrap(),
+                    crate::hash::phash(&out.join(&moved)).unwrap(),
+                );
+                assert_eq!(a, b);
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn converting_the_archive_keeps_every_step_to_go_back_to() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_convert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            db::update_image_meta(&state.db, 1, june, None)
+                .await
+                .unwrap();
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let jpeg = get().await.organized_path.unwrap();
+            assert_eq!(jpeg, "organized/1978/1978-06_SCAN_0001_1.jpg");
+            let tip = pixels(&state, &jpeg);
+            let base = pixels(&state, &snapshot_rel(&state, 0).await);
+
+            // Nothing is converted until it is asked for.
+            set_format(&state, ArchiveFormat::Tiff);
+            assert_eq!(get().await.organized_path.as_deref(), Some(jpeg.as_str()));
+            let filed = db::filed_photos(&state.db).await.unwrap();
+            assert_eq!(filed, [(1, jpeg.clone())]);
+
+            restore(&state, &[CONVERT], false).await;
+            let img = get().await;
+            let tiff = "organized/1978/1978-06_SCAN_0001_1.tif";
+            assert_eq!(img.organized_path.as_deref(), Some(tiff));
+            assert!(!out.join(&jpeg).exists());
+            assert_eq!(pixels(&state, tiff), tip);
+            assert_eq!(
+                text(&out.join(tiff), ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                (img.status.as_str(), img.width, img.height),
+                (
+                    "restored",
+                    Some(tip.width() as i64),
+                    Some(tip.height() as i64)
+                )
+            );
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                ["crop", "restore_color"]
+            );
+            assert_eq!(snapshot_rel(&state, 0).await, ".snapshots/1/0.jpg");
+            assert_eq!(snapshot_rel(&state, 2).await, ".snapshots/1/2.jpg");
+
+            // Going back reaches the old states, written in the new format.
+            crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, tiff), base);
+            crate::commands::go_to_snapshot(&state, 1, |_| 2)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, tiff), tip);
+
+            // Work done afterwards is saved in the new format, next to the old states.
+            crate::commands::go_to_snapshot(&state, 1, |_| 1)
+                .await
+                .unwrap();
+            restore(&state, &["organize", "remove_dust"], false).await;
+            assert_eq!(snapshot_rel(&state, 2).await, ".snapshots/1/2.tif");
+            assert_eq!(snapshot_rel(&state, 1).await, ".snapshots/1/1.jpg");
+
+            // A photo that is in the format already is left alone, and a date
+            // change moves it without changing its format.
+            let year = PhotoDate::new(Some(1979), None, Precision::Exact);
+            db::update_image_meta(&state.db, 1, year, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                refile(&state, &get().await).await.unwrap().as_deref(),
+                Some("organized/1979/1979_SCAN_0001_1.tif")
+            );
+            assert!(!convert(&state, &get().await, ArchiveFormat::Tiff)
+                .await
+                .unwrap());
+
+            // And back again, to a JPEG.
+            let before = pixels(&state, &get().await.organized_path.unwrap());
+            set_format(&state, ArchiveFormat::Jpeg);
+            restore(&state, &[CONVERT], false).await;
+            let back = get().await.organized_path.unwrap();
+            assert_eq!(back, "organized/1979/1979_SCAN_0001_1.jpg");
+            assert!(!out.join("organized/1979/1979_SCAN_0001_1.tif").exists());
+            let after = pixels(&state, &back);
+            assert_eq!(after.dimensions(), before.dimensions());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_converted_stays_as_it_was() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_convert_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let abs = state.output_dir().join(&rel);
+            std::fs::write(&abs, b"not a picture").unwrap();
+
+            set_format(&state, ArchiveFormat::Png);
+            restore(&state, &[CONVERT], false).await;
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(img.status, "failed");
+            assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
+            assert_eq!(std::fs::read(&abs).unwrap(), b"not a picture");
+            assert!(!abs.with_extension("png").exists());
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

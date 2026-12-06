@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { updater } from './lib/updater.svelte'
   import { getCurrentWebview } from '@tauri-apps/api/webview'
   import { store } from './lib/store.svelte'
   import Titlebar from './lib/shell/Titlebar.svelte'
@@ -23,6 +24,7 @@
 
   onMount(() => {
     store.init()
+    updater.init()
 
     let unlistenDrop: (() => void) | undefined
     void getCurrentWebview()
@@ -90,8 +92,12 @@
     } else if (mod && k === 'z' && store.view === 'grid' && store.focusedId != null && store.selected.size <= 1) {
       e.preventDefault()
       store.undoRedo(store.focusedId, e.shiftKey)
-    } else if (store.view === 'duplicates' || mod || e.altKey) {
+    } else if (store.view === 'duplicates' || store.editing || mod || e.altKey) {
       return
+    } else if (k === 'x') {
+      store.startCrop()
+    } else if (k === 's') {
+      store.startSplit()
     } else if (e.key === '[') {
       store.rotateTargets(false)
     } else if (e.key === ']') {
@@ -112,7 +118,7 @@
   }
 </script>
 
-<svelte:window onkeydown={onKey} onclick={releaseFocus} />
+<svelte:window onkeydown={onKey} onclick={releaseFocus} oncontextmenu={(e) => e.preventDefault()} />
 
 <Titlebar />
 

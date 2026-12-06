@@ -5,6 +5,8 @@
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
+  import Crop from './Crop.svelte'
+  import Split from './Split.svelte'
 
   type Variant = 'source' | 'organized' | 'enhanced'
 
@@ -15,7 +17,7 @@
   let loadingImg = $state(false)
   let comparing = $state(false)
   let split = $state(50)
-  let snap = $state({ pos: 0, max: 0 })
+  let snap = $state({ pos: 0, max: 0, back: false })
   // Holding O shows the untouched scan for as long as the key is down.
   let peeking = $state(false)
 
@@ -57,7 +59,7 @@
       if (beforeUrl) URL.revokeObjectURL(beforeUrl)
       beforeUrl = null
     } else if (!variants.includes(variant)) {
-      variant = 'source'
+      variant = img.organized_path ? 'organized' : 'source'
     }
     void load(img.id)
   })
@@ -69,7 +71,11 @@
       if (store.focusedId !== id) return URL.revokeObjectURL(next)
       if (url) URL.revokeObjectURL(url)
       url = next
-      snap = { pos: t.pos, max: t.steps.length }
+      snap = {
+        pos: t.pos,
+        max: t.steps.length,
+        back: t.pos === 1 ? t.base_available : !!t.steps.find((s) => s.seq === t.pos - 1)?.available,
+      }
       if (comparing) await loadBefore(id)
     } catch (e) {
       store.fail(e)
@@ -158,13 +164,38 @@
     }
   })
 
+  $effect(() => {
+    if (!store.editing) return
+    comparing = false
+    peeking = false
+    resetZoom()
+  })
+
+  // Moving on to another photo, say by saving a date, ends a crop or split that was not applied.
+  let editedId: number | null = null
+  $effect(() => {
+    if (!store.editing) return void (editedId = null)
+    const id = store.focusedId
+    if (editedId == null) editedId = id
+    else if (id !== editedId) {
+      store.cropping = false
+      store.splitting = false
+    }
+  })
+
+  // Leaving the large view ends a crop or split that was not applied.
+  $effect(() => () => {
+    store.cropping = false
+    store.splitting = false
+  })
+
   function history(redo: boolean) {
     if (image) store.undoRedo(image.id, redo)
   }
 
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (store.view !== 'loupe' || e.defaultPrevented) return
+      if (store.view !== 'loupe' || e.defaultPrevented || store.editing) return
       const t = e.target as HTMLElement
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
       if (store.settingsOpen || store.shortcutsOpen || store.confirmRequest || store.menu) return
@@ -210,7 +241,7 @@
 
 <div class="@container flex h-full min-w-0 flex-col">
   <div class="flex h-11 shrink-0 items-center gap-2 border-b border-line px-2">
-    <button class="btn-sm" onclick={() => (store.view = 'grid')} title="Back to grid (Esc)">
+    <button class="btn-sm" disabled={store.editing} onclick={() => (store.view = 'grid')} title="Back to grid (Esc)">
       <Icon name="arrowLeft" size={13} />Grid
     </button>
     {#if image}
@@ -220,7 +251,12 @@
       <span class="shrink-0 text-xs tabular-nums @max-xl:hidden {image.year == null ? 'text-warning' : 'text-ink-dim'}">{dateLabel(image) ?? 'no date'}</span>
       <span class="shrink-0 text-xs text-ink-faint tabular-nums @max-xl:hidden">{idx + 1} / {store.total}</span>
 
-      <div class="ml-auto flex shrink-0 items-center gap-1">
+      {#if store.cropping}
+        <span class="ml-auto shrink-0 text-xs text-ink-dim">Crop and straighten</span>
+      {:else if store.splitting}
+        <span class="ml-auto shrink-0 text-xs text-ink-dim">Split into photos</span>
+      {/if}
+      <div class="ml-auto flex shrink-0 items-center gap-1" class:hidden={store.editing}>
         {#if variants.length > 2}
           <div class="seg mr-1">
             <button aria-pressed={variant === 'organized'} onclick={() => pick('organized')} title="The restored copy at its scanned size">1×</button>
@@ -253,25 +289,37 @@
           {scale === 1 ? 'Fit' : `${Math.round(scale * 100)}%`}
         </button>
         <div class="mx-1 h-4 w-px bg-line @max-xl:hidden"></div>
-        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={snap.pos <= 0} onclick={() => history(false)}>
+        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={snap.pos <= 0 || !snap.back} onclick={() => history(false)}>
           <Icon name="undo" size={15} />
         </button>
         <button class="icon-btn @max-xl:hidden" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={snap.pos >= snap.max} onclick={() => history(true)}>
           <Icon name="redo" size={15} />
         </button>
-        <button class="icon-btn @max-xl:hidden" title="Rotate left ([)" aria-label="Rotate left" onclick={() => store.rotateTargets(false)}>
+        <button class="icon-btn @max-xl:hidden" title="Rotate left ([)" aria-label="Rotate left" disabled={image.parts > 0} onclick={() => store.rotateTargets(false)}>
           <Icon name="rotateCcw" size={15} />
         </button>
-        <button class="icon-btn @max-xl:hidden" title="Rotate right (])" aria-label="Rotate right" onclick={() => store.rotateTargets(true)}>
+        <button class="icon-btn @max-xl:hidden" title="Rotate right (])" aria-label="Rotate right" disabled={image.parts > 0} onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
+        </button>
+        <button class="icon-btn" title="Crop and straighten by hand (X)" aria-label="Crop by hand" disabled={store.busy || image.parts > 0} onclick={() => store.startCrop()}>
+          <Icon name="crop" size={15} />
+        </button>
+        <button class="icon-btn" title="Split a scan with several photos (S)" aria-label="Split into photos" disabled={store.busy || image.parts > 0} onclick={() => store.startSplit()}>
+          <Icon name="split" size={15} />
         </button>
       </div>
     {/if}
   </div>
 
+  {#if store.cropping && image}
+    {#key image.id}<Crop {image} />{/key}
+  {:else if store.splitting && image}
+    {#key image.id}<Split {image} />{/key}
+  {/if}
   <div
     bind:this={stageEl}
     class="relative min-h-0 flex-1 overflow-hidden bg-[#0e0c0a]"
+    class:hidden={store.editing}
     class:cursor-ew-resize={comparing}
     class:cursor-grab={!comparing && scale > 1 && !panning}
     class:cursor-grabbing={panning}
@@ -350,7 +398,12 @@
     {/if}
   </div>
 
-  <div bind:this={stripEl} data-thumb-root class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2">
+  <div
+    bind:this={stripEl}
+    data-thumb-root
+    inert={store.editing}
+    class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2 transition-opacity {store.editing ? 'opacity-40' : ''}"
+  >
     {#each store.images as img (img.id)}
       {@const active = img.id === store.focusedId}
       <button

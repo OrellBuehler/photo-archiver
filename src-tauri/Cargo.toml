@@ -1,6 +1,6 @@
 [package]
 name = "photo-archiver"
-version = "0.5.0"
+version = "0.6.0"
 description = "Desktop app for restoring and organizing scanned old photos"
 authors = ["Orell Bühler <me@orellbuehler.ch>"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -31,6 +31,8 @@ tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 image = "0.25"
+tiff = "0.11"
+crc32fast = "1"
 imageproc = "0.27"
 walkdir = "2"
 regex = "1"
@@ -44,10 +46,19 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 ndarray = "0.17"
 ureq = "3"
 image_hasher = "3"
+# Pure-Rust HEIC/HEIF (iPhone photos); see heic.rs for why this one.
+zune-heic = "0.5"
+moxcms = "0.8"
 tauri-plugin-opener = "2.5.4"
 rayon = "1"
 futures-util = "0.3"
 tokio = { version = "1", features = ["sync"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+
+# HEVC decoding is unusably slow unoptimised, which would make `tauri dev` crawl.
+[profile.dev.package.zune-heic]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

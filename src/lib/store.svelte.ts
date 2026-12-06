@@ -14,28 +14,42 @@ import {
   pickOutputFolder,
   pickSourceFolder,
   redoImage,
+  rejoinScan,
   resetImages,
   revealImage,
   scanSource,
   setFolder,
   setSourceFolder,
+  splitScan,
   startBatch,
   undoImage,
+  clearHistory,
+  goToStep,
+  getImage,
+  manualCrop,
   updateImage,
   updateSettings,
+  convertiblePhotos,
 } from './api'
+import type { Precision } from './dates'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
+  ARCHIVE_FORMATS,
+  CONVERT_STEP,
   MONTHS,
+  SPLIT_STEP,
   STATUS,
   plural,
   type AppSettings,
+  type ArchiveFormat,
+  type CropRect,
   type FilterCounts,
   type Image,
   type ImageFilters,
   type ModelDownload,
   type ModelEvent,
   type ProgressEvent,
+  type Region,
   type Task,
 } from './types'
 
@@ -46,6 +60,7 @@ const emptyCounts: FilterCounts = {
   steps: [],
   folders: [],
   total: 0,
+  split_scans: 0,
 }
 
 const PAGE = 120
@@ -69,6 +84,7 @@ export interface Meta {
   title: string | null
   year: number | null
   month: number | null
+  date_precision: Precision
   folder: string | null
 }
 
@@ -81,6 +97,12 @@ interface ActiveTask {
   /// The step each photo in flight is on (several are restored at once).
   steps: Record<number, string>
   startedAt: number
+  /// What a batch that splits scans has done so far.
+  splitScans: number
+  splitPhotos: number
+  left: number
+  /// Photos a colourize passed over because they are in colour.
+  inColour: number
 }
 
 export interface Toast {
@@ -123,6 +145,13 @@ function savePref(key: string, value: unknown) {
   } catch {}
 }
 
+/// The saved "same as last", which older versions stored without a precision.
+function loadLastMeta(): Omit<Meta, 'title'> | null {
+  const m = loadPref<Partial<Omit<Meta, 'title'>> | null>('lastMeta', null)
+  if (!m) return null
+  return { year: m.year ?? null, month: m.month ?? null, date_precision: m.date_precision ?? 'exact', folder: m.folder ?? null }
+}
+
 class AppStore {
   settings = $state<AppSettings | null>(null)
   ready = $state(false)
@@ -147,10 +176,18 @@ class AppStore {
   gridSize = $state(loadPref('gridSize', 150))
   gridFit = $state(loadPref('gridFit', true))
   settingsOpen = $state(false)
+  /// Filed photos that are not in the archive format of the settings.
+  convertible = $state<number[]>([])
   shortcutsOpen = $state(false)
+  /// The large view is cropping its photo by hand.
+  cropping = $state(false)
+  /// The large view is marking the photos on a scan to split it.
+  splitting = $state(false)
+  /// The scan whose photos are listed, for the title of that place.
+  scanName = $state('')
 
   /// The date/folder last typed in, for "same as last photo".
-  lastMeta = $state<Omit<Meta, 'title'> | null>(loadPref('lastMeta', null))
+  lastMeta = $state<Omit<Meta, 'title'> | null>(loadLastMeta())
   /// Which inspector field to focus once the next photo's form mounts.
   refocus = $state<MetaField | null>(null)
 
@@ -188,9 +225,23 @@ class AppStore {
     return this.images.find((i) => i.id === this.focusedId) ?? null
   }
 
+  /// A photo is being cropped or split by hand in the large view.
+  get editing() {
+    return this.cropping || this.splitting
+  }
+
   get hasPlace() {
     const f = this.filters
-    return f.year != null || f.month != null || f.status != null || f.folder != null || f.year_unknown
+    return (
+      f.year != null ||
+      f.decade != null ||
+      f.month != null ||
+      f.status != null ||
+      f.folder != null ||
+      f.year_unknown ||
+      !!f.split ||
+      f.parent != null
+    )
   }
 
   get hasFilters() {
@@ -200,9 +251,12 @@ class AppStore {
   /// What the main view is showing, in words.
   get placeLabel() {
     const f = this.filters
+    if (f.split) return 'Split scans'
+    if (f.parent != null) return this.scanName ? `Photos from ${this.scanName}` : 'Photos from one scan'
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
     if (f.year_unknown) return 'Needs a date'
+    if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
     return 'All photos'
   }
@@ -379,8 +433,25 @@ class AppStore {
   }
 
   async setThumbnailSize(size: number) {
-    this.settings = await updateSettings(size)
+    this.settings = await updateSettings({ thumbnailSize: size })
     this.bustThumbs()
+  }
+
+  async setArchiveFormat(format: ArchiveFormat) {
+    try {
+      this.settings = await updateSettings({ archiveFormat: format })
+      await this.refreshConvertible()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  async refreshConvertible() {
+    try {
+      this.convertible = await convertiblePhotos()
+    } catch (e) {
+      this.fail(e)
+    }
   }
 
   // ── Listing ─────────────────────────────────────────────────────────────────
@@ -399,9 +470,19 @@ class AppStore {
       let images = list.images
       const present = new Set(images.map((i) => i.id))
       if (this.focusedId != null && !present.has(this.focusedId)) {
-        if (keep && keep.id === this.focusedId) {
+        // The large view stays on its photo, like a develop screen: a restore
+        // that moves it out of this list must not swap in its neighbour.
+        const pinned =
+          keep && keep.id === this.focusedId
+            ? keep
+            : this.view === 'loupe'
+              ? await getImage(this.focusedId).catch(() => null)
+              : null
+        if (this.focusedId == null || present.has(this.focusedId)) {
+          // Focus moved on while the photo was being looked up.
+        } else if (pinned && pinned.id === this.focusedId) {
           images = [...images]
-          images.splice(Math.min(Math.max(prevIdx, 0), images.length), 0, keep)
+          images.splice(Math.min(Math.max(prevIdx, 0), images.length), 0, pinned)
         } else if (this.view === 'loupe' && images.length) {
           this.focusedId = images[Math.min(Math.max(prevIdx, 0), images.length - 1)].id
           this.selected = new Set([this.focusedId])
@@ -540,6 +621,29 @@ class AppStore {
     this.view = 'loupe'
   }
 
+  /// Crop and straighten a photo by hand in the large view.
+  startCrop(id?: number) {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    const target = id ?? this.focusedId ?? this.images[0]?.id
+    if (target == null) return
+    if (this.images.find((i) => i.id === target)?.parts) return this.toast('This scan is split into photos. Rejoin them to crop it.')
+    this.openLoupe(target)
+    this.splitting = false
+    this.cropping = true
+  }
+
+  /// Mark the photos on a scan with several, to split it, in the large view.
+  startSplit(id?: number) {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    const target = id ?? this.focusedId ?? this.images[0]?.id
+    if (target == null) return
+    const img = this.images.find((i) => i.id === target)
+    if (img && img.parts > 0) return this.toast('This scan is already split. Rejoin its photos to split it again.')
+    this.openLoupe(target)
+    this.cropping = false
+    this.splitting = true
+  }
+
   step(delta: number) {
     if (!this.images.length) return
     const idx = this.images.findIndex((i) => i.id === this.focusedId)
@@ -577,6 +681,26 @@ class AppStore {
   }
 
   /// Throw away the archive copies and every edit; the photos are new again.
+  async clearHistoryTargets() {
+    const ids = this.targetIds
+    if (!ids.length) return
+    const ok = await this.confirm({
+      title: `Clear the history of ${plural(ids.length, 'photo')}?`,
+      message:
+        'The stored earlier states are deleted to free space, so these steps can no longer be undone. The photos stay exactly as they are now, and you can still start over from the scan.',
+      confirmLabel: 'Clear history',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      await clearHistory(ids)
+      this.thumbVersion++
+      this.toast(`History cleared for ${plural(ids.length, 'photo')}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
   async resetTargets() {
     const ids = this.targetIds
     if (!ids.length) return
@@ -598,7 +722,7 @@ class AppStore {
 
   private remember(m: Omit<Meta, 'title'>) {
     if (m.year == null && !m.folder) return
-    this.lastMeta = { year: m.year, month: m.month, folder: m.folder }
+    this.lastMeta = { year: m.year, month: m.month, date_precision: m.date_precision, folder: m.folder }
     savePref('lastMeta', this.lastMeta)
   }
 
@@ -608,8 +732,8 @@ class AppStore {
     const idx = this.images.findIndex((i) => i.id === image.id)
     const nextId = (this.images[idx + 1] ?? this.images[idx - 1])?.id
     try {
-      if (m.title !== image.title || m.year !== image.year || m.month !== image.month) {
-        await updateImage(image.id, m.year, m.month, m.title)
+      if (m.title !== image.title || m.year !== image.year || m.month !== image.month || m.date_precision !== image.date_precision) {
+        await updateImage(image.id, m.year, m.month, m.date_precision, m.title)
       }
       if (m.folder !== image.folder) await setFolder([image.id], m.folder)
       this.remember(m)
@@ -625,12 +749,12 @@ class AppStore {
     }
   }
 
-  async editTargets(year: number | null, month: number | null, title: string | null) {
+  async editTargets(year: number | null, month: number | null, precision: Precision, title: string | null) {
     const ids = this.targetIds
     if (!ids.length) return
     try {
-      await bulkUpdate(ids, year, month, title)
-      if (year != null) this.remember({ year, month, folder: null })
+      await bulkUpdate(ids, year, month, precision, title)
+      if (year != null) this.remember({ year, month, date_precision: precision, folder: null })
       await this.refresh()
       this.toast(`Updated ${plural(ids.length, 'photo')}`, 'success')
     } catch (e) {
@@ -646,7 +770,7 @@ class AppStore {
     const idx = this.images.findIndex((i) => i.id === this.focusedId)
     const nextId = ids.length === 1 ? (this.images[idx + 1] ?? this.images[idx - 1])?.id : undefined
     try {
-      if (last.year != null) await bulkUpdate(ids, last.year, last.month, null)
+      if (last.year != null) await bulkUpdate(ids, last.year, last.month, last.date_precision, null)
       if (last.folder) await setFolder(ids, last.folder)
       if (advance && nextId != null) this.click(nextId)
       await this.refresh()
@@ -669,12 +793,107 @@ class AppStore {
     }
   }
 
+  /// Crop and straighten one photo; resolves to whether it worked.
+  async cropImage(id: number, angle: number, rect: CropRect) {
+    try {
+      await manualCrop(id, angle, rect)
+      invalidateThumb(id)
+      this.thumbVersion++
+      await this.refresh()
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Split a scan into the photos at `regions` and move on to the first one;
+  /// resolves to whether it worked.
+  async splitImage(id: number, regions: Region[]) {
+    const img = this.images.find((i) => i.id === id)
+    if (img?.organized_path) {
+      const ok = await this.confirm({
+        title: 'Split a scan that is already filed?',
+        message:
+          'Its copy in the archive, with every step on it, is replaced by the photos cut from the scan. The photos can be rejoined later, but the old copy does not come back.',
+        confirmLabel: 'Split',
+        danger: true,
+      })
+      if (!ok) return false
+    }
+    try {
+      const photos = await splitScan(id, regions)
+      invalidateThumb(id)
+      this.thumbVersion++
+      this.click(photos[0].id)
+      await this.refresh(photos[0])
+      this.toast(`Split into ${plural(photos.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Put a split scan back together. When some of its photos were worked on,
+  /// that is asked about first.
+  async rejoin(scanId: number) {
+    try {
+      let r = await rejoinScan(scanId, false)
+      if (!r.rejoined) {
+        const ok = await this.confirm({
+          title: 'Rejoin the scan?',
+          message: `${r.edited === r.photos ? (r.photos === 1 ? 'The photo' : `All ${r.photos} photos`) : `${r.edited} of ${r.photos} photos`} cut from it ${r.edited === 1 ? 'was' : 'were'} worked on since: filed, restored, or given a date, title or folder of their own. Rejoining removes ${r.photos === 1 ? 'it' : 'them'} with that work and puts the whole scan back in the inbox. The scan file itself is never touched.`,
+          confirmLabel: 'Rejoin',
+          danger: true,
+        })
+        if (!ok) return false
+        r = await rejoinScan(scanId, true)
+      }
+      this.bustThumbs()
+      const scan = await getImage(scanId)
+      if (this.filters.parent != null) await this.show({ status: 'new' })
+      else {
+        this.focusedId = scanId
+        this.selected = new Set([scanId])
+        await this.refresh(scan ?? undefined)
+        if (this.filters.split && this.counts.split_scans === 0) await this.show({ status: 'new' })
+      }
+      if (this.view !== 'loupe' && scan && this.images.some((i) => i.id === scanId)) this.click(scanId)
+      this.toast(`Rejoined ${plural(r.photos, 'photo')} into the scan`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Go to the whole scan a photo was cut from.
+  async showScan(photo: Image) {
+    if (photo.parent_id == null) return
+    try {
+      const scan = await getImage(photo.parent_id)
+      if (!scan) return
+      await this.show({ split: true })
+      this.click(scan.id)
+      this.openLoupe(scan.id)
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// List the photos cut from a split scan.
+  showParts(scan: Image) {
+    this.scanName = scan.scan_id ?? scan.filename.replace(/\.[^.]*$/, '')
+    return this.show({ parent: scan.id })
+  }
+
   async setFolderTargets(folder: string | null) {
     const ids = this.targetIds
     if (!ids.length) return
     try {
       await setFolder(ids, folder)
-      if (folder) this.remember({ year: this.lastMeta?.year ?? null, month: this.lastMeta?.month ?? null, folder })
+      if (folder) this.remember({ year: null, month: null, date_precision: 'exact', ...this.lastMeta, folder })
       await this.refresh()
       this.toast(folder ? `Moved to “${folder}”` : 'Removed from folder', 'success')
     } catch (e) {
@@ -682,9 +901,18 @@ class AppStore {
     }
   }
 
-  async undoRedo(id: number, redo: boolean) {
+  undoRedo(id: number, redo: boolean) {
+    return this.history(id, () => (redo ? redoImage(id) : undoImage(id)))
+  }
+
+  /// Jump to one state of a photo's history; 0 is the filed copy before any step.
+  goToStep(id: number, seq: number) {
+    return this.history(id, () => goToStep(id, seq))
+  }
+
+  private async history(id: number, change: () => Promise<unknown>) {
     try {
-      await (redo ? redoImage(id) : undoImage(id))
+      await change()
       invalidateThumb(id)
       this.thumbVersion++
       await this.refresh()
@@ -714,6 +942,10 @@ class AppStore {
           status: 'running',
           steps: {},
           startedAt: Date.now(),
+          splitScans: 0,
+          splitPhotos: 0,
+          left: 0,
+          inColour: 0,
         }
         break
       case 'image_started':
@@ -736,6 +968,16 @@ class AppStore {
         }
         break
       }
+      case 'image_split':
+        if (!this.activeTask) break
+        if (e.photos > 0) {
+          this.activeTask.splitScans++
+          this.activeTask.splitPhotos += e.photos
+        } else this.activeTask.left++
+        break
+      case 'image_in_colour':
+        if (this.activeTask) this.activeTask.inColour++
+        break
       case 'task_completed':
         if (this.activeTask) this.activeTask.status = e.status
         break
@@ -755,19 +997,61 @@ class AppStore {
 
   /// Run the clean-up `steps` on `ids`. Photos are always filed first; steps a
   /// photo already has are skipped unless `force` starts it over.
-  async restore(ids: number[], steps: string[], force = false) {
+  restore(ids: number[], steps: string[], force = false) {
+    return this.run(ids, ['organize', ...steps], force, (t) => {
+      const kept = t.inColour ? ` · ${t.inColour} already in colour, left as they are` : ''
+      const done = `${plural(t.completed, 'photo')} done${kept}`
+      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done${kept}`)
+      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
+      else this.toast(done, 'success')
+    })
+  }
+
+  /// Look for scans with several photos among `ids` and split those that clearly
+  /// show two or more prints. The others are left alone.
+  splitMany(ids: number[]) {
+    return this.run(ids, [SPLIT_STEP], false, (t) => {
+      const made = `Split ${plural(t.splitScans, 'scan')} into ${plural(t.splitPhotos, 'photo')}`
+      const rest = t.left ? ` · ${t.left} left alone` : ''
+      if (t.status === 'cancelled') this.toast(`Stopped · ${made}${rest}`)
+      else if (t.failed) this.toast(`${made}${rest} · ${t.failed} could not be read`, 'error')
+      else if (t.splitScans === 0)
+        this.toast('No scan clearly showed several photos. Open one and press S to mark them by hand.')
+      else this.toast(`${made}${rest}`, 'success')
+    })
+  }
+
+  /// Write the filed photos that are in another format again in the archive
+  /// format. Their steps and undo history stay.
+  async convertArchive() {
+    const ids = [...this.convertible]
+    const target = ARCHIVE_FORMATS.find((f) => f.key === this.settings?.archive_format)
+    if (this.busy || !target || ids.length === 0) return
+    const lossy = target.key === 'jpeg'
+    const ok = await this.confirm({
+      title: `Convert ${plural(ids.length, 'photo')} to ${target.label}?`,
+      message: `${ids.length === 1 ? 'It is' : 'They are'} written again as ${target.label} from how ${ids.length === 1 ? 'it looks' : 'they look'} now, and the old file${ids.length === 1 ? ' is' : 's are'} removed. Every step stays and can still be undone.${lossy ? ' JPEG loses a little quality, and what it loses does not come back.' : ' The files take more disk space.'} Your scans are not touched. You can stop it, and convert back the same way.`,
+      confirmLabel: 'Convert',
+      danger: lossy,
+    })
+    if (!ok) return
+    this.settingsOpen = false
+    await this.run(ids, [CONVERT_STEP], false, (t) => {
+      const done = `${plural(t.completed, 'photo')} converted to ${target.label}`
+      if (t.status === 'cancelled') this.toast(`Stopped · ${done}`)
+      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
+      else this.toast(done, 'success')
+    })
+    await this.refreshConvertible()
+  }
+
+  private async run(ids: number[], steps: string[], force: boolean, report: (t: ActiveTask) => void) {
     if (this.busy || ids.length === 0) return
     const channel = new Channel<ProgressEvent>()
     channel.onmessage = (e) => this.onProgress(e)
     try {
-      await startBatch(ids, ['organize', ...steps], force, channel)
-      const t = this.activeTask
-      if (t) {
-        const done = `${plural(t.completed, 'photo')} done`
-        if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done`)
-        else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
-        else this.toast(done, 'success')
-      }
+      await startBatch(ids, steps, force, channel)
+      if (this.activeTask) report(this.activeTask)
     } catch (e) {
       this.fail(e)
     } finally {

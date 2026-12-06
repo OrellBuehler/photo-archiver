@@ -21,6 +21,15 @@
     const last = store.lastMeta
     const items: MenuItem[] = []
     if (n === 1) items.push({ label: 'Open', icon: 'maximize', hint: 'Enter', run: () => store.openLoupe(image.id) })
+    if (n === 1 && image.parts > 0) {
+      items.push(
+        { label: 'Show the photos', icon: 'grid', run: () => store.showParts(image) },
+        { label: 'Rejoin the photos…', icon: 'history', run: () => store.rejoin(image.id) },
+        { label: 'Show in folder', icon: 'external', separator: true, run: () => store.reveal(image.id) },
+      )
+      store.menu = { x: e.clientX, y: e.clientY, items }
+      return
+    }
     items.push({ label: n > 1 ? `Restore ${n} photos…` : 'Restore…', icon: 'wand', hint: 'R', run: () => store.openInspector('restore') })
     if (n === 1) items.push({ label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() })
     if (last?.year != null || last?.folder) {
@@ -31,9 +40,20 @@
       { label: 'Rotate left', icon: 'rotateCcw', hint: '[', separator: true, run: () => store.rotateTargets(false) },
       { label: 'Rotate right', icon: 'rotateCw', hint: ']', run: () => store.rotateTargets(true) },
     )
-    if (n === 1) items.push({ label: 'Show in folder', icon: 'external', separator: true, run: () => store.reveal(image.id) })
+    if (n === 1) items.push({ label: 'Crop and straighten…', icon: 'crop', hint: 'X', run: () => store.startCrop(image.id) })
+    if (n === 1) items.push({ label: 'Split into photos…', icon: 'split', hint: 'S', run: () => store.startSplit(image.id) })
+    else items.push({ label: 'Split scans with several photos', icon: 'split', run: () => store.splitMany(store.targetIds) })
+    const scan = n === 1 ? image.parent_id : null
+    if (scan != null) {
+      items.push(
+        { label: 'Show the whole scan', icon: 'image', separator: true, run: () => store.showScan(image) },
+        { label: 'Undo the split…', icon: 'history', run: () => store.rejoin(scan) },
+      )
+    }
+    if (n === 1) items.push({ label: 'Show in folder', icon: 'external', separator: scan == null, run: () => store.reveal(image.id) })
     if (n > 1 || image.organized_path) {
-      items.push({ label: 'Start over from the scan', icon: 'history', separator: n > 1, run: () => store.resetTargets() })
+      items.push({ label: 'Clear history…', icon: 'history', separator: n > 1, run: () => store.clearHistoryTargets() })
+      items.push({ label: 'Start over from the scan', icon: 'history', run: () => store.resetTargets() })
     }
     items.push({ label: 'Remove from library', icon: 'trash', hint: 'Del', danger: true, separator: true, run: () => store.deleteTargets() })
     store.menu = { x: e.clientX, y: e.clientY, items }
@@ -210,7 +230,7 @@
       {#if store.total > 0}
         <button class="btn ml-2 h-7 shadow-none" title="Choose what to do (R)" onclick={() => store.openInspector('restore')}>
           {#if store.busy}
-            <Spinner size={12} color="var(--color-on-brand)" />Restoring…
+            <Spinner size={12} color="var(--color-on-brand)" />Working…
           {:else}
             <Icon name="wand" size={14} />{count > 0 ? `Restore ${count}` : 'Restore all'}
           {/if}
@@ -267,6 +287,16 @@
           >
             <span class="relative block aspect-square w-full overflow-hidden rounded-[5px] {store.gridFit ? '' : 'bg-surface-2'}">
               <Thumb id={image.id} alt={image.title ?? image.filename} fit={store.gridFit ? 'contain' : 'cover'} />
+
+              {#if image.parent_id != null || image.parts > 0}
+                <span
+                  class="absolute top-1 right-1 flex items-center gap-0.5 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium text-ink tabular-nums"
+                  style="background: var(--bg-overlay);"
+                  title={image.parent_id != null ? `Photo ${image.split_index} cut from a scan with several photos` : `A scan with several photos, split into ${image.parts}`}
+                >
+                  <Icon name="split" size={10} stroke={2} />{image.parent_id != null ? image.split_index : image.parts}
+                </span>
+              {/if}
 
               {#if store.processingIds.has(image.id)}
                 <span class="absolute inset-0 grid place-items-center" style="background: var(--bg-overlay);">

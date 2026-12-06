@@ -28,6 +28,8 @@
         [['D'], 'Type the date'],
         [['Enter'], 'Save and go to the next photo'],
         [['.'], 'Same date as the last photo'],
+        [['ca 1975'], 'Around a year: also c1975, ~1975, 1975?'],
+        [['1970s'], 'A whole decade: also 197x'],
       ],
     },
     {
@@ -35,6 +37,8 @@
       items: [
         [['['], 'Rotate left'],
         [[']'], 'Rotate right'],
+        [['X'], 'Crop and straighten by hand'],
+        [['S'], 'Split a scan with several photos'],
         [['Del'], 'Remove from library'],
         [['R'], 'Restore panel'],
         [['I'], 'Info panel'],
@@ -48,6 +52,23 @@
         [['+', '−', '0'], 'Zoom in / out / fit'],
         [['Ctrl', 'Z'], 'Undo last step'],
         [['Ctrl', 'Shift', 'Z'], 'Redo'],
+      ],
+    },
+    {
+      title: 'Crop by hand',
+      items: [
+        [['Enter'], 'Apply the crop'],
+        [['Esc'], 'Cancel'],
+        [['Double-click'], 'Back to the whole photo'],
+      ],
+    },
+    {
+      title: 'Split a scan',
+      items: [
+        [['Enter'], 'Split into the photos marked'],
+        [['Esc'], 'Cancel'],
+        [['Del'], 'Remove the selected frame'],
+        [['Drag'], 'Mark one more photo'],
       ],
     },
     {

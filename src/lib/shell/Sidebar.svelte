@@ -17,8 +17,11 @@
     (f.status ?? null) === (p.status ?? null) &&
     (f.folder ?? null) === (p.folder ?? null) &&
     (f.year ?? null) === (p.year ?? null) &&
+    (f.decade ?? null) === (p.decade ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
-    f.year_unknown === (p.year_unknown ?? false)
+    f.year_unknown === (p.year_unknown ?? false) &&
+    !!f.split === !!p.split &&
+    (f.parent ?? null) === (p.parent ?? null)
 
   const total = $derived(store.libraryTotal)
   const restored = $derived(store.statusCount('restored'))
@@ -66,6 +69,9 @@
       {#if store.statusCount('failed') > 0}
         {@render item('Failed', store.statusCount('failed'), { status: 'failed' }, 'alertTriangle')}
       {/if}
+      {#if store.counts.split_scans > 0}
+        {@render item('Split scans', store.counts.split_scans, { split: true }, 'split')}
+      {/if}
     </section>
 
     <section class="flex flex-col gap-px">
@@ -81,7 +87,9 @@
       <section class="flex flex-col gap-px">
         <h3 class="eyebrow mb-1 px-2">Years</h3>
         {#each store.counts.years as y (y.value)}
-          {#if y.value !== 'unknown'}
+          {#if y.value.endsWith('s')}
+            {@render item(y.value, y.count, { decade: parseInt(y.value) }, 'calendar')}
+          {:else if y.value !== 'unknown'}
             {@const year = Number(y.value)}
             {@render item(y.value, y.count, { year }, 'calendar')}
             {#if f.year === year && grid}

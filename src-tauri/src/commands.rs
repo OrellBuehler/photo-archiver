@@ -1,16 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::dates::{PhotoDate, Precision};
+use crate::imaging::ArchiveFormat;
 use crate::models::{
-    AppSettings, DuplicateGroup, FilterCounts, ImageFilters, ImageListResponse, ImageRecord,
-    ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, TaskOut,
+    AppSettings, CropRect, Detection, DuplicateGroup, FilterCounts, ImageFilters,
+    ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
+    Rejoin, TaskOut,
 };
 use crate::state::AppState;
-use crate::{db, hash, imaging, ml, pipeline, scan, snapshots, thumbnails};
+use crate::{db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -56,7 +59,10 @@ pub async fn set_source_folder(
     let dir = if pb.is_dir() {
         pb
     } else {
-        pb.parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir()).ok_or("Not a folder")?
+        pb.parent()
+            .map(|p| p.to_path_buf())
+            .filter(|p| p.is_dir())
+            .ok_or("Not a folder")?
     };
     {
         let mut s = state.settings.lock().unwrap();
@@ -109,6 +115,11 @@ pub async fn list_image_ids(
 }
 
 #[tauri::command]
+pub async fn get_image(state: State<'_, AppState>, id: i64) -> CmdResult<Option<ImageRecord>> {
+    db::get_image(&state.db, id).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
@@ -127,8 +138,7 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     } else if let Some(p) = &img.organized_path {
         output_dir.join(p)
     } else {
-        let source = state.source_dir().ok_or("No source folder selected")?;
-        source.join(&img.source_path)
+        split::scan_path(&state, &img).await.map_err(err)?
     };
     let size = state.thumbnail_size();
 
@@ -168,7 +178,9 @@ pub async fn start_batch(
     let task_id = db::create_task(&state.db, &steps_json, ids.len() as i64)
         .await
         .map_err(err)?;
-    db::add_task_items(&state.db, task_id, &ids).await.map_err(err)?;
+    db::add_task_items(&state.db, task_id, &ids)
+        .await
+        .map_err(err)?;
 
     if !state.try_start(task_id) {
         db::set_task_status(
@@ -214,12 +226,21 @@ pub async fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<TaskOut>> {
 pub async fn image_timeline(state: State<'_, AppState>, id: i64) -> CmdResult<ImageTimeline> {
     let pos = db::get_history_pos(&state.db, id).await.map_err(err)?;
     let steps = db::list_snapshots(&state.db, id).await.map_err(err)?;
-    Ok(ImageTimeline { pos, steps })
+    let base_available = db::snapshot_path_at(&state.db, id, 0)
+        .await
+        .map_err(err)?
+        .is_some();
+    Ok(ImageTimeline {
+        pos,
+        steps,
+        base_available,
+    })
 }
 
 // ─── Image mutations ──────────────────────────────────────────────────────────
 
 const BUSY: &str = "This photo is being restored right now";
+const SPLIT: &str = "This scan was split into separate photos; work on those instead";
 
 /// The organized copy was just rewritten by hand: drop the stale upscale,
 /// re-derive the status and let the thumbnail regenerate.
@@ -244,6 +265,26 @@ async fn refile_ids(state: &AppState, ids: &[i64]) -> CmdResult<()> {
     Ok(())
 }
 
+/// The organized copy an edit works on, filed from the scan first if it is not
+/// there yet.
+async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf> {
+    if img.parts > 0 {
+        return Err(SPLIT.into());
+    }
+    let output_dir = state.output_dir();
+    let rel = match img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    {
+        Some(r) => r,
+        None => pipeline::do_organize(state, img, &output_dir)
+            .await
+            .map_err(err)?,
+    };
+    Ok(output_dir.join(rel))
+}
+
 /// Rotate one image's organized copy 90°, snapshotting so it can be undone.
 async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
     if state.is_busy(id) {
@@ -253,36 +294,86 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
         .await
         .map_err(err)?
         .ok_or("Image not found")?;
-    let source_dir = state.source_dir().ok_or("No source folder selected")?;
-    let output_dir = state.output_dir();
 
     // Rotation operates on the organized copy; create it if needed.
-    let rel = match img.organized_path.clone().filter(|r| output_dir.join(r).exists()) {
-        Some(r) => r,
-        None => pipeline::do_organize(state, &img, &source_dir, &output_dir)
-            .await
-            .map_err(err)?,
-    };
-
-    let abs = output_dir.join(&rel);
+    let abs = working_copy(state, &img).await?;
     // Seed a base snapshot of the pre-rotate state if the stack is empty.
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let abs2 = abs.clone();
-    tauri::async_runtime::spawn_blocking(move || imaging::rotate(&abs, clockwise))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
+    let (source, date) = (img.source_path.clone(), img.date());
+    tauri::async_runtime::spawn_blocking(move || {
+        imaging::rotate(&abs, clockwise)?;
+        exif::write_provenance(&abs, &source, date);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
 
-    let step = if clockwise { "rotate_right" } else { "rotate_left" };
+    let step = if clockwise {
+        "rotate_right"
+    } else {
+        "rotate_left"
+    };
     if let Ok((w, h)) = image::image_dimensions(&abs2) {
         db::set_image_dimensions(&state.db, id, w as i64, h as i64)
             .await
             .map_err(err)?;
     }
-    snapshots::record(state, id, step, &abs2).await.map_err(err)?;
+    snapshots::record(state, id, step, &abs2)
+        .await
+        .map_err(err)?;
     db::add_history(&state.db, id, step).await.map_err(err)?;
     after_edit(state, &img).await
+}
+
+/// Crop and straighten one image's organized copy by hand, as one undoable step.
+/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
+/// (see `imaging::crop_by_hand`).
+pub(crate) async fn crop_one(
+    state: &AppState,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    if state.is_busy(id) {
+        return Err(BUSY.into());
+    }
+    let img = db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or("Image not found")?;
+    let abs = working_copy(state, &img).await?;
+    snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
+
+    let target = abs.clone();
+    let (source, date) = (img.source_path.clone(), img.date());
+    tauri::async_runtime::spawn_blocking(move || {
+        imaging::crop_by_hand(&target, angle, rect)?;
+        exif::write_provenance(&target, &source, date);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+
+    if let Ok((w, h)) = image::image_dimensions(&abs) {
+        db::set_image_dimensions(&state.db, id, w as i64, h as i64)
+            .await
+            .map_err(err)?;
+    }
+    snapshots::record(state, id, pipeline::MANUAL_CROP, &abs)
+        .await
+        .map_err(err)?;
+    db::add_history(&state.db, id, pipeline::MANUAL_CROP)
+        .await
+        .map_err(err)?;
+    after_edit(state, &img).await?;
+    db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
 }
 
 #[tauri::command]
@@ -304,14 +395,50 @@ pub async fn bulk_rotate(
 }
 
 #[tauri::command]
+pub async fn manual_crop(
+    state: State<'_, AppState>,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    crop_one(state.inner(), id, angle, rect).await
+}
+
+/// The photos the detection finds on a scan, for the split editor to start from.
+#[tauri::command]
+pub async fn detect_regions(state: State<'_, AppState>, id: i64) -> CmdResult<Detection> {
+    split::detect(&state, id).await.map_err(err)
+}
+
+/// Split a scan into the photos at `regions`, and return them.
+#[tauri::command]
+pub async fn split_scan(
+    state: State<'_, AppState>,
+    id: i64,
+    regions: Vec<Region>,
+) -> CmdResult<Vec<ImageRecord>> {
+    split::split(&state, id, regions).await.map_err(err)
+}
+
+/// Put a split scan back together; its photos go.
+#[tauri::command]
+pub async fn rejoin_scan(state: State<'_, AppState>, id: i64, force: bool) -> CmdResult<Rejoin> {
+    split::rejoin(&state, id, force).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn update_image(
     state: State<'_, AppState>,
     id: i64,
     year: Option<i64>,
     month: Option<i64>,
+    precision: Option<String>,
     title: Option<String>,
 ) -> CmdResult<ImageRecord> {
-    db::update_image_meta(&state.db, id, year, month, title, true, true, true)
+    let precision = precision
+        .as_deref()
+        .map_or(Precision::Exact, Precision::parse);
+    db::update_image_meta(&state.db, id, PhotoDate::new(year, month, precision), title)
         .await
         .map_err(err)?;
     refile_ids(state.inner(), &[id]).await?;
@@ -327,35 +454,37 @@ pub async fn bulk_update(
     ids: Vec<i64>,
     year: Option<i64>,
     month: Option<i64>,
+    precision: Option<String>,
     title: Option<String>,
 ) -> CmdResult<u64> {
-    let (sy, sm, st) = (year.is_some(), month.is_some(), title.is_some());
-    let n = db::bulk_update_meta(&state.db, &ids, year, month, title, sy, sm, st)
+    let precision = precision
+        .as_deref()
+        .map_or(Precision::Exact, Precision::parse);
+    let date = PhotoDate::new(year, month, precision);
+    let n = db::bulk_update_meta(&state.db, &ids, date.year, month, date.precision, title)
         .await
         .map_err(err)?;
     refile_ids(state.inner(), &ids).await?;
     Ok(n)
 }
 
-#[tauri::command]
-pub async fn bulk_delete(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+/// Remove photos from the library, with the files made from them. A scan that was
+/// split goes with its photos, never on its own.
+pub(crate) async fn delete_photos(state: &AppState, ids: &[i64]) -> CmdResult<u64> {
     if ids.iter().any(|&id| state.is_busy(id)) {
         return Err(BUSY.into());
     }
-    let recs = db::fetch_images(&state.db, &ids).await.map_err(err)?;
-    let output_dir = state.output_dir();
-    let thumbs = state.thumbnails_dir();
-    for r in &recs {
-        if let Some(p) = &r.organized_path {
-            let _ = std::fs::remove_file(output_dir.join(p));
-        }
-        if let Some(p) = &r.enhanced_path {
-            let _ = std::fs::remove_file(output_dir.join(p));
-        }
-        let _ = std::fs::remove_file(thumbs.join(format!("{}.jpg", r.id)));
-        let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", r.id)));
+    let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
+    if recs.iter().any(|r| r.parts > 0) {
+        return Err("A scan that was split goes with its photos: rejoin it first".into());
     }
-    db::delete_images(&state.db, &ids).await.map_err(err)
+    split::discard(state, &recs);
+    db::delete_images(&state.db, ids).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn bulk_delete(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    delete_photos(state.inner(), &ids).await
 }
 
 #[tauri::command]
@@ -367,7 +496,9 @@ pub async fn set_folder(
     let f = folder
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let n = db::set_folder(&state.db, &ids, f.as_deref()).await.map_err(err)?;
+    let n = db::set_folder(&state.db, &ids, f.as_deref())
+        .await
+        .map_err(err)?;
     refile_ids(state.inner(), &ids).await?;
     Ok(n)
 }
@@ -380,7 +511,24 @@ pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResul
     }
     let mut n = 0;
     for img in db::fetch_images(&state.db, &ids).await.map_err(err)? {
-        pipeline::reset_image(state.inner(), &img).await.map_err(err)?;
+        pipeline::reset_image(state.inner(), &img)
+            .await
+            .map_err(err)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Delete the stored earlier states of these photos to free space; each keeps
+/// its file as it is now.
+#[tauri::command]
+pub async fn clear_history(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    if ids.iter().any(|&id| state.is_busy(id)) {
+        return Err(BUSY.into());
+    }
+    let mut n = 0;
+    for id in ids {
+        snapshots::clear(state.inner(), id).await.map_err(err)?;
         n += 1;
     }
     Ok(n)
@@ -388,7 +536,11 @@ pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResul
 
 // ─── Undo / redo (snapshot stack) ──────────────────────────────────────────────
 
-async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<ImageRecord> {
+pub(crate) async fn go_to_snapshot(
+    state: &AppState,
+    id: i64,
+    pick: impl FnOnce(i64) -> i64,
+) -> CmdResult<ImageRecord> {
     if state.is_busy(id) {
         return Err(BUSY.into());
     }
@@ -402,20 +554,27 @@ async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<Im
 
     let pos = db::get_history_pos(&state.db, id).await.map_err(err)?;
     let max = db::max_snapshot_seq(&state.db, id).await.map_err(err)?;
-    let target = if forward { pos + 1 } else { pos - 1 };
-    if target < 0 || target > max {
+    let target = pick(pos);
+    if target == pos || target < 0 || target > max {
         // Nothing to do — return the unchanged record.
         return Ok(img);
     }
 
-    if snapshots::restore_to(state, id, target, &abs).await.map_err(err)? {
-        db::set_history_pos(&state.db, id, target).await.map_err(err)?;
+    if snapshots::restore_to(state, id, target, &abs)
+        .await
+        .map_err(err)?
+    {
+        db::set_history_pos(&state.db, id, target)
+            .await
+            .map_err(err)?;
+        // The state came back with the date and source it was saved with.
+        exif::write_provenance(&abs, &img.source_path, img.date());
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)
                 .await
                 .map_err(err)?;
         }
-        db::add_history(&state.db, id, if forward { "redo" } else { "undo" })
+        db::add_history(&state.db, id, if target > pos { "redo" } else { "undo" })
             .await
             .map_err(err)?;
         after_edit(state, &img).await?;
@@ -429,12 +588,18 @@ async fn step_snapshot(state: &AppState, id: i64, forward: bool) -> CmdResult<Im
 
 #[tauri::command]
 pub async fn undo_image(state: State<'_, AppState>, id: i64) -> CmdResult<ImageRecord> {
-    step_snapshot(state.inner(), id, false).await
+    go_to_snapshot(state.inner(), id, |pos| pos - 1).await
 }
 
 #[tauri::command]
 pub async fn redo_image(state: State<'_, AppState>, id: i64) -> CmdResult<ImageRecord> {
-    step_snapshot(state.inner(), id, true).await
+    go_to_snapshot(state.inner(), id, |pos| pos + 1).await
+}
+
+/// Jump straight to one state of a photo's history (0 is the filed copy).
+#[tauri::command]
+pub async fn go_to_step(state: State<'_, AppState>, id: i64, seq: i64) -> CmdResult<ImageRecord> {
+    go_to_snapshot(state.inner(), id, |_| seq).await
 }
 
 #[tauri::command]
@@ -451,25 +616,14 @@ pub async fn get_variant(
     let path = match variant.as_str() {
         "enhanced" => img.enhanced_path.map(|p| output_dir.join(p)),
         "organized" => img.organized_path.map(|p| output_dir.join(p)),
-        _ => state.source_dir().map(|s| s.join(&img.source_path)),
+        _ => Some(split::scan_path(&state, &img).await.map_err(err)?),
     }
     .ok_or("Variant not available")?;
 
-    let bytes = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        // Webviews can't show TIFF scans, so those are served as JPEG.
-        let tiff = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-        if tiff {
-            imaging::encode_jpeg(&imaging::open_rgb(&path)?)
-        } else {
-            Ok(std::fs::read(&path)?)
-        }
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || imaging::displayable(&path))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
     Ok(Response::new(bytes))
 }
 
@@ -480,15 +634,22 @@ pub async fn scan_duplicates(state: State<'_, AppState>) -> CmdResult<usize> {
     use rayon::prelude::*;
 
     let source = state.source_dir().ok_or("No source folder selected")?;
+    let output = state.output_dir();
     let pending = db::images_without_phash(&state.db).await.map_err(err)?;
     let mut done = 0;
     // Hash on every core, a slice at a time so progress survives an interruption.
     for chunk in pending.chunks(256) {
-        let (chunk, source) = (chunk.to_vec(), source.clone());
+        let (chunk, source, output) = (chunk.to_vec(), source.clone(), output.clone());
         let hashes = tauri::async_runtime::spawn_blocking(move || {
             chunk
                 .into_par_iter()
-                .filter_map(|(id, rel)| hash::phash(&source.join(rel)).ok().map(|h| (id, h)))
+                .filter_map(|(id, rel, base)| {
+                    let path = match base {
+                        Some(base) => output.join(base),
+                        None => source.join(rel),
+                    };
+                    hash::phash(&path).ok().map(|h| (id, h))
+                })
                 .collect::<Vec<_>>()
         })
         .await
@@ -538,10 +699,11 @@ pub async fn find_duplicates(
     threshold: i64,
 ) -> CmdResult<Vec<DuplicateGroup>> {
     let rows = db::images_with_phash(&state.db).await.map_err(err)?;
-    let groups =
-        tauri::async_runtime::spawn_blocking(move || group_duplicates(rows, threshold.max(0) as u32))
-            .await
-            .map_err(err)?;
+    let groups = tauri::async_runtime::spawn_blocking(move || {
+        group_duplicates(rows, threshold.max(0) as u32)
+    })
+    .await
+    .map_err(err)?;
     let mut out = Vec::with_capacity(groups.len());
     for (ids, distance) in groups {
         let mut images = db::fetch_images(&state.db, &ids).await.map_err(err)?;
@@ -574,28 +736,54 @@ pub async fn pick_output_folder(
     Ok(Some(state.settings_dto()))
 }
 
+/// Change the settings that are given. The archive format applies to photos
+/// filed from now on; `convertible_photos` lists the ones it leaves behind.
 #[tauri::command]
 pub async fn update_settings(
     state: State<'_, AppState>,
-    thumbnail_size: u32,
+    thumbnail_size: Option<u32>,
+    archive_format: Option<String>,
 ) -> CmdResult<AppSettings> {
-    let size = thumbnail_size.clamp(100, 1000);
-    let changed = {
-        let mut s = state.settings.lock().unwrap();
-        let changed = s.thumbnail_size != size;
-        s.thumbnail_size = size;
-        changed
-    };
-    if changed {
-        // Cached thumbnails were made at the old size; let them regenerate.
-        let dir = state.thumbnails_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
+    if let Some(size) = thumbnail_size.map(|s| s.clamp(100, 1000)) {
+        let changed = {
+            let mut s = state.settings.lock().unwrap();
+            let changed = s.thumbnail_size != size;
+            s.thumbnail_size = size;
+            changed
+        };
+        if changed {
+            // Cached thumbnails were made at the old size; let them regenerate.
+            let dir = state.thumbnails_dir();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        db::set_setting(&state.db, "thumbnail_size", &size.to_string())
+            .await
+            .map_err(err)?;
     }
-    db::set_setting(&state.db, "thumbnail_size", &size.to_string())
-        .await
-        .map_err(err)?;
+    if let Some(format) = archive_format.as_deref().map(ArchiveFormat::parse) {
+        // A batch decides the format of each photo as it gets to it.
+        if state.running.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Wait for the running restore to finish".into());
+        }
+        state.settings.lock().unwrap().archive_format = format;
+        db::set_setting(&state.db, "archive_format", format.as_str())
+            .await
+            .map_err(err)?;
+    }
     Ok(state.settings_dto())
+}
+
+/// The filed photos that are not in the archive format of the settings.
+#[tauri::command]
+pub async fn convertible_photos(state: State<'_, AppState>) -> CmdResult<Vec<i64>> {
+    let format = state.archive_format();
+    let filed = db::filed_photos(&state.db).await.map_err(err)?;
+    Ok(filed
+        .into_iter()
+        .filter(|(_, path)| ArchiveFormat::of(Path::new(path)) != format)
+        .map(|(id, _)| id)
+        .collect())
 }
 
 // ─── ML models ────────────────────────────────────────────────────────────────
@@ -650,9 +838,11 @@ pub async fn reveal_image(app: AppHandle, state: State<'_, AppState>, id: i64) -
         .into_iter()
         .flatten()
         .map(|p| output_dir.join(p))
-        .find(|p| p.exists())
-        .or_else(|| state.source_dir().map(|s| s.join(&img.source_path)))
-        .ok_or("No file to show")?;
+        .find(|p| p.exists());
+    let path = match path {
+        Some(p) => p,
+        None => split::original(&state, &img).await.map_err(err)?,
+    };
     app.opener().reveal_item_in_dir(path).map_err(err)
 }
 

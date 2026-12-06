@@ -1,6 +1,10 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
+import type { Precision } from './dates'
 import type {
   AppSettings,
+  ArchiveFormat,
+  CropRect,
+  Detection,
   DuplicateGroup,
   FilterCounts,
   Image,
@@ -10,6 +14,8 @@ import type {
   ModelEvent,
   ModelStatus,
   ProgressEvent,
+  Region,
+  Rejoin,
   Task,
 } from './types'
 
@@ -29,6 +35,7 @@ export const listImages = (filters: ImageFilters, page: number, perPage: number)
 export const imageStats = (filters: ImageFilters) =>
   invoke<FilterCounts>('image_stats', { filters })
 
+export const getImage = (id: number) => invoke<Image | null>('get_image', { id })
 export const listImageIds = (filters: ImageFilters) => invoke<number[]>('list_image_ids', { filters })
 
 export function startBatch(imageIds: number[], steps: string[], force: boolean, onEvent: Channel<ProgressEvent>) {
@@ -42,10 +49,19 @@ export const imageTimeline = (id: number) => invoke<ImageTimeline>('image_timeli
 export const bulkRotate = (ids: number[], clockwise: boolean) =>
   invoke<number>('bulk_rotate', { ids, clockwise })
 
+export const manualCrop = (id: number, angle: number, rect: CropRect) =>
+  invoke<Image>('manual_crop', { id, angle, rect })
+
+export const detectRegions = (id: number) => invoke<Detection>('detect_regions', { id })
+export const splitScan = (id: number, regions: Region[]) => invoke<Image[]>('split_scan', { id, regions })
+export const rejoinScan = (id: number, force: boolean) => invoke<Rejoin>('rejoin_scan', { id, force })
+
 export const setFolder = (ids: number[], folder: string | null) =>
   invoke<number>('set_folder', { ids, folder })
 
 export const undoImage = (id: number) => invoke<Image>('undo_image', { id })
+export const goToStep = (id: number, seq: number) => invoke<Image>('go_to_step', { id, seq })
+export const clearHistory = (ids: number[]) => invoke<number>('clear_history', { ids })
 export const redoImage = (id: number) => invoke<Image>('redo_image', { id })
 export const resetImages = (ids: number[]) => invoke<number>('reset_images', { ids })
 
@@ -53,29 +69,33 @@ export const updateImage = (
   id: number,
   year: number | null,
   month: number | null,
+  precision: Precision,
   title: string | null,
-) => invoke<Image>('update_image', { id, year, month, title })
+) => invoke<Image>('update_image', { id, year, month, precision, title })
 
 export const bulkUpdate = (
   ids: number[],
   year: number | null,
   month: number | null,
+  precision: Precision,
   title: string | null,
-) => invoke<number>('bulk_update', { ids, year, month, title })
+) => invoke<number>('bulk_update', { ids, year, month, precision, title })
 
 export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids })
 
 export async function getVariant(id: number, variant: string): Promise<string> {
   const buf = await invoke<ArrayBuffer>('get_variant', { id, variant })
-  return URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }))
+  const png = new Uint8Array(buf.slice(0, 4))[1] === 0x50
+  return URL.createObjectURL(new Blob([buf], { type: png ? 'image/png' : 'image/jpeg' }))
 }
 
 export const scanDuplicates = () => invoke<number>('scan_duplicates')
 export const findDuplicates = (threshold: number) =>
   invoke<DuplicateGroup[]>('find_duplicates', { threshold })
 export const pickOutputFolder = () => invoke<AppSettings | null>('pick_output_folder')
-export const updateSettings = (thumbnailSize: number) =>
-  invoke<AppSettings>('update_settings', { thumbnailSize })
+export const updateSettings = (patch: { thumbnailSize?: number; archiveFormat?: ArchiveFormat }) =>
+  invoke<AppSettings>('update_settings', patch)
+export const convertiblePhotos = () => invoke<number[]>('convertible_photos')
 
 export const listModels = () => invoke<ModelStatus[]>('list_models')
 export const modelsDir = () => invoke<string>('models_dir')
