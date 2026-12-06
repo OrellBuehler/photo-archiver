@@ -58,10 +58,17 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 - **Inbox → date → restore → archive.** The sidebar shows what is left: *Inbox*, *Needs a date*, *Failed*.
 - **Fast dating:** <kbd>D</kbd> jumps to the year, <kbd>Enter</kbd> saves and moves to the next photo,
   <kbd>.</kbd> repeats the last date.
-- Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`), titles from file names
-  (`SCAN_0412_Grandma.jpg`).
+- **Rough dates:** not sure of the year? Type `~1975` (or `c1975`, `ca 1975`, `1975?`) for *around 1975*,
+  or `1970s` (or `197x`) for a whole decade. The *Exact / Circa / Decade* switch next to the year field does
+  the same without the keyboard, and <kbd>.</kbd> and batch editing keep it. They read `c. 1975` and `1970s`
+  everywhere, a decade has its own entry in the sidebar, and neither counts as *Needs a date*.
+- Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
+  `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
 - Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` with the date and the
-  source path written to EXIF. Change a date or folder later and the file moves along.
+  source path written to EXIF. A circa date files as `<year>/<year>-ca_<name>.jpg`, a decade as
+  `1970s/1970s_<name>.jpg`. EXIF cannot say "around", so it holds 1 January of the year (of a decade's
+  first year) and photo libraries still sort the photo; its description says `circa 1975` or `1970s`.
+  Change a date or folder later and the file moves along.
 - **Find duplicates** by how photos look (perceptual hash), so rescans are caught too.
 - Large view with a before/after slider, zoom, and hold-<kbd>O</kbd> to peek at the original.
 
@@ -88,7 +95,7 @@ Supported input formats: JPEG, PNG, TIFF, WebP, BMP and GIF.
 | --- | --- |
 | <kbd>Enter</kbd> / <kbd>Esc</kbd> | Open a photo large / back to the grid |
 | <kbd>D</kbd> | Type the date of the focused photo |
-| <kbd>.</kbd> | Same date (and folder) as the last photo |
+| <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
