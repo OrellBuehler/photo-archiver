@@ -101,6 +101,8 @@ interface ActiveTask {
   splitScans: number
   splitPhotos: number
   left: number
+  /// Photos a colourize passed over because they are in colour.
+  inColour: number
 }
 
 export interface Toast {
@@ -943,6 +945,7 @@ class AppStore {
           splitScans: 0,
           splitPhotos: 0,
           left: 0,
+          inColour: 0,
         }
         break
       case 'image_started':
@@ -972,6 +975,9 @@ class AppStore {
           this.activeTask.splitPhotos += e.photos
         } else this.activeTask.left++
         break
+      case 'image_in_colour':
+        if (this.activeTask) this.activeTask.inColour++
+        break
       case 'task_completed':
         if (this.activeTask) this.activeTask.status = e.status
         break
@@ -993,8 +999,9 @@ class AppStore {
   /// photo already has are skipped unless `force` starts it over.
   restore(ids: number[], steps: string[], force = false) {
     return this.run(ids, ['organize', ...steps], force, (t) => {
-      const done = `${plural(t.completed, 'photo')} done`
-      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done`)
+      const kept = t.inColour ? ` · ${t.inColour} already in colour, left as they are` : ''
+      const done = `${plural(t.completed, 'photo')} done${kept}`
+      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done${kept}`)
       else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
       else this.toast(done, 'success')
     })

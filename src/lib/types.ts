@@ -180,6 +180,7 @@ export type ProgressEvent =
   | { type: 'progress'; task_id: number; image_id: number; completed: number; failed: number; total: number }
   | { type: 'image_failed'; task_id: number; image_id: number; error: string }
   | { type: 'image_split'; task_id: number; image_id: number; photos: number }
+  | { type: 'image_in_colour'; task_id: number; image_id: number }
   | { type: 'task_completed'; task_id: number; status: string }
 
 export interface ModelStatus {
@@ -213,6 +214,11 @@ export interface PipelineStep {
   model?: boolean
   modelKey?: string
   modelKeys?: string[]
+  /// Left out of "Everything" and not remembered between visits: it changes how a
+  /// photo looks, so it is only done when asked for.
+  optIn?: boolean
+  /// Shown under the step while it is ticked.
+  note?: string
 }
 
 // Every photo is copied into the archive first ("organize", always on);
@@ -225,6 +231,16 @@ export const PIPELINE_STEPS: PipelineStep[] = [
   { key: 'restore_color', label: 'Restore colour', hint: 'Fix fading and contrast', icon: 'palette' },
   { key: 'remove_dust', label: 'Remove dust', hint: 'Paint out specks and scratches', icon: 'sparkles' },
   { key: 'remove_lines', label: 'Remove scan lines', hint: 'Repair scanner streaks', icon: 'layers', model: true, modelKey: 'lama' },
+  {
+    key: 'colorize',
+    label: 'Colourize black-and-white',
+    hint: 'Adds guessed colours',
+    icon: 'droplet',
+    model: true,
+    modelKey: 'deoldify',
+    optIn: true,
+    note: 'The colours are a plausible guess, not the real ones. Photos that are in colour already are left alone when you restore several at once; one photo you pick yourself is always colourized.',
+  },
   { key: 'restore_faces', label: 'Restore faces', hint: 'Sharpen blurry faces', icon: 'user', model: true, modelKeys: ['scrfd', 'gfpgan'] },
   { key: 'enhance', label: 'Upscale 4×', hint: 'Slow — adds detail for printing', icon: 'wand', model: true, modelKey: 'realesrgan' },
 ]
@@ -234,6 +250,7 @@ const STEP_LABELS: Record<string, string> = {
   rotate_left: 'Rotated left',
   rotate_right: 'Rotated right',
   manual_crop: 'Crop by hand',
+  colorize_skipped: 'Colourize skipped, already in colour',
   split: 'Split into photos',
   convert: 'Converting',
 }
@@ -273,7 +290,12 @@ export const PRESETS: Preset[] = [
   { key: 'file', label: 'Just file', steps: [], desc: 'Copy into folders, untouched' },
   { key: 'tidy', label: 'Tidy', steps: ['orient', 'crop', 'deskew'], desc: 'Crop and straighten' },
   { key: 'restore', label: 'Restore', steps: ['crop', 'deskew', 'restore_color', 'remove_dust'], desc: 'Tidy, colour and dust' },
-  { key: 'max', label: 'Everything', steps: PIPELINE_STEPS.map((s) => s.key), desc: 'All steps incl. AI — slow' },
+  {
+    key: 'max',
+    label: 'Everything',
+    steps: PIPELINE_STEPS.filter((s) => !s.optIn).map((s) => s.key),
+    desc: 'All steps but colourizing — slow',
+  },
 ]
 
 export const MONTHS = [

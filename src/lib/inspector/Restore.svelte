@@ -8,7 +8,8 @@
   import Progress from '../ui/Progress.svelte'
   import History from './History.svelte'
 
-  const KNOWN = new Set(PIPELINE_STEPS.map((s) => s.key))
+  // Steps that are only done when asked for are not remembered for the next time.
+  const KNOWN = new Set(PIPELINE_STEPS.filter((s) => !s.optIn).map((s) => s.key))
 
   function loadSteps(): Set<string> {
     try {
@@ -24,7 +25,7 @@
 
   $effect(() => {
     try {
-      localStorage.setItem('photo-archiver:steps', JSON.stringify([...steps]))
+      localStorage.setItem('photo-archiver:steps', JSON.stringify([...steps].filter((k) => KNOWN.has(k))))
     } catch {}
   })
 
@@ -63,9 +64,11 @@
         if (ids.length > 1) {
           const ok = await store.confirm({
             title: `${verb} all ${ids.length} photos in ${place}?`,
-            message: force
-              ? 'Every photo starts over from its scan — earlier steps, rotations and crops by hand are discarded.'
-              : 'Steps a photo already has are skipped, so this only does what is missing. The scans themselves are never modified.',
+            message:
+              (force
+                ? 'Every photo starts over from its scan — earlier steps, rotations and crops by hand are discarded.'
+                : 'Steps a photo already has are skipped, so this only does what is missing. The scans themselves are never modified.') +
+              (steps.has('colorize') ? ' Black-and-white photos get guessed colours; photos in colour are left as they are.' : ''),
             confirmLabel: 'Start',
           })
           if (!ok) return
@@ -213,6 +216,9 @@
             </span>
             {#if running}<Spinner size={12} color="var(--color-warning)" />{/if}
           </button>
+          {#if on && s.note}
+            <p class="border-b border-line/70 bg-surface-2/60 px-2.5 py-1.5 text-[11px] leading-snug text-ink-dim last:border-b-0">{s.note}</p>
+          {/if}
         {/each}
       </div>
 
