@@ -289,11 +289,21 @@ async fn split_scan(
     img_id: i64,
     channel: &Channel<ProgressEvent>,
 ) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: SPLIT.to_string(),
+    });
     let photos = crate::split::auto(state, img_id).await? as i64;
     let _ = channel.send(ProgressEvent::ImageSplit {
         task_id,
         image_id: img_id,
         photos,
+    });
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: SPLIT.to_string(),
     });
     Ok(())
 }
