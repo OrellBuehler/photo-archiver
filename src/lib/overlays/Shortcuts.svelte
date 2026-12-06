@@ -37,6 +37,7 @@
       items: [
         [['['], 'Rotate left'],
         [[']'], 'Rotate right'],
+        [['X'], 'Crop and straighten by hand'],
         [['Del'], 'Remove from library'],
         [['R'], 'Restore panel'],
         [['I'], 'Info panel'],
@@ -50,6 +51,14 @@
         [['+', '−', '0'], 'Zoom in / out / fit'],
         [['Ctrl', 'Z'], 'Undo last step'],
         [['Ctrl', 'Shift', 'Z'], 'Redo'],
+      ],
+    },
+    {
+      title: 'Crop by hand',
+      items: [
+        [['Enter'], 'Apply the crop'],
+        [['Esc'], 'Cancel'],
+        [['Double-click'], 'Back to the whole photo'],
       ],
     },
     {

@@ -92,8 +92,10 @@
     } else if (mod && k === 'z' && store.view === 'grid' && store.focusedId != null && store.selected.size <= 1) {
       e.preventDefault()
       store.undoRedo(store.focusedId, e.shiftKey)
-    } else if (store.view === 'duplicates' || mod || e.altKey) {
+    } else if (store.view === 'duplicates' || store.cropping || mod || e.altKey) {
       return
+    } else if (k === 'x') {
+      store.startCrop()
     } else if (e.key === '[') {
       store.rotateTargets(false)
     } else if (e.key === ']') {

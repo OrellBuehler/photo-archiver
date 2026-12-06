@@ -64,7 +64,7 @@
           const ok = await store.confirm({
             title: `${verb} all ${ids.length} photos in ${place}?`,
             message: force
-              ? 'Every photo starts over from its scan — earlier steps and rotations are discarded.'
+              ? 'Every photo starts over from its scan — earlier steps, rotations and crops by hand are discarded.'
               : 'Steps a photo already has are skipped, so this only does what is missing. The scans themselves are never modified.',
             confirmLabel: 'Start',
           })
@@ -216,6 +216,17 @@
         </span>
       </label>
     </section>
+
+    {#if single}
+      <section class="border-t border-line px-3 py-4">
+        <h3 class="eyebrow mb-2">By hand</h3>
+        <button class="btn-sm w-full justify-center" disabled={store.busy} onclick={() => store.startCrop(single.id)}>
+          <Icon name="crop" size={14} />Crop and straighten
+          <span class="kbd">X</span>
+        </button>
+        <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">For when the automatic crop or straighten got it wrong. Recipes leave a photo you cropped by hand alone.</p>
+      </section>
+    {/if}
 
     {#if single?.organized_path}
       <section class="border-t border-line px-3 py-4">

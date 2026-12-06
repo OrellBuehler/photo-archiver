@@ -31,6 +31,7 @@
       { label: 'Rotate left', icon: 'rotateCcw', hint: '[', separator: true, run: () => store.rotateTargets(false) },
       { label: 'Rotate right', icon: 'rotateCw', hint: ']', run: () => store.rotateTargets(true) },
     )
+    if (n === 1) items.push({ label: 'Crop and straighten…', icon: 'crop', hint: 'X', run: () => store.startCrop(image.id) })
     if (n === 1) items.push({ label: 'Show in folder', icon: 'external', separator: true, run: () => store.reveal(image.id) })
     if (n > 1 || image.organized_path) {
       items.push({ label: 'Clear history…', icon: 'history', separator: n > 1, run: () => store.clearHistoryTargets() })
