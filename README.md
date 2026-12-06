@@ -59,6 +59,22 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 - The AI models are downloaded once on first use (about 700 MB for all five) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them.
 
+### Several photos on one scan
+
+Put two or more prints on the flatbed and scan them together; the app cuts them apart.
+
+- Press <kbd>S</kbd> on a scan (or use *Split into photos* in the large view, the restore panel or the
+  right-click menu). Every print it finds gets a numbered frame: drag it to move, its handles to resize, the
+  round knob to turn it; drag on the scan to add a photo, <kbd>Del</kbd> removes the selected frame.
+  <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels. Dashed frames are ones it was not sure of.
+- Each photo is a photo of its own: date it, restore it, file it. It starts with the scan's date, title and
+  folder and wears a small badge in the grid. *Show the whole scan* goes back to the original.
+- *Split scans with several photos* (restore panel, or right-click on a selection) does it in a batch, only for
+  scans where it clearly finds two or more whole prints. The rest are left alone, and it can be stopped.
+- *Undo the split* removes the photos and puts the scan back in the inbox, asking first if some were already
+  worked on. The scan file is never touched. Prints that touch with no gap between them cannot be told apart:
+  mark those by hand.
+
 ### Organize
 
 - **Inbox → date → restore → archive.** The sidebar shows what is left: *Inbox*, *Needs a date*, *Failed*.
@@ -105,6 +121,7 @@ Supported input formats: JPEG, PNG, TIFF, WebP, BMP and GIF.
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
+| <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo the last step |
 | <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Space</kbd>, <kbd>Shift</kbd>+arrows | Select |
@@ -138,12 +155,14 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view, duplicates
+  lib/views/           grid, large view (crop and split by hand), duplicates
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust (pure Rust)
+  regions.rs           finds and cuts out the prints on a scan with several
+  split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, upscale
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
