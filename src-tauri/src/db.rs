@@ -514,14 +514,15 @@ pub async fn add_history(pool: &SqlitePool, image_id: i64, step: &str) -> Result
 /// Derive the status from what exists on disk and in the undo stack, and
 /// clear any earlier failure: new → organized (filed) → restored.
 pub async fn refresh_status(pool: &SqlitePool, id: i64) -> Result<()> {
-    // Rotation-only snapshot labels don't count as restoration.
+    // Rotation-only snapshot labels don't count as restoration, nor does a
+    // colourize that left a photo in colour alone.
     sqlx::query(
         "UPDATE images SET error = NULL, updated_at = datetime('now'), status = CASE
            WHEN organized_path IS NULL THEN 'new'
            WHEN enhanced_path IS NOT NULL OR EXISTS (
              SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.seq > 0
                AND s.seq <= images.history_pos
-               AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'orient', 'auto_orient'))
+               AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'orient', 'auto_orient', 'colorize_skipped'))
              THEN 'restored'
            ELSE 'organized' END
          WHERE id = ?",

@@ -303,6 +303,11 @@ pub enum ProgressEvent {
         image_id: i64,
         photos: i64,
     },
+    /// A photo was in colour, so a batch left it out of colourizing.
+    ImageInColour {
+        task_id: i64,
+        image_id: i64,
+    },
     TaskCompleted {
         task_id: i64,
         status: String,

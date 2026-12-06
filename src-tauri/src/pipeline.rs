@@ -12,6 +12,12 @@ use crate::state::AppState;
 use crate::{db, imaging, organize, snapshots};
 
 /// Canonical execution order; requested steps run in this order regardless of input order.
+///
+/// `colorize` comes after everything that cleans the grey picture: its colours are
+/// guessed from lightness alone, so dust and scan lines would be painted too, and
+/// "Restore colour" would take part of the guessed colour away again as a cast. It
+/// comes before `restore_faces`, which then works on a photo in colour, and before
+/// `enhance`, which upscales what the photo has become.
 pub const STEP_ORDER: &[&str] = &[
     "organize",
     "orient",
@@ -21,6 +27,7 @@ pub const STEP_ORDER: &[&str] = &[
     "restore_color",
     "remove_dust",
     "remove_lines",
+    "colorize",
     "restore_faces",
     "enhance",
 ];
@@ -28,6 +35,14 @@ pub const STEP_ORDER: &[&str] = &[
 /// A crop and straighten made by hand. It is recorded as one step, and stands in
 /// for `crop` and `deskew`: a photo framed by hand is never framed again.
 pub const MANUAL_CROP: &str = "manual_crop";
+
+/// Paints a black-and-white photo. Only a photo asked for on its own is painted
+/// whatever it looks like: in a batch, one that is in colour already is left alone.
+pub const COLORIZE: &str = "colorize";
+
+/// What a batch records for a photo that is in colour, so that it is not looked
+/// at again. It counts as `COLORIZE` having been dealt with, but is not a restore.
+pub const COLORIZE_SKIPPED: &str = "colorize_skipped";
 
 /// A batch with this step splits scans that hold several photos instead of
 /// restoring photos.
@@ -40,9 +55,11 @@ pub const CONVERT: &str = "convert";
 /// Whether `step` is already part of what an image has been through. `applied`
 /// holds the labels of the history up to where the image is now.
 fn already_done(applied: &[String], step: &str) -> bool {
-    applied
-        .iter()
-        .any(|s| s == step || (s == MANUAL_CROP && matches!(step, "crop" | "deskew")))
+    applied.iter().any(|s| {
+        s == step
+            || (s == MANUAL_CROP && matches!(step, "crop" | "deskew"))
+            || (s == COLORIZE_SKIPPED && step == COLORIZE)
+    })
 }
 
 pub fn base_name(img: &ImageRecord) -> String {
@@ -59,8 +76,9 @@ pub fn base_name(img: &ImageRecord) -> String {
     format!("{stem}_{}", img.id)
 }
 
-/// Run a single in-place step. Returns whether it was handled.
-fn run_step_blocking(step: &str, path: &Path, model_dir: &Path) -> Result<bool> {
+/// Run a single in-place step. Returns whether it changed the photo; for
+/// `colorize` that is false when the photo is in colour and `only_bw` is set.
+fn run_step_blocking(step: &str, path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
     match step {
         "orient" => imaging::orient(path).map(|_| true),
         "crop" => imaging::crop(path).map(|_| true),
@@ -69,6 +87,7 @@ fn run_step_blocking(step: &str, path: &Path, model_dir: &Path) -> Result<bool> 
         "remove_dust" => imaging::remove_dust(path).map(|_| true),
         "auto_orient" => crate::ml::orient(path, model_dir),
         "remove_lines" => crate::ml::remove_lines(path, model_dir),
+        COLORIZE => crate::ml::colorize(path, model_dir, only_bw),
         "restore_faces" => crate::ml::restore_faces(path, model_dir),
         _ => Ok(false),
     }
@@ -178,15 +197,25 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     Ok(())
 }
 
+/// How a batch treats each of its photos.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// Start over from the scan instead of doing what is missing.
+    force: bool,
+    /// The photo was asked for by itself, not as one of several: it is colourized
+    /// whatever it looks like, also if an earlier batch passed it over as being in
+    /// colour.
+    alone: bool,
+}
+
 /// Bring one image up to date with the requested steps. Steps already baked
-/// into its copy are skipped, so re-running a recipe only does what is missing;
-/// `force` starts over from the scan instead.
+/// into its copy are skipped, so re-running a recipe only does what is missing.
 async fn process_image(
     state: &AppState,
     task_id: i64,
     img_id: i64,
     steps: &[String],
-    force: bool,
+    ask: Ask,
     output_dir: &Path,
     channel: &Channel<ProgressEvent>,
 ) -> Result<()> {
@@ -200,7 +229,7 @@ async fn process_image(
     if img.parts > 0 {
         return Ok(());
     }
-    if force {
+    if ask.force {
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
@@ -208,10 +237,13 @@ async fn process_image(
         .organized_path
         .clone()
         .filter(|r| output_dir.join(r).exists());
-    let applied = match organized_rel {
+    let mut applied = match organized_rel {
         Some(_) => db::applied_steps(&state.db, img_id).await?,
         None => Vec::new(),
     };
+    if ask.alone {
+        applied.retain(|s| s != COLORIZE_SKIPPED);
+    }
     let model_dir = state.models_dir();
     let mut changed = false;
     let mut enhanced_now = false;
@@ -269,7 +301,7 @@ async fn process_image(
             let md = model_dir.clone();
             let (source, date) = (img.source_path.clone(), img.date());
             let did = tauri::async_runtime::spawn_blocking(move || {
-                let did = run_step_blocking(&step_owned, &abs, &md)?;
+                let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
                 // Writing the pixels again drops what was in the file's EXIF.
                 if did {
                     crate::exif::write_provenance(&abs, &source, date);
@@ -281,6 +313,15 @@ async fn process_image(
             if did {
                 snapshots::record(state, img_id, step, &abs_for_snap).await?;
                 changed = true;
+            } else if step == COLORIZE {
+                // In colour already: say so in its history, so it is not looked at again.
+                log::info!("image {img_id} is in colour, colourize left it alone");
+                snapshots::record(state, img_id, COLORIZE_SKIPPED, &abs_for_snap).await?;
+                db::add_history(&state.db, img_id, COLORIZE_SKIPPED).await?;
+                let _ = channel.send(ProgressEvent::ImageInColour {
+                    task_id,
+                    image_id: img_id,
+                });
             }
             did
         };
@@ -395,7 +436,13 @@ async fn convert_photo(
     Ok(())
 }
 
-const ML_STEPS: &[&str] = &["auto_orient", "remove_lines", "restore_faces", "enhance"];
+const ML_STEPS: &[&str] = &[
+    "auto_orient",
+    "remove_lines",
+    COLORIZE,
+    "restore_faces",
+    "enhance",
+];
 
 /// How many photos to work on at once. Inference already uses every core and
 /// its tensors are large, so AI recipes stay nearly serial.
@@ -442,6 +489,10 @@ pub async fn run(
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let splitting = steps.iter().any(|s| s == SPLIT);
     let converting = steps.iter().any(|s| s == CONVERT);
+    let ask = Ask {
+        force,
+        alone: total == 1,
+    };
     let (steps, output_dir) = (&steps, &output_dir);
     let (completed_ref, failed_ref, cancelled_ref, fatal_ref) =
         (&completed, &failed, &cancelled, &fatal);
@@ -463,7 +514,7 @@ pub async fn run(
                 } else if converting {
                     convert_photo(state, task_id, img_id, channel).await
                 } else {
-                    process_image(state, task_id, img_id, steps, force, output_dir, channel).await
+                    process_image(state, task_id, img_id, steps, ask, output_dir, channel).await
                 };
                 match worked {
                     Ok(()) => {
@@ -739,6 +790,298 @@ mod tests {
         assert!(!done(&["crop"], "deskew"));
         assert!(!done(&["rotate_left", "rotate_right"], "crop"));
         assert!(!done(&[], "crop"));
+    }
+
+    #[test]
+    fn colourizing_comes_after_the_clean_up_and_before_faces_and_the_upscale() {
+        let at = |step: &str| STEP_ORDER.iter().position(|s| *s == step).unwrap();
+        for before in [
+            "crop",
+            "auto_orient",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "remove_lines",
+        ] {
+            assert!(at(before) < at(COLORIZE), "{before}");
+        }
+        for after in ["restore_faces", "enhance"] {
+            assert!(at(COLORIZE) < at(after), "{after}");
+        }
+        // The upscale stays last, and the steps are each there once.
+        assert_eq!(STEP_ORDER.last(), Some(&"enhance"));
+        let once: HashSet<_> = STEP_ORDER.iter().collect();
+        assert_eq!(once.len(), STEP_ORDER.len());
+        // It is a model, so a batch of it runs a couple of photos at a time.
+        assert_eq!(worker_count(&[COLORIZE.to_string()]), 2);
+    }
+
+    #[test]
+    fn a_colour_photo_passed_over_counts_as_dealt_with_for_colourize_only() {
+        let done = |applied: &[&str], step| {
+            let applied: Vec<String> = applied.iter().map(|s| s.to_string()).collect();
+            already_done(&applied, step)
+        };
+        assert!(done(&[COLORIZE_SKIPPED], COLORIZE));
+        assert!(done(&["crop", COLORIZE_SKIPPED], COLORIZE));
+        assert!(done(&[COLORIZE], COLORIZE));
+        assert!(!done(&[], COLORIZE));
+        for step in [
+            "crop",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "restore_faces",
+        ] {
+            assert!(!done(&[COLORIZE_SKIPPED], step), "{step}");
+        }
+        // Passing over is not the step itself, and not a restore.
+        assert!(!done(&[COLORIZE_SKIPPED], "colorizer"));
+        assert!(!done(&[COLORIZE], COLORIZE_SKIPPED));
+    }
+
+    /// Run `steps` over `ids` and give back the progress events of the batch.
+    async fn batch(state: &AppState, ids: &[i64], steps: &[&str]) -> Vec<String> {
+        let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+        let task = db::create_task(&state.db, "[]", ids.len() as i64)
+            .await
+            .unwrap();
+        db::add_task_items(&state.db, task, ids).await.unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                seen.lock().unwrap().push(json);
+            }
+            Ok(())
+        });
+        run(state, task, ids.to_vec(), steps, false, &channel)
+            .await
+            .unwrap();
+        state.finish();
+        let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+        assert_eq!((t.completed_images, t.failed_images), (ids.len() as i64, 0));
+        let events = events.lock().unwrap().clone();
+        events
+    }
+
+    #[test]
+    fn a_batch_leaves_photos_in_colour_alone_once_and_for_all() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_in_colour_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            let ids = [1, 2, 3];
+            let applied = |id: i64| {
+                let db = state.db.clone();
+                async move { db::applied_steps(&db, id).await.unwrap() }
+            };
+            let stack = |id: i64| {
+                let db = state.db.clone();
+                async move { db::list_snapshots(&db, id).await.unwrap().len() }
+            };
+            let in_colour = |events: &[String]| {
+                events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"image_in_colour\""))
+                    .count()
+            };
+
+            // Photos in colour are not painted, and need no model to be told: none
+            // is downloaded. They are not failures, and not "restored" either.
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 3);
+            assert!(!state.models_dir().exists());
+            for id in ids {
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!((img.status.as_str(), img.error), ("organized", None));
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                assert_eq!(stack(id).await, 1);
+                let rel = img.organized_path.unwrap();
+                assert_eq!(
+                    pixels(&state, &rel),
+                    pixels(&state, &snapshot_rel_of(&state, id, 0).await)
+                );
+            }
+
+            // Run again: it is not looked at again, nothing new is stored.
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                assert_eq!(stack(id).await, 1);
+            }
+
+            // Other steps still run on it, and colourize is still not tried.
+            let events = batch(&state, &ids, &["organize", "crop", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED, "crop"]);
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.status, "restored");
+            }
+            assert!(!state.models_dir().exists());
+
+            // Undoing it back to before makes the photo open to being looked at once more.
+            for id in ids {
+                crate::commands::go_to_snapshot(&state, id, |_| 0)
+                    .await
+                    .unwrap();
+                assert!(applied(id).await.is_empty());
+            }
+            let events = batch(&state, &ids, &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 3);
+            for id in ids {
+                assert_eq!(applied(id).await, [COLORIZE_SKIPPED]);
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.status, "organized");
+            }
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Lightness moved between two states of a photo, on average, and the chroma
+    /// the second has.
+    fn drift(before: &RgbImage, after: &RgbImage) -> (f32, f32) {
+        let lin = crate::imaging::srgb_lut();
+        let lab = |img: &RgbImage| -> Vec<(f32, f32, f32)> {
+            img.pixels()
+                .map(|p| crate::imaging::rgb_to_lab(lin, p[0], p[1], p[2]))
+                .collect()
+        };
+        let (x, y) = (lab(before), lab(after));
+        let n = x.len() as f32;
+        (
+            x.iter()
+                .zip(&y)
+                .map(|(p, q)| (p.0 - q.0).abs())
+                .sum::<f32>()
+                / n,
+            y.iter().map(|p| p.1.hypot(p.2)).sum::<f32>() / n,
+        )
+    }
+
+    #[test]
+    #[ignore = "runs the real DeOldify model (255 MB): set PHOTO_ARCHIVER_MODEL_DIR to the folder with deoldify.onnx"]
+    fn the_real_model_colours_the_grey_photos_of_a_batch_and_one_picked_by_hand() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_paint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 2).await;
+            // Scan 1 is in colour. Scan 2 is a public-domain print, grey.
+            let scan = state.source_dir().unwrap().join("SCAN_0002.jpg");
+            let print = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/assets/after-3.webp");
+            let grey = image::DynamicImage::ImageRgb8(crate::imaging::open_rgb(&print).unwrap())
+                .grayscale()
+                .resize(450, 450, image::imageops::FilterType::Lanczos3)
+                .into_rgb8();
+            crate::imaging::save_rgb(&grey, &scan).unwrap();
+            let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+            let id_of = |name: &str| {
+                let (db, name) = (state.db.clone(), name.to_string());
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT id FROM images WHERE filename = ?")
+                        .bind(name)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap()
+                }
+            };
+            let (colour_id, grey_id) = (id_of("SCAN_0001.jpg").await, id_of("SCAN_0002.jpg").await);
+            for id in [colour_id, grey_id] {
+                db::update_image_meta(&state.db, id, june, None)
+                    .await
+                    .unwrap();
+            }
+            let models = std::path::PathBuf::from(
+                std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").expect("PHOTO_ARCHIVER_MODEL_DIR"),
+            );
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            let (from, to) = (
+                models.join("deoldify.onnx"),
+                state.models_dir().join("deoldify.onnx"),
+            );
+            std::fs::hard_link(&from, &to)
+                .or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+                .unwrap();
+
+            let get = |id: i64| {
+                let db = state.db.clone();
+                async move { db::get_image(&db, id).await.unwrap().unwrap() }
+            };
+            let applied = |id: i64| {
+                let db = state.db.clone();
+                async move { db::applied_steps(&db, id).await.unwrap() }
+            };
+            let stack = |id: i64| {
+                let db = state.db.clone();
+                async move { db::list_snapshots(&db, id).await.unwrap().len() }
+            };
+            let tip = |id: i64| {
+                let state = &state;
+                async move { pixels(state, &get(id).await.organized_path.unwrap()) }
+            };
+            let in_colour = |events: &[String]| {
+                events
+                    .iter()
+                    .filter(|e| e.contains("\"type\":\"image_in_colour\""))
+                    .count()
+            };
+
+            // In a batch the grey photo is painted and the one in colour is not.
+            let events = batch(&state, &[colour_id, grey_id], &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 1);
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED]);
+            assert_eq!(applied(grey_id).await, [COLORIZE]);
+            assert_eq!(get(colour_id).await.status, "organized");
+            assert_eq!(get(grey_id).await.status, "restored");
+            assert_eq!((stack(colour_id).await, stack(grey_id).await), (1, 1));
+            let base = pixels(&state, &snapshot_rel_of(&state, grey_id, 0).await);
+            let painted = tip(grey_id).await;
+            let (moved, chroma) = drift(&base, &painted);
+            println!("batch: lightness moved {moved:.3}, chroma {chroma:.1}");
+            assert!(moved < 0.5, "lightness moved {moved}");
+            assert!(chroma > 5.0, "chroma {chroma}");
+            let abs = state
+                .output_dir()
+                .join(get(grey_id).await.organized_path.unwrap());
+            assert_eq!(
+                text(&abs, ::exif::Tag::DateTimeOriginal).as_deref(),
+                Some("1978:06:01 00:00:00")
+            );
+            assert_eq!(
+                text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                Some("Source: SCAN_0002.jpg")
+            );
+            let colour = tip(colour_id).await;
+
+            // Run again: nothing happens.
+            let events = batch(&state, &[colour_id, grey_id], &["organize", COLORIZE]).await;
+            assert_eq!(in_colour(&events), 0);
+            assert_eq!((stack(colour_id).await, stack(grey_id).await), (1, 1));
+            assert_eq!(tip(grey_id).await, painted);
+
+            // One photo picked by hand is painted though it is in colour, also
+            // after a batch passed it over.
+            batch(&state, &[colour_id], &["organize", COLORIZE]).await;
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED, COLORIZE]);
+            assert_eq!(stack(colour_id).await, 2);
+            let repainted = tip(colour_id).await;
+            assert_ne!(repainted, colour);
+            let (moved, _) = drift(&colour, &repainted);
+            assert!(moved < 0.5, "lightness moved {moved}");
+
+            // And it is one step to undo.
+            crate::commands::go_to_snapshot(&state, colour_id, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(tip(colour_id).await, colour);
+            assert_eq!(applied(colour_id).await, [COLORIZE_SKIPPED]);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1049,7 +1392,11 @@ mod tests {
     }
 
     async fn snapshot_rel(state: &AppState, seq: i64) -> String {
-        db::snapshot_path_at(&state.db, 1, seq)
+        snapshot_rel_of(state, 1, seq).await
+    }
+
+    async fn snapshot_rel_of(state: &AppState, id: i64, seq: i64) -> String {
+        db::snapshot_path_at(&state.db, id, seq)
             .await
             .unwrap()
             .unwrap()
