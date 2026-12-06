@@ -205,12 +205,10 @@ mod tests {
         .map(|d| rel_path(None, d, "a_1"))
         .collect();
         assert_eq!(paths.len(), 4);
-        // Another photo with the same scan name never lands on them.
-        assert!(!paths.contains(&rel_path(
-            None,
-            date(Some(1970), None, Precision::Circa),
-            "a_2"
-        )));
+        // The id in the base name keeps a second scan with the same name off all of them.
+        for p in [Precision::Exact, Precision::Circa, Precision::Decade] {
+            assert!(!paths.contains(&rel_path(None, date(Some(1970), None, p), "a_2")));
+        }
     }
 
     #[test]
