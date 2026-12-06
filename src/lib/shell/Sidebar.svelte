@@ -19,7 +19,9 @@
     (f.year ?? null) === (p.year ?? null) &&
     (f.decade ?? null) === (p.decade ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
-    f.year_unknown === (p.year_unknown ?? false)
+    f.year_unknown === (p.year_unknown ?? false) &&
+    !!f.split === !!p.split &&
+    (f.parent ?? null) === (p.parent ?? null)
 
   const total = $derived(store.libraryTotal)
   const restored = $derived(store.statusCount('restored'))
@@ -66,6 +68,9 @@
       {/if}
       {#if store.statusCount('failed') > 0}
         {@render item('Failed', store.statusCount('failed'), { status: 'failed' }, 'alertTriangle')}
+      {/if}
+      {#if store.counts.split_scans > 0}
+        {@render item('Split scans', store.counts.split_scans, { split: true }, 'split')}
       {/if}
     </section>
 

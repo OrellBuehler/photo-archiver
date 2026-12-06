@@ -93,6 +93,14 @@
     await store.restore(ids, ordered, f)
   }
 
+  async function splitScans() {
+    try {
+      await store.splitMany(useView ? await listImageIds(store.filters) : store.targetIds)
+    } catch (e) {
+      store.fail(e)
+    }
+  }
+
   async function downloadAndRun() {
     if (!pending) return
     if (await store.downloadModelFiles(missing.map((m) => m.key))) await start(pending)
@@ -217,14 +225,31 @@
       </label>
     </section>
 
+    <section class="border-t border-line px-3 py-4">
+      <h3 class="eyebrow mb-2">Several photos on a scan</h3>
+      <button class="btn-sm w-full justify-center" disabled={store.busy || count === 0} onclick={splitScans}>
+        <Icon name="split" size={14} />Split scans with several photos
+      </button>
+      <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">
+        Looks through the photos chosen above and cuts each scan that clearly shows two or more prints into separate photos. Other scans are left alone, and a split can be undone.
+      </p>
+    </section>
+
     {#if single}
       <section class="border-t border-line px-3 py-4">
         <h3 class="eyebrow mb-2">By hand</h3>
-        <button class="btn-sm w-full justify-center" disabled={store.busy} onclick={() => store.startCrop(single.id)}>
-          <Icon name="crop" size={14} />Crop and straighten
-          <span class="kbd">X</span>
-        </button>
+        <div class="flex flex-col gap-1.5">
+          <button class="btn-sm w-full justify-center" disabled={store.busy || single.parts > 0} onclick={() => store.startCrop(single.id)}>
+            <Icon name="crop" size={14} />Crop and straighten
+            <span class="kbd">X</span>
+          </button>
+          <button class="btn-sm w-full justify-center" disabled={store.busy || single.parts > 0} onclick={() => store.startSplit(single.id)}>
+            <Icon name="split" size={14} />Split into photos
+            <span class="kbd">S</span>
+          </button>
+        </div>
         <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">For when the automatic crop or straighten got it wrong. Recipes leave a photo you cropped by hand alone.</p>
+        <p class="mt-1 text-[11px] leading-snug text-ink-faint">Split is for a scan with several photos on it: mark each one yourself.</p>
       </section>
     {/if}
 
