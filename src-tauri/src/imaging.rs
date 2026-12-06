@@ -864,7 +864,7 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-fn linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 {
         12.92 * c
     } else {
@@ -873,12 +873,12 @@ fn linear_to_srgb(c: f32) -> f32 {
 }
 
 /// sRGB byte → linear light, tabulated: it is needed three times per pixel.
-fn srgb_lut() -> &'static [f32; 256] {
+pub(crate) fn srgb_lut() -> &'static [f32; 256] {
     static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
-fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+pub(crate) fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let rl = lin[r as usize];
     let gl = lin[g as usize];
     let bl = lin[b as usize];
@@ -897,7 +897,20 @@ fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
 }
 
-fn lab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+/// Lightness L* alone, which is all the colourizer keeps of a photo.
+pub(crate) fn lightness(lin: &[f32; 256], r: u8, g: u8, b: u8) -> f32 {
+    let y = lin[r as usize] * 0.2126 + lin[g as usize] * 0.7152 + lin[b as usize] * 0.0722;
+    let f = if y > 0.008856 {
+        y.cbrt()
+    } else {
+        7.787 * y + 16.0 / 116.0
+    };
+    116.0 * f - 16.0
+}
+
+/// Linear light for a Lab colour, not clamped: a channel outside 0..1 says the
+/// colour cannot be shown in sRGB.
+pub(crate) fn lab_to_linear(l: f32, a: f32, b: f32) -> [f32; 3] {
     let fy = (l + 16.0) / 116.0;
     let fx = fy + a / 500.0;
     let fz = fy - b / 200.0;
@@ -912,9 +925,15 @@ fn lab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
     let x = inv(fx) * 0.95047;
     let y = inv(fy);
     let z = inv(fz) * 1.08883;
-    let rl = x * 3.2406 + y * -1.5372 + z * -0.4986;
-    let gl = x * -0.9689 + y * 1.8758 + z * 0.0415;
-    let bl = x * 0.0557 + y * -0.2040 + z * 1.0570;
+    [
+        x * 3.2406 + y * -1.5372 + z * -0.4986,
+        x * -0.9689 + y * 1.8758 + z * 0.0415,
+        x * 0.0557 + y * -0.2040 + z * 1.0570,
+    ]
+}
+
+fn lab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let [rl, gl, bl] = lab_to_linear(l, a, b);
     (
         linear_to_srgb(rl).clamp(0.0, 1.0),
         linear_to_srgb(gl).clamp(0.0, 1.0),
@@ -1002,6 +1021,61 @@ mod tests {
             }
             assert_valid(&p);
         }
+    }
+
+    #[test]
+    fn lab_is_d65_srgb_and_goes_round_trip() {
+        let lin = srgb_lut();
+        // The textbook values of the primaries in sRGB under D65.
+        for ((r, g, b), (l, a, bb)) in [
+            ((255, 255, 255), (100.0, 0.0, 0.0)),
+            ((0, 0, 0), (0.0, 0.0, 0.0)),
+            ((255, 0, 0), (53.24, 80.09, 67.20)),
+            ((0, 255, 0), (87.73, -86.18, 83.18)),
+            ((0, 0, 255), (32.30, 79.19, -107.86)),
+            ((119, 119, 119), (50.0, 0.0, 0.0)),
+        ] {
+            let got = rgb_to_lab(lin, r, g, b);
+            assert!(
+                (got.0 - l).abs() < 0.3 && (got.1 - a).abs() < 0.3 && (got.2 - bb).abs() < 0.3,
+                "{:?} is {got:?}, not {:?}",
+                (r, g, b),
+                (l, a, bb)
+            );
+        }
+
+        let mut colours: Vec<[u8; 3]> = (0..=255).map(|v| [v; 3]).collect();
+        for r in (0..=255).step_by(15) {
+            for g in (0..=255).step_by(15) {
+                for b in (0..=255).step_by(15) {
+                    colours.push([r, g, b]);
+                }
+            }
+        }
+        for [r, g, b] in colours {
+            let (l, a, bb) = rgb_to_lab(lin, r, g, b);
+            assert!((lightness(lin, r, g, b) - l).abs() < 1e-3, "{r} {g} {b}");
+            let back = lab_to_rgb(l, a, bb);
+            for (v, w) in [r, g, b].into_iter().zip([back.0, back.1, back.2]) {
+                assert!(
+                    (v as f32 - w * 255.0).abs() < 0.5,
+                    "{r} {g} {b} came back as {back:?}"
+                );
+            }
+            // In sRGB, and so in gamut, a photo's own colour needs no chroma taken away.
+            assert!(lab_to_linear(l, a, bb)
+                .iter()
+                .all(|v| (-1e-3..=1.001).contains(v)));
+        }
+        // A grey has no chroma.
+        for v in 0..=255u8 {
+            let (_, a, b) = rgb_to_lab(lin, v, v, v);
+            assert!(a.abs() < 0.05 && b.abs() < 0.05, "grey {v}: {a} {b}");
+        }
+        // A colour that cannot be shown is outside 0..1 in linear light.
+        assert!(lab_to_linear(50.0, 100.0, -100.0)
+            .iter()
+            .any(|v| !(0.0..=1.0).contains(v)));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod colorize;
 mod commands;
 mod dates;
 mod db;
