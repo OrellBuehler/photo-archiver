@@ -165,7 +165,14 @@ jobs:
           fallback: none
 
       - name: Audit dependencies
-        run: cargo audit --file src-tauri/Cargo.lock
+        # quick-xml 0.37 comes in through little_exif, which has no release on
+        # a fixed version yet. Both advisories are slow parsing of hostile XML;
+        # the app only reads metadata of the user's own photos. Drop the
+        # ignores once little_exif moves to quick-xml >= 0.41.
+        run: >-
+          cargo audit --file src-tauri/Cargo.lock
+          --ignore RUSTSEC-2026-0194
+          --ignore RUSTSEC-2026-0195
 
   rust:
     needs: changes
