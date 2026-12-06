@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, GrayImage, Luma, Rgb, RgbImage};
-use rayon::prelude::*;
 use ort::execution_providers::{CPUExecutionProvider, ExecutionProviderDispatch};
 use ort::inputs;
 use ort::session::Session;
 use ort::value::Tensor;
+use rayon::prelude::*;
 use tauri::ipc::Channel;
 
 use crate::imaging::{open_rgb, save_rgb};
@@ -390,7 +390,11 @@ pub fn remove_lines(path: &Path, model_dir: &Path) -> Result<bool> {
     })?;
 
     // Output assumed (1,3,th,tw) in 0..1 (scaled to 0..255 if it looks normalised).
-    let scale = if out.iter().cloned().fold(0f32, f32::max) <= 1.5 { 255.0 } else { 1.0 };
+    let scale = if out.iter().cloned().fold(0f32, f32::max) <= 1.5 {
+        255.0
+    } else {
+        1.0
+    };
     let mut result = RgbImage::new(tw, th);
     for (i, p) in result.pixels_mut().enumerate() {
         let r = (out[i] * scale).clamp(0.0, 255.0) as u8;
@@ -451,7 +455,11 @@ pub fn enhance(src: &Path, dest: &Path, model_dir: &Path) -> Result<()> {
     })?;
 
     let ohw = (ow * oh) as usize;
-    let scale = if out.iter().cloned().fold(0f32, f32::max) <= 1.5 { 255.0 } else { 1.0 };
+    let scale = if out.iter().cloned().fold(0f32, f32::max) <= 1.5 {
+        255.0
+    } else {
+        1.0
+    };
     let mut result = RgbImage::new(ow, oh);
     for (i, p) in result.pixels_mut().enumerate() {
         let r = (out[i] * scale).clamp(0.0, 255.0) as u8;
@@ -495,7 +503,11 @@ fn iou(a: &Face, b: &Face) -> f32 {
 }
 
 fn nms(mut faces: Vec<Face>, iou_thresh: f32) -> Vec<Face> {
-    faces.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    faces.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut keep: Vec<Face> = Vec::new();
     'outer: for f in faces {
         for k in &keep {
