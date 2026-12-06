@@ -47,6 +47,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Restore colour | Lifts fading and removes colour casts (CLAHE + white balance) |
 | Remove dust | Paints out specks and small scratches |
 | Smart orient · Remove scan lines · Restore faces · Upscale 4× | Optional AI steps (ResNet-50, LaMa, SCRFD + GFPGAN, Real-ESRGAN) |
+| Colourize black-and-white | Optional AI step (DeOldify) that adds guessed colours; never part of a recipe |
 
 - Works on one photo, a selection, or everything in the current view — several photos at a time.
 - **Resumable:** steps a photo already has are skipped, so re-running a recipe only does what is missing.
@@ -56,9 +57,17 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   <kbd>Enter</kbd>. The crop never leaves the photo, so there are no empty corners. It counts as *Crop borders*
   and *Straighten* for that photo, so a recipe never redoes them; undo takes it back, and *Start over* discards it.
   If the automatic crop already cut too much, go back one step in the history first.
+- **Colourize** is ticked by hand and is not part of *Everything*. The colours are a plausible guess, not the
+  real ones. The network sees a smaller copy and only its colour is used, laid over the full-size original, so
+  the sharpness and tones stay as they were. Black-and-white and sepia prints are recognised; when you restore
+  several photos at once, the ones already in colour are left alone (the history says so, and they are not tried
+  again), while a single photo you pick yourself is always colourized. It runs after the scan-line repair and
+  before the faces.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
-- The AI models are downloaded once on first use (about 700 MB for all five) and run locally through ONNX Runtime.
-  They are the experimental part of the app; the classic steps do not need them.
+- The AI models are downloaded once on first use (about 1 GB for all six) and run locally through ONNX Runtime.
+  They are the experimental part of the app; the classic steps do not need them. The colourize model is
+  [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
+  [FaceFusion](https://github.com/facefusion/facefusion-assets).
 
 ### Several photos on one scan
 
@@ -196,7 +205,8 @@ src-tauri/src/       Rust backend
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
-  ml.rs                ONNX models: orient, scan lines, faces, upscale
+  ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
+  colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
   db.rs                SQLite library (sqlx)
