@@ -63,6 +63,15 @@ pub fn orient(path: &Path) -> Result<()> {
     save_rgb(&apply_orientation(open_rgb(path)?, o), path)
 }
 
+/// The photo as it is shown: its pixels with the scanner's EXIF orientation applied.
+pub(crate) fn open_oriented(path: &Path) -> Result<RgbImage> {
+    let img = open_rgb(path)?;
+    Ok(match crate::exif::read_orientation(path) {
+        Some(o) => apply_orientation(img, o),
+        None => img,
+    })
+}
+
 /// The pixels as they look with EXIF orientation `o` applied.
 fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
     match o {
@@ -183,13 +192,13 @@ fn border_median_luma(gray: &GrayImage) -> u8 {
     vals[vals.len() / 2]
 }
 
-/// The largest 8-connected foreground region of a mask.
-struct Blob {
+/// A connected foreground region of a mask.
+pub(crate) struct Blob {
     /// `(minx, miny, maxx, maxy)`
-    bbox: (u32, u32, u32, u32),
-    area: u32,
+    pub(crate) bbox: (u32, u32, u32, u32),
+    pub(crate) area: u32,
     /// Leftmost and rightmost pixel of every row: enough to trace its outline.
-    outline: Vec<Point<i32>>,
+    pub(crate) outline: Vec<Point<i32>>,
 }
 
 fn largest_component(mask: &GrayImage) -> Option<Blob> {
@@ -203,14 +212,22 @@ fn largest_component(mask: &GrayImage) -> Option<Blob> {
         sizes[p[0] as usize] += 1;
     }
     let best = (1..=max_label).max_by_key(|&l| sizes[l as usize])?;
+    blob_of(&labels, best, sizes[best as usize])
+}
 
-    let (w, h) = mask.dimensions();
+/// The pixels of one label of a labelled mask, `area` of them.
+pub(crate) fn blob_of(
+    labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>,
+    label: u32,
+    area: u32,
+) -> Option<Blob> {
+    let (w, h) = labels.dimensions();
     let (mut minx, mut miny, mut maxx, mut maxy) = (w, h, 0u32, 0u32);
     let mut outline = Vec::new();
     for (y, row) in labels.rows().enumerate() {
         let mut span: Option<(u32, u32)> = None;
         for (x, p) in row.enumerate() {
-            if p[0] == best {
+            if p[0] == label {
                 let x = x as u32;
                 span = Some(span.map_or((x, x), |(lo, _)| (lo, x)));
             }
@@ -227,30 +244,25 @@ fn largest_component(mask: &GrayImage) -> Option<Blob> {
     }
     (!outline.is_empty()).then_some(Blob {
         bbox: (minx, miny, maxx, maxy),
-        area: sizes[best as usize],
+        area,
         outline,
     })
 }
 
 /// How a rectangular print lies on the scanner bed.
-struct Tilt {
-    center: (f32, f32),
-    /// Clockwise, between −20° and 20°.
-    degrees: f32,
-    width: f32,
-    height: f32,
+pub(crate) struct Tilt {
+    pub(crate) center: (f32, f32),
+    /// Clockwise, in (−45°, 45°].
+    pub(crate) degrees: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
-/// The tilt of the print, if its outline really is a crooked rectangle. Anything
-/// else (straight prints, torn or irregular shapes) is left to the plain crop.
-fn print_tilt(blob: &Blob) -> Option<Tilt> {
-    let [tl, tr, br, bl] = min_area_rect(&blob.outline);
+/// How the rectangle with these corners (as `min_area_rect` returns them) lies.
+pub(crate) fn rect_tilt([tl, tr, br, bl]: [Point<i32>; 4]) -> Tilt {
     let v = |a: Point<i32>, b: Point<i32>| ((b.x - a.x) as f32, (b.y - a.y) as f32);
     let (top, side) = (v(tl, tr), v(tl, bl));
     let (top_len, side_len) = (top.0.hypot(top.1), side.0.hypot(side.1));
-    if top_len < 16.0 || side_len < 16.0 {
-        return None;
-    }
     // Fold the direction of one edge into (−45°, 45°]; a quarter turn swaps
     // which edge is the width.
     let angle = top.1.atan2(top.0).to_degrees();
@@ -261,12 +273,7 @@ fn print_tilt(blob: &Blob) -> Option<Tilt> {
     } else {
         (side_len, top_len)
     };
-
-    let rectangular = blob.area as f32 / (width * height) >= 0.94;
-    if !rectangular || !(0.3..=20.0).contains(&degrees.abs()) {
-        return None;
-    }
-    Some(Tilt {
+    Tilt {
         center: (
             (tl.x + tr.x + br.x + bl.x) as f32 / 4.0,
             (tl.y + tr.y + br.y + bl.y) as f32 / 4.0,
@@ -274,7 +281,22 @@ fn print_tilt(blob: &Blob) -> Option<Tilt> {
         degrees,
         width,
         height,
-    })
+    }
+}
+
+/// The tilt of the print, if its outline really is a crooked rectangle between
+/// −20° and 20°. Anything else (straight prints, torn or irregular shapes) is
+/// left to the plain crop.
+fn print_tilt(blob: &Blob) -> Option<Tilt> {
+    let t = rect_tilt(min_area_rect(&blob.outline));
+    if t.width < 16.0 || t.height < 16.0 {
+        return None;
+    }
+    let rectangular = blob.area as f32 / (t.width * t.height) >= 0.94;
+    if !rectangular || !(0.3..=20.0).contains(&t.degrees.abs()) {
+        return None;
+    }
+    Some(t)
 }
 
 // ─── Deskew via Hough lines ───────────────────────────────────────────────────
@@ -388,11 +410,7 @@ const EDGE_SLACK: f64 = 1e-6;
 /// leave empty corners in it, so the rectangle is first shrunk, if need be, until
 /// it lies wholly inside both: the result never has empty corners.
 pub fn crop_by_hand(path: &Path, degrees: f64, rect: CropRect) -> Result<()> {
-    let mut img = open_rgb(path)?;
-    if let Some(o) = crate::exif::read_orientation(path) {
-        img = apply_orientation(img, o);
-    }
-    save_rgb(&hand_crop(&img, degrees, rect)?, path)
+    save_rgb(&hand_crop(&open_oriented(path)?, degrees, rect)?, path)
 }
 
 fn hand_crop(img: &RgbImage, degrees: f64, rect: CropRect) -> Result<RgbImage> {

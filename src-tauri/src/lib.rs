@@ -8,6 +8,7 @@ mod ml;
 mod models;
 mod organize;
 mod pipeline;
+mod regions;
 mod scan;
 mod snapshots;
 mod state;
