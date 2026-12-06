@@ -609,15 +609,22 @@ pub async fn scan_duplicates(state: State<'_, AppState>) -> CmdResult<usize> {
     use rayon::prelude::*;
 
     let source = state.source_dir().ok_or("No source folder selected")?;
+    let output = state.output_dir();
     let pending = db::images_without_phash(&state.db).await.map_err(err)?;
     let mut done = 0;
     // Hash on every core, a slice at a time so progress survives an interruption.
     for chunk in pending.chunks(256) {
-        let (chunk, source) = (chunk.to_vec(), source.clone());
+        let (chunk, source, output) = (chunk.to_vec(), source.clone(), output.clone());
         let hashes = tauri::async_runtime::spawn_blocking(move || {
             chunk
                 .into_par_iter()
-                .filter_map(|(id, rel)| hash::phash(&source.join(rel)).ok().map(|h| (id, h)))
+                .filter_map(|(id, rel, base)| {
+                    let path = match base {
+                        Some(base) => output.join(base),
+                        None => source.join(rel),
+                    };
+                    hash::phash(&path).ok().map(|h| (id, h))
+                })
                 .collect::<Vec<_>>()
         })
         .await

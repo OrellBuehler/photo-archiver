@@ -97,10 +97,34 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_images_folder ON images(folder)",
     "CREATE INDEX IF NOT EXISTS idx_history_image ON image_history(image_id, step)",
     "CREATE INDEX IF NOT EXISTS idx_task_items ON task_items(task_id, image_id)",
+    // A scan with several photos is split into photos of its own. Each keeps the
+    // scan it came from, its place on it and a cut-out that stands in for a scan
+    // file; the scan is split for as long as photos point at it.
+    "ALTER TABLE images ADD COLUMN parent_id INTEGER REFERENCES images(id)",
+    "ALTER TABLE images ADD COLUMN split_index INTEGER",
+    "ALTER TABLE images ADD COLUMN split_region TEXT",
+    "ALTER TABLE images ADD COLUMN base_path TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_images_parent ON images(parent_id)",
     // A task still marked as running was cut off when the app closed.
     "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
        completed_at = datetime('now') WHERE status IN ('running', 'pending')",
 ];
+
+/// True for a scan that was split: the photos cut from it stand in for it.
+/// (A macro, not a constant, so it can be joined into a static query.)
+macro_rules! is_split {
+    () => {
+        "EXISTS (SELECT 1 FROM images c WHERE c.parent_id = images.id)"
+    };
+}
+
+/// Every photo with the number of photos cut from it.
+macro_rules! select_image {
+    () => {
+        "SELECT images.*,
+           (SELECT COUNT(*) FROM images c WHERE c.parent_id = images.id) AS parts FROM images"
+    };
+}
 
 pub async fn init_pool(data_dir: &Path) -> Result<SqlitePool> {
     let db_path = data_dir.join("photo-archiver.db");
@@ -142,6 +166,12 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
 
 fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     qb.push(" WHERE 1 = 1");
+    // A split scan is only listed on its own: its photos are what is left to do.
+    qb.push(if f.split { " AND " } else { " AND NOT " })
+        .push(is_split!());
+    if let Some(p) = f.parent {
+        qb.push(" AND parent_id = ").push_bind(p);
+    }
     if f.year_unknown {
         qb.push(" AND year IS NULL");
     } else if let Some(y) = f.year {
@@ -216,7 +246,7 @@ pub async fn list_images(
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
     let offset = (page - 1).max(0) * per_page;
-    let mut qb = QueryBuilder::new("SELECT * FROM images");
+    let mut qb = QueryBuilder::new(select_image!());
     apply_filters(&mut qb, f);
     qb.push(order_by(f));
     qb.push(" LIMIT ").push_bind(per_page);
@@ -235,7 +265,7 @@ pub async fn list_image_ids(pool: &SqlitePool, f: &ImageFilters) -> Result<Vec<i
 }
 
 pub async fn get_image(pool: &SqlitePool, id: i64) -> Result<Option<ImageRecord>> {
-    let rec = sqlx::query_as::<_, ImageRecord>("SELECT * FROM images WHERE id = ?")
+    let rec = sqlx::query_as::<_, ImageRecord>(concat!(select_image!(), " WHERE id = ?"))
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -245,10 +275,12 @@ pub async fn get_image(pool: &SqlitePool, id: i64) -> Result<Option<ImageRecord>
 pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCounts> {
     // Years: every distinct year across the library (a circa date counts for
     // its year, a decade is its own `1970s` entry), plus an "unknown" bucket.
-    let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64, i64)>(
+    let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64, i64)>(concat!(
         "SELECT year, date_precision = 'decade' AS decade, COUNT(*) FROM images
-         WHERE year IS NOT NULL GROUP BY year, decade ORDER BY year DESC, decade",
-    )
+         WHERE year IS NOT NULL AND NOT ",
+        is_split!(),
+        " GROUP BY year, decade ORDER BY year DESC, decade"
+    ))
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -261,9 +293,12 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         count: c,
     })
     .collect();
-    let unknown: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE year IS NULL")
-        .fetch_one(pool)
-        .await?;
+    let unknown: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM images WHERE year IS NULL AND NOT ",
+        is_split!()
+    ))
+    .fetch_one(pool)
+    .await?;
     if unknown > 0 {
         years.push(FilterCountItem {
             value: "unknown".into(),
@@ -273,39 +308,55 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
 
     // Months: only relevant within a selected year.
     let months: Vec<FilterCountItem> = if let Some(y) = f.year {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT month, COUNT(*) FROM images WHERE year = ? AND month IS NOT NULL GROUP BY month ORDER BY month",
-        )
+        sqlx::query_as::<_, (i64, i64)>(concat!(
+            "SELECT month, COUNT(*) FROM images WHERE year = ? AND month IS NOT NULL
+             AND NOT ",
+            is_split!(),
+            " GROUP BY month ORDER BY month"
+        ))
         .bind(y)
         .fetch_all(pool)
         .await?
         .into_iter()
-        .map(|(m, c)| FilterCountItem { value: m.to_string(), count: c })
+        .map(|(m, c)| FilterCountItem {
+            value: m.to_string(),
+            count: c,
+        })
         .collect()
     } else {
         Vec::new()
     };
 
-    let statuses: Vec<FilterCountItem> =
-        sqlx::query_as::<_, (String, i64)>("SELECT status, COUNT(*) FROM images GROUP BY status")
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .map(|(s, c)| FilterCountItem { value: s, count: c })
-            .collect();
-
-    let steps: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(
-        "SELECT step, COUNT(DISTINCT image_id) FROM image_history GROUP BY step ORDER BY step",
-    )
+    let statuses: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
+        "SELECT status, COUNT(*) FROM images WHERE NOT ",
+        is_split!(),
+        " GROUP BY status"
+    ))
     .fetch_all(pool)
     .await?
     .into_iter()
     .map(|(s, c)| FilterCountItem { value: s, count: c })
     .collect();
 
-    let folders: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(
-        "SELECT folder, COUNT(*) FROM images WHERE folder IS NOT NULL AND folder <> '' GROUP BY folder ORDER BY folder",
-    )
+    let steps: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
+        "SELECT step, COUNT(DISTINCT image_id) FROM image_history
+         JOIN images ON images.id = image_history.image_id
+         WHERE NOT ",
+        is_split!(),
+        " GROUP BY step ORDER BY step"
+    ))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(s, c)| FilterCountItem { value: s, count: c })
+    .collect();
+
+    let folders: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
+        "SELECT folder, COUNT(*) FROM images WHERE folder IS NOT NULL AND folder <> ''
+         AND NOT ",
+        is_split!(),
+        " GROUP BY folder ORDER BY folder"
+    ))
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -315,6 +366,10 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     let mut total_qb = QueryBuilder::new("SELECT COUNT(*) FROM images");
     apply_filters(&mut total_qb, f);
     let total: i64 = total_qb.build_query_scalar().fetch_one(pool).await?;
+    let split_scans: i64 =
+        sqlx::query_scalar(concat!("SELECT COUNT(*) FROM images WHERE ", is_split!()))
+            .fetch_one(pool)
+            .await?;
 
     Ok(FilterCounts {
         years,
@@ -323,6 +378,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         steps,
         folders,
         total,
+        split_scans,
     })
 }
 
@@ -621,7 +677,8 @@ pub async fn fetch_images(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<ImageRec
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut qb = QueryBuilder::new("SELECT * FROM images WHERE id IN (");
+    let mut qb = QueryBuilder::new(select_image!());
+    qb.push(" WHERE id IN (");
     let mut sep = qb.separated(", ");
     for id in ids {
         sep.push_bind(*id);
@@ -630,6 +687,7 @@ pub async fn fetch_images(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<ImageRec
     Ok(qb.build_query_as::<ImageRecord>().fetch_all(pool).await?)
 }
 
+/// Delete rows. A scan can only go with the photos cut from it.
 pub async fn delete_images(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
@@ -644,14 +702,115 @@ pub async fn delete_images(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     Ok(res.rows_affected())
 }
 
-pub async fn images_without_phash(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
-    Ok(
-        sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, source_path FROM images WHERE phash IS NULL",
+// ─── Photos cut from a scan ───────────────────────────────────────────────────
+
+/// A photo about to be cut from a scan.
+pub struct NewPart {
+    pub index: i64,
+    pub filename: String,
+    pub region: String,
+    pub base_path: String,
+    pub width: i64,
+    pub height: i64,
+    pub file_size: i64,
+}
+
+/// Add the photos cut from `parent`, which they take its date, title and folder
+/// from, and return their ids. All of them, or none.
+pub async fn insert_parts(
+    pool: &SqlitePool,
+    parent: &ImageRecord,
+    parts: &[NewPart],
+) -> Result<Vec<i64>> {
+    let mut tx = pool.begin().await?;
+    let mut ids = Vec::with_capacity(parts.len());
+    for part in parts {
+        let id = sqlx::query(
+            "INSERT INTO images
+               (source_path, filename, file_size, width, height, year, month, date_precision,
+                title, folder, status, parent_id, split_index, split_region, base_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
         )
-        .fetch_all(pool)
-        .await?,
+        .bind(format!("{}#{}", parent.source_path, part.index))
+        .bind(&part.filename)
+        .bind(part.file_size)
+        .bind(part.width)
+        .bind(part.height)
+        .bind(parent.year)
+        .bind(parent.month)
+        .bind(&parent.date_precision)
+        .bind(&parent.title)
+        .bind(&parent.folder)
+        .bind(parent.id)
+        .bind(part.index)
+        .bind(&part.region)
+        .bind(&part.base_path)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        ids.push(id);
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
+
+/// The photos cut from a scan, in the order they were numbered.
+pub async fn list_parts(pool: &SqlitePool, parent_id: i64) -> Result<Vec<ImageRecord>> {
+    Ok(sqlx::query_as::<_, ImageRecord>(concat!(
+        select_image!(),
+        " WHERE parent_id = ? ORDER BY split_index, id"
+    ))
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Every photo cut from these scans, from the photos cut from those, and so on.
+pub async fn descendants(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::new(
+        "WITH RECURSIVE below(id) AS (
+           SELECT id FROM images WHERE parent_id IN (",
+    );
+    let mut sep = qb.separated(", ");
+    for id in ids {
+        sep.push_bind(*id);
+    }
+    qb.push(
+        ") UNION SELECT images.id FROM images JOIN below ON images.parent_id = below.id
+         ) SELECT id FROM below ORDER BY id",
+    );
+    Ok(qb.build_query_scalar().fetch_all(pool).await?)
+}
+
+/// How many of the photos cut from a scan were worked on since: filed, split
+/// further, or given a date, title or folder of their own.
+pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM images c JOIN images p ON p.id = c.parent_id
+         WHERE c.parent_id = ?1 AND (c.organized_path IS NOT NULL
+           OR EXISTS (SELECT 1 FROM images g WHERE g.parent_id = c.id)
+           OR c.year IS NOT p.year OR c.month IS NOT p.month
+           OR c.date_precision IS NOT p.date_precision
+           OR c.title IS NOT p.title OR c.folder IS NOT p.folder)",
     )
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Photos still to hash, with their scan file's name and, for a photo cut from
+/// a scan, the cut-out that stands in for it. A split scan is not hashed: its
+/// photos are.
+pub async fn images_without_phash(pool: &SqlitePool) -> Result<Vec<(i64, String, Option<String>)>> {
+    Ok(sqlx::query_as::<_, (i64, String, Option<String>)>(concat!(
+        "SELECT id, source_path, base_path FROM images WHERE phash IS NULL AND NOT ",
+        is_split!()
+    ))
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn set_phashes(pool: &SqlitePool, hashes: &[(i64, String)]) -> Result<()> {
@@ -669,10 +828,12 @@ pub async fn set_phashes(pool: &SqlitePool, hashes: &[(i64, String)]) -> Result<
 
 /// Hashed images, best quality (largest) first.
 pub async fn images_with_phash(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
-    Ok(sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, phash FROM images WHERE phash IS NOT NULL
-         ORDER BY COALESCE(width * height, 0) DESC, COALESCE(file_size, 0) DESC, id",
-    )
+    Ok(sqlx::query_as::<_, (i64, String)>(concat!(
+        "SELECT id, phash FROM images WHERE phash IS NOT NULL AND NOT ",
+        is_split!(),
+        "
+         ORDER BY COALESCE(width * height, 0) DESC, COALESCE(file_size, 0) DESC, id"
+    ))
     .fetch_all(pool)
     .await?)
 }
@@ -1183,6 +1344,268 @@ mod tests {
                 dates_of(&pool, &[x]).await,
                 [(None, None, "exact".to_string())]
             );
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_database_gains_the_split_columns() {
+        let dir = scratch_dir("db_split_migrate");
+        tauri::async_runtime::block_on(async {
+            let opts = SqliteConnectOptions::new()
+                .filename(dir.join("photo-archiver.db"))
+                .create_if_missing(true);
+            let old = SqlitePool::connect_with(opts).await.unwrap();
+            sqlx::query(SCHEMA).execute(&old).await.unwrap();
+            sqlx::query("INSERT INTO images (source_path, filename) VALUES ('a.jpg', 'a.jpg')")
+                .execute(&old)
+                .await
+                .unwrap();
+            assert!(sqlx::query("SELECT parent_id FROM images")
+                .fetch_all(&old)
+                .await
+                .is_err());
+            old.close().await;
+
+            // Opening it again and again changes nothing more.
+            for _ in 0..3 {
+                let pool = init_pool(&dir).await.unwrap();
+                let a = get_image(&pool, 1).await.unwrap().unwrap();
+                assert_eq!(
+                    (
+                        a.parent_id,
+                        a.split_index,
+                        a.split_region,
+                        a.base_path,
+                        a.parts
+                    ),
+                    (None, None, None, None, 0)
+                );
+                assert_eq!(
+                    image_stats(&pool, &ImageFilters::default())
+                        .await
+                        .unwrap()
+                        .total,
+                    1
+                );
+                pool.close().await;
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn part(scan: i64, n: i64) -> NewPart {
+        NewPart {
+            index: n,
+            filename: format!("a-{n}.jpg"),
+            region: format!("{{\"n\":{n}}}"),
+            base_path: format!(".splits/{scan}/{n}.jpg"),
+            width: 100 + n,
+            height: 80,
+            file_size: 1000,
+        }
+    }
+
+    #[test]
+    fn photos_cut_from_a_scan_stand_in_for_it() {
+        let dir = scratch_dir("db_split");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let exact = Precision::Exact;
+            let scan = add(&pool, "1978/a.jpg", Some(1978), Some(6), exact).await;
+            let other = add(&pool, "b.jpg", None, None, exact).await;
+            sqlx::query("UPDATE images SET title = 'Oma', folder = 'Fest' WHERE id = ?")
+                .bind(scan)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let all = ImageFilters::default();
+            let ids = |f: ImageFilters| {
+                let pool = &pool;
+                async move { list_image_ids(pool, &f).await.unwrap() }
+            };
+            assert_eq!(ids(all.clone()).await.len(), 2);
+
+            let parent = get_image(&pool, scan).await.unwrap().unwrap();
+            let kids = insert_parts(
+                &pool,
+                &parent,
+                &[part(scan, 1), part(scan, 2), part(scan, 3)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(kids.len(), 3);
+
+            // Each photo is a row of its own that takes the scan's date, title and folder.
+            let parts = list_parts(&pool, scan).await.unwrap();
+            assert_eq!(parts.iter().map(|p| p.id).collect::<Vec<_>>(), kids);
+            for (i, p) in parts.iter().enumerate() {
+                let n = i as i64 + 1;
+                assert_eq!(p.parent_id, Some(scan));
+                assert_eq!(
+                    (p.split_index, p.parts, p.status.as_str()),
+                    (Some(n), 0, "new")
+                );
+                assert_eq!(p.source_path, format!("1978/a.jpg#{n}"));
+                assert_eq!(
+                    p.base_path.as_deref(),
+                    Some(format!(".splits/{scan}/{n}.jpg").as_str())
+                );
+                assert_eq!(
+                    (p.year, p.month, p.date_precision.as_str()),
+                    (Some(1978), Some(6), "exact")
+                );
+                assert_eq!(
+                    (p.title.as_deref(), p.folder.as_deref()),
+                    (Some("Oma"), Some("Fest"))
+                );
+                assert_eq!(
+                    (p.width, p.height, p.organized_path.clone()),
+                    (Some(100 + n), Some(80), None)
+                );
+            }
+            assert_eq!(get_image(&pool, scan).await.unwrap().unwrap().parts, 3);
+
+            // The scan leaves every list and count; its photos and the others stay.
+            assert_eq!(ids(all.clone()).await.len(), 4);
+            assert!(!ids(all.clone()).await.contains(&scan));
+            assert_eq!(
+                ids(ImageFilters {
+                    split: true,
+                    ..Default::default()
+                })
+                .await,
+                [scan]
+            );
+            assert_eq!(
+                ids(ImageFilters {
+                    parent: Some(scan),
+                    ..Default::default()
+                })
+                .await
+                .len(),
+                3
+            );
+            let in_1978 = ImageFilters {
+                year: Some(1978),
+                ..Default::default()
+            };
+            assert_eq!(ids(in_1978.clone()).await.len(), 3);
+            let search = ImageFilters {
+                search: Some("a-2".into()),
+                ..Default::default()
+            };
+            assert_eq!(ids(search).await, [kids[1]]);
+
+            let counts = image_stats(&pool, &in_1978).await.unwrap();
+            let pairs = |v: &[FilterCountItem]| {
+                v.iter()
+                    .map(|i| (i.value.clone(), i.count))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                pairs(&counts.years),
+                [("1978".to_string(), 3), ("unknown".to_string(), 1)]
+            );
+            assert_eq!(pairs(&counts.months), [("6".to_string(), 3)]);
+            assert_eq!(pairs(&counts.statuses), [("new".to_string(), 4)]);
+            assert_eq!(pairs(&counts.folders), [("Fest".to_string(), 3)]);
+            assert_eq!((counts.total, counts.split_scans), (3, 1));
+
+            // Looking for look-alikes hashes the photos and not the scan.
+            let todo = images_without_phash(&pool).await.unwrap();
+            let todo_ids: Vec<i64> = todo.iter().map(|t| t.0).collect();
+            assert_eq!(todo_ids, [other, kids[0], kids[1], kids[2]]);
+            assert_eq!(todo[0].2, None);
+            assert_eq!(
+                todo[1].2.as_deref(),
+                Some(format!(".splits/{scan}/1.jpg").as_str())
+            );
+            set_phashes(&pool, &[(scan, "00".into()), (kids[0], "11".into())])
+                .await
+                .unwrap();
+            let hashed: Vec<i64> = images_with_phash(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|h| h.0)
+                .collect();
+            assert_eq!(hashed, [kids[0]]);
+
+            // A scan cannot go while photos point at it.
+            assert!(delete_images(&pool, &[scan]).await.is_err());
+            assert_eq!(descendants(&pool, &[scan]).await.unwrap(), kids);
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 0);
+
+            // Giving a photo a date of its own, or filing it, counts as working on it.
+            update_image_meta(
+                &pool,
+                kids[0],
+                PhotoDate::new(Some(1979), None, exact),
+                Some("Oma".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 1);
+            update_image_meta(
+                &pool,
+                kids[0],
+                PhotoDate::new(Some(1978), Some(6), exact),
+                Some("Oma".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 0);
+            set_image_organized(&pool, kids[1], "organized/1978/x.jpg")
+                .await
+                .unwrap();
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 1);
+
+            // A photo cut from a photo is below the scan too, and counts as work.
+            let second = get_image(&pool, kids[2]).await.unwrap().unwrap();
+            let deeper = insert_parts(&pool, &second, &[part(kids[2], 1), part(kids[2], 2)])
+                .await
+                .unwrap();
+            assert_eq!(
+                descendants(&pool, &[scan]).await.unwrap(),
+                [kids[0], kids[1], kids[2], deeper[0], deeper[1]]
+            );
+            assert_eq!(descendants(&pool, &[kids[2]]).await.unwrap(), deeper);
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 2);
+            assert_eq!(image_stats(&pool, &all).await.unwrap().split_scans, 2);
+            assert_eq!(ids(all.clone()).await.len(), 5);
+
+            // Taking the photos away one by one brings the scan back with the last.
+            assert_eq!(delete_images(&pool, &deeper).await.unwrap(), 2);
+            assert_eq!(delete_images(&pool, &kids[..2]).await.unwrap(), 2);
+            assert_eq!(ids(all.clone()).await.len(), 2);
+            assert!(!ids(all.clone()).await.contains(&scan));
+            assert_eq!(delete_images(&pool, &kids[2..]).await.unwrap(), 1);
+            let back = get_image(&pool, scan).await.unwrap().unwrap();
+            assert_eq!(back.parts, 0);
+            assert!(ids(all.clone()).await.contains(&scan));
+            assert_eq!(image_stats(&pool, &all).await.unwrap().split_scans, 0);
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn photos_cut_from_a_scan_are_all_or_none() {
+        let dir = scratch_dir("db_split_atomic");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let scan = add(&pool, "a.jpg", None, None, Precision::Exact).await;
+            let parent = get_image(&pool, scan).await.unwrap().unwrap();
+            // The second photo clashes with the first one's name, so neither is kept.
+            let mut clash = part(scan, 2);
+            clash.index = 1;
+            assert!(insert_parts(&pool, &parent, &[part(scan, 1), clash])
+                .await
+                .is_err());
+            assert!(list_parts(&pool, scan).await.unwrap().is_empty());
+            assert_eq!(get_image(&pool, scan).await.unwrap().unwrap().parts, 0);
             pool.close().await;
         });
         std::fs::remove_dir_all(&dir).unwrap();

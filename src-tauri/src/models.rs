@@ -27,6 +27,16 @@ pub struct ImageRecord {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The scan this photo was cut from, when it came from a scan with several.
+    pub parent_id: Option<i64>,
+    /// Which photo of that scan it is, counting from 1.
+    pub split_index: Option<i64>,
+    /// Where it sits on that scan: a `PartCut` as JSON.
+    pub split_region: Option<String>,
+    /// The cut-out that stands in for a scan file, relative to the archive folder.
+    pub base_path: Option<String>,
+    /// How many photos were cut from this one; above 0 it is a split scan.
+    pub parts: i64,
 }
 
 impl ImageRecord {
@@ -54,6 +64,10 @@ pub struct ImageFilters {
     pub year_unknown: bool,
     /// `newest` (default), `oldest`, `changed` or `name`.
     pub sort: Option<String>,
+    /// Only the scans that were split, which every other list leaves out.
+    pub split: bool,
+    /// Only the photos cut from this scan.
+    pub parent: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,6 +92,8 @@ pub struct FilterCounts {
     pub steps: Vec<FilterCountItem>,
     pub folders: Vec<FilterCountItem>,
     pub total: i64,
+    /// Scans that were split into photos; they are not part of any other count.
+    pub split_scans: i64,
 }
 
 /// A crop rectangle as fractions of the working image: its top-left corner,
@@ -88,6 +104,53 @@ pub struct CropRect {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+/// A photo's place on a scan, as the editor shows it: the middle `(x, y)` and the
+/// sides `w` and `h` in units of the scan's width (so a scan is 1 wide and
+/// `height / width` tall, and a turn keeps its shape), and the `angle` the
+/// rectangle is turned clockwise by, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub angle: f64,
+}
+
+/// A `Region` as it was cut: with a little of the scanner bed around it, in the
+/// same units, so the cut can be made again exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PartCut {
+    #[serde(flatten)]
+    pub region: Region,
+    pub margin: f64,
+}
+
+/// A region found on a scan. `confident` says it looks like a whole print: big
+/// enough and rectangular.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Found {
+    pub region: Region,
+    pub confident: bool,
+}
+
+/// What detection saw: the scan's size as it is shown, and the prints on it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Detection {
+    pub width: u32,
+    pub height: u32,
+    pub regions: Vec<Found>,
+}
+
+/// The answer to undoing a split. When some photos were worked on, nothing
+/// happens until the caller asks again with `force`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Rejoin {
+    pub rejoined: bool,
+    pub photos: i64,
+    pub edited: i64,
 }
 
 /// One entry of an image's undo stack (`seq` 1.. — the base copy is implicit).
@@ -232,6 +295,12 @@ pub enum ProgressEvent {
         task_id: i64,
         image_id: i64,
         error: String,
+    },
+    /// A scan was split into `photos` photos.
+    ImageSplit {
+        task_id: i64,
+        image_id: i64,
+        photos: i64,
     },
     TaskCompleted {
         task_id: i64,
