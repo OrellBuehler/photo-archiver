@@ -1183,6 +1183,31 @@ mod tests {
                     .unwrap();
                 assert_eq!(pixels(&state, &rel), tip);
 
+                // A crop by hand is one more state in the same format.
+                let rect = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                let framed = crate::commands::crop_one(&state, 1, 0.0, rect)
+                    .await
+                    .unwrap();
+                let by_hand = pixels(&state, &rel);
+                assert!(by_hand.width() < tip.width() && by_hand.height() < tip.height());
+                assert_eq!(
+                    (framed.width, framed.height),
+                    (Some(by_hand.width() as i64), Some(by_hand.height() as i64))
+                );
+                assert_eq!(
+                    snapshot_rel(&state, 3).await,
+                    format!(".snapshots/1/3.{ext}")
+                );
+                assert_eq!(
+                    text(&abs, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Source: SCAN_0001.jpg")
+                );
+
                 // Dating it again moves the file and keeps its format.
                 let year = PhotoDate::new(Some(1979), None, Precision::Exact);
                 db::update_image_meta(&state.db, 1, year, None)
@@ -1192,7 +1217,7 @@ mod tests {
                 let moved = refile(&state, &img).await.unwrap().unwrap();
                 assert_eq!(moved, format!("organized/1979/1979_SCAN_0001_1.{ext}"));
                 assert!(!out.join(&rel).exists());
-                assert_eq!(pixels(&state, &moved), tip);
+                assert_eq!(pixels(&state, &moved), by_hand);
                 assert_eq!(
                     text(&out.join(&moved), ::exif::Tag::DateTimeOriginal).as_deref(),
                     Some("1979:01:01 00:00:00")
