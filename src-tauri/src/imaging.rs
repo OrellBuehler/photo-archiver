@@ -1,16 +1,18 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage};
 use imageproc::distance_transform::Norm;
 use imageproc::geometric_transformations::{
-    self as warp, rotate_about_center, Border, Interpolation,
+    self as warp, rotate_about_center, Border, Interpolation, Projection,
 };
 use imageproc::geometry::min_area_rect;
 use imageproc::point::Point;
 use imageproc::region_labelling::{connected_components, Connectivity};
 use rayon::prelude::*;
+
+use crate::models::CropRect;
 
 const JPEG_QUALITY: u8 = 97;
 
@@ -58,8 +60,12 @@ pub fn orient(path: &Path) -> Result<()> {
     if o <= 1 {
         return Ok(());
     }
-    let img = open_rgb(path)?;
-    let out = match o {
+    save_rgb(&apply_orientation(open_rgb(path)?, o), path)
+}
+
+/// The pixels as they look with EXIF orientation `o` applied.
+fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
+    match o {
         2 => image::imageops::flip_horizontal(&img),
         3 => image::imageops::rotate180(&img),
         4 => image::imageops::flip_vertical(&img),
@@ -68,8 +74,7 @@ pub fn orient(path: &Path) -> Result<()> {
         7 => image::imageops::rotate270(&image::imageops::flip_horizontal(&img)),
         8 => image::imageops::rotate270(&img),
         _ => img,
-    };
-    save_rgb(&out, path)
+    }
 }
 
 // ─── Auto-crop blank scan margins (white or dark) ─────────────────────────────
@@ -365,6 +370,116 @@ fn largest_rotated_rect(w: f64, h: f64, angle: f64) -> (f64, f64) {
         let hr = (h * cos_a - w * sin_a) / cos_2a;
         (wr, hr)
     }
+}
+
+// ─── Crop and straighten by hand ──────────────────────────────────────────────
+
+/// How far the editor may turn a photo, in degrees either way.
+const MAX_HAND_TURN: f64 = 45.0;
+/// Slack for float noise when rounding a crop edge to a whole pixel.
+const EDGE_SLACK: f64 = 1e-6;
+
+/// Turn the photo clockwise by `degrees` about its centre, then cut `rect` out of
+/// the result at full resolution.
+///
+/// `rect` is in fractions of the *turned frame*: a canvas as large as the photo as
+/// it is shown (EXIF orientation applied), with the photo turned about its middle,
+/// origin top left. The corners of a turned photo reach out of that canvas and
+/// leave empty corners in it, so the rectangle is first shrunk, if need be, until
+/// it lies wholly inside both: the result never has empty corners.
+pub fn crop_by_hand(path: &Path, degrees: f64, rect: CropRect) -> Result<()> {
+    let mut img = open_rgb(path)?;
+    if let Some(o) = crate::exif::read_orientation(path) {
+        img = apply_orientation(img, o);
+    }
+    save_rgb(&hand_crop(&img, degrees, rect)?, path)
+}
+
+fn hand_crop(img: &RgbImage, degrees: f64, rect: CropRect) -> Result<RgbImage> {
+    let valid = [degrees, rect.x, rect.y, rect.w, rect.h]
+        .iter()
+        .all(|v| v.is_finite())
+        && degrees.abs() <= MAX_HAND_TURN
+        && rect.w > 0.0
+        && rect.h > 0.0;
+    if !valid {
+        bail!("That crop is not valid");
+    }
+    let (w, h) = img.dimensions();
+    let Some((x0, y0, x1, y1)) = fit_in_turned(rect, w as f64, h as f64, degrees) else {
+        bail!("The crop is too small");
+    };
+    // Whole pixels, rounded inwards so the corners stay inside the photo.
+    let left = (x0 - EDGE_SLACK).ceil().max(0.0);
+    let top = (y0 - EDGE_SLACK).ceil().max(0.0);
+    let right = (x1 + EDGE_SLACK).floor().min(w as f64);
+    let bottom = (y1 + EDGE_SLACK).floor().min(h as f64);
+    if right - left < 1.0 || bottom - top < 1.0 {
+        bail!("The crop is too small");
+    }
+    let (x, y) = (left as u32, top as u32);
+    let (cw, ch) = ((right - left) as u32, (bottom - top) as u32);
+    if degrees.abs() < 1e-6 {
+        return Ok(image::imageops::crop_imm(img, x, y, cw, ch).to_image());
+    }
+
+    // Resample only the cut-out, once, straight from the original pixels. Pixel
+    // `i` is centred on `i + 0.5`, so the photo turns about ((w - 1) / 2, (h - 1) / 2).
+    let (cx, cy) = ((w - 1) as f32 / 2.0, (h - 1) as f32 / 2.0);
+    let turn = Projection::translate(-(x as f32), -(y as f32))
+        * Projection::translate(cx, cy)
+        * Projection::rotate(degrees.to_radians() as f32)
+        * Projection::translate(-cx, -cy);
+    let mut out = RgbImage::new(cw, ch);
+    warp::warp_into(
+        img,
+        turn,
+        Interpolation::Bicubic,
+        Border::Replicate,
+        &mut out,
+    );
+    Ok(out)
+}
+
+/// `rect` in pixels of a `w`×`h` turned frame as `(left, top, right, bottom)`,
+/// clamped to the frame and shrunk about its own centre until all four corners lie
+/// inside the photo turned clockwise by `degrees`. A rectangle whose centre is
+/// already outside the photo is moved to the middle first. `None` if nothing is
+/// left of it inside the frame.
+fn fit_in_turned(rect: CropRect, w: f64, h: f64, degrees: f64) -> Option<(f64, f64, f64, f64)> {
+    let edge = |v: f64, max: f64| (v * max).clamp(0.0, max);
+    let (x0, y0) = (edge(rect.x, w), edge(rect.y, h));
+    let (x1, y1) = (edge(rect.x + rect.w, w), edge(rect.y + rect.h, h));
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (half_w, half_h) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return None;
+    }
+    // The centre of the rectangle relative to the middle of the frame, and that
+    // offset seen from the photo's own axes.
+    let (mid_x, mid_y) = ((x0 + x1) / 2.0 - w / 2.0, (y0 + y1) / 2.0 - h / 2.0);
+    let (along, across) = (cos * mid_x + sin * mid_y, -sin * mid_x + cos * mid_y);
+    // How far a corner of the rectangle sits from its centre along the photo's axes.
+    let (reach_along, reach_across) = (
+        cos * half_w + sin.abs() * half_h,
+        sin.abs() * half_w + cos * half_h,
+    );
+    let room = |half: f64, offset: f64, reach: f64| (half - offset.abs()) / reach;
+    let mut scale = room(w / 2.0, along, reach_along).min(room(h / 2.0, across, reach_across));
+    let (mid_x, mid_y) = if scale < 0.0 {
+        scale = room(w / 2.0, 0.0, reach_along).min(room(h / 2.0, 0.0, reach_across));
+        (0.0, 0.0)
+    } else {
+        (mid_x, mid_y)
+    };
+    let scale = scale.min(1.0);
+    let (cx, cy) = (w / 2.0 + mid_x, h / 2.0 + mid_y);
+    Some((
+        cx - scale * half_w,
+        cy - scale * half_h,
+        cx + scale * half_w,
+        cy + scale * half_h,
+    ))
 }
 
 // ─── Dust / speck removal ─────────────────────────────────────────────────────
@@ -932,5 +1047,205 @@ mod tests {
         let out = open_rgb(&p).unwrap();
         assert!(out.width() < 400 && out.height() < 300);
         assert!(out.width() > 140 && out.height() > 100);
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CropRect {
+        CropRect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_hand_crop_without_a_turn_cuts_exact_pixels() {
+        let img = RgbImage::from_fn(200, 100, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        let out = hand_crop(&img, 0.0, rect(0.25, 0.1, 0.5, 0.5)).unwrap();
+        assert_eq!(out.dimensions(), (100, 50));
+        for (x, y) in [(0, 0), (99, 49), (40, 7)] {
+            assert_eq!(out.get_pixel(x, y), img.get_pixel(50 + x, 10 + y));
+        }
+        // The whole frame comes back untouched.
+        assert_eq!(hand_crop(&img, 0.0, rect(0.0, 0.0, 1.0, 1.0)).unwrap(), img);
+    }
+
+    #[test]
+    fn crop_edges_round_inwards_and_stay_in_the_frame() {
+        let img = RgbImage::new(200, 100);
+        let size = |r: CropRect| hand_crop(&img, 0.0, r).unwrap().dimensions();
+        // 24.68 → 25 and 124.68 → 124: never a sliver more than was asked for.
+        assert_eq!(size(rect(0.1234, 0.2, 0.5, 0.5)), (99, 50));
+        // A rectangle reaching out of the frame is cut at its edge.
+        assert_eq!(size(rect(-0.5, -0.5, 3.0, 3.0)), (200, 100));
+        assert_eq!(size(rect(0.5, 0.5, 2.0, 2.0)), (100, 50));
+        // Nothing sensible to cut: a clear error, never a surprise image.
+        for (degrees, r) in [
+            (0.0, rect(0.1, 0.1, 0.0, 0.5)),
+            (0.0, rect(0.1, 0.1, -0.2, 0.5)),
+            (0.0, rect(f64::NAN, 0.1, 0.5, 0.5)),
+            (f64::INFINITY, rect(0.0, 0.0, 1.0, 1.0)),
+            (46.0, rect(0.0, 0.0, 1.0, 1.0)),
+            (0.0, rect(1.5, 0.0, 0.2, 1.0)),
+            (0.0, rect(0.0, 0.0, 0.001, 0.001)),
+        ] {
+            assert!(hand_crop(&img, degrees, r).is_err(), "{degrees}° {r:?}");
+        }
+    }
+
+    /// R grows by 3 and G by 4 per pixel, so a pixel says where it came from, and
+    /// bicubic resampling reproduces such a plane exactly. A turn shows up as the
+    /// source position every output pixel was taken from.
+    #[test]
+    fn a_turn_is_clockwise_about_the_middle_and_cuts_where_asked() {
+        let (w, h) = (80u32, 60u32);
+        let img = RgbImage::from_fn(w, h, |x, y| Rgb([(3 * x) as u8, (4 * y) as u8, 0]));
+        let (cx, cy) = ((w - 1) as f64 / 2.0, (h - 1) as f64 / 2.0);
+        for (degrees, r, left, top) in [
+            (10.0, rect(0.3, 0.3, 0.4, 0.4), 24u32, 18u32),
+            (-6.5, rect(0.5, 0.35, 0.3, 0.3), 40, 21),
+            (15.0, rect(0.1, 0.1, 0.3, 0.3), 8, 6),
+        ] {
+            let out = hand_crop(&img, degrees, r).unwrap();
+            assert_eq!(
+                out.dimensions(),
+                ((r.w * w as f64) as u32, (r.h * h as f64) as u32)
+            );
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            for (i, j) in [
+                (0, 0),
+                (out.width() - 1, 0),
+                (5, 7),
+                (out.width() - 1, out.height() - 1),
+            ] {
+                // Where output pixel (i, j) sits in the frame, and what it shows.
+                let (dx, dy) = ((left + i) as f64 - cx, (top + j) as f64 - cy);
+                let (sx, sy) = (cx + cos * dx + sin * dy, cy - sin * dx + cos * dy);
+                let px = out.get_pixel(i, j);
+                let (want_r, want_g) = (3.0 * sx, 4.0 * sy);
+                assert!(
+                    (px[0] as f64 - want_r).abs() <= 1.5 && (px[1] as f64 - want_g).abs() <= 1.5,
+                    "{degrees}° at {i},{j}: got {px:?}, want {want_r:.1},{want_g:.1}"
+                );
+            }
+        }
+    }
+
+    /// The crop is inside the turned photo whatever was asked for: no empty corners.
+    #[test]
+    fn a_crop_is_shrunk_to_stay_inside_the_turned_photo() {
+        let inside = |x: f64, y: f64, w: f64, h: f64, degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+            let (u, v) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+            u.abs() <= w / 2.0 + 1e-6 && v.abs() <= h / 2.0 + 1e-6
+        };
+        let wanted = [
+            rect(0.0, 0.0, 1.0, 1.0),
+            rect(0.0, 0.0, 0.5, 0.5),
+            rect(0.4, 0.0, 0.2, 1.0),
+            rect(0.0, 0.45, 1.0, 0.1),
+            rect(-0.2, -0.2, 1.4, 1.4),
+            rect(0.9, 0.9, 0.1, 0.1),
+            rect(0.0, 0.0, 0.05, 0.05),
+        ];
+        for (w, h) in [(300.0, 200.0), (200.0, 300.0), (250.0, 250.0)] {
+            for degrees in [
+                -45.0, -15.0, -7.5, -0.1, 0.0, 0.1, 3.0, 10.0, 15.0, 30.0, 45.0,
+            ] {
+                for r in wanted {
+                    let (x0, y0, x1, y1) = fit_in_turned(r, w, h, degrees).unwrap();
+                    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                        assert!(
+                            inside(x, y, w, h, degrees)
+                                && (0.0..=w).contains(&x)
+                                && (0.0..=h).contains(&y),
+                            "{w}x{h} at {degrees}°: {r:?} left {x},{y} outside"
+                        );
+                    }
+                    // Only ever smaller, and the same shape.
+                    let asked = (r.w.min(1.0) * w, r.h.min(1.0) * h);
+                    let (got_w, got_h) = (x1 - x0, y1 - y0);
+                    assert!(got_w <= asked.0 + 1e-6 && got_h <= asked.1 + 1e-6);
+                    assert!((got_w / got_h - asked.0 / asked.1).abs() < 1e-6 * asked.0 / asked.1);
+                    // Fitting a fitted crop changes nothing.
+                    let again =
+                        fit_in_turned(rect(x0 / w, y0 / h, got_w / w, got_h / h), w, h, degrees)
+                            .unwrap();
+                    for (a, b) in [(x0, again.0), (y0, again.1), (x1, again.2), (y1, again.3)] {
+                        assert!((a - b).abs() < 1e-6, "{r:?} at {degrees}°: {a} vs {b}");
+                    }
+                }
+            }
+        }
+        // A crop that already fits is left alone.
+        let (x0, y0, x1, y1) = fit_in_turned(rect(0.3, 0.3, 0.4, 0.4), 300.0, 200.0, 10.0).unwrap();
+        assert_eq!((x0, y0, x1, y1), (90.0, 60.0, 210.0, 140.0));
+        // The whole of a square photo turned by 10°: the biggest square that fits.
+        let (x0, _, x1, _) = fit_in_turned(rect(0.0, 0.0, 1.0, 1.0), 400.0, 400.0, 10.0).unwrap();
+        let (best, _) = largest_rotated_rect(400.0, 400.0, 10f64.to_radians());
+        assert!((x1 - x0 - best).abs() < 1e-6, "{} vs {best}", x1 - x0);
+    }
+
+    fn line_height_gap(img: &RgbImage) -> f64 {
+        // How much higher the dark line sits at the left end than at the right end.
+        let mean_row = |x: u32| {
+            let rows: Vec<f64> = (0..img.height())
+                .filter(|&y| img.get_pixel(x, y)[0] < 100)
+                .map(|y| y as f64)
+                .collect();
+            rows.iter().sum::<f64>() / rows.len() as f64
+        };
+        let w = img.width();
+        mean_row(w * 5 / 6) - mean_row(w / 6)
+    }
+
+    /// A positive angle turns clockwise, so it flattens a line that rises to the left,
+    /// and the wrong sign makes it worse.
+    #[test]
+    fn turning_by_the_lean_levels_a_line() {
+        let (w, h) = (600u32, 400u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([235, 230, 220]));
+        // Leans 4° clockwise: it runs down towards the right.
+        let drop = 4f32.to_radians().tan() * w as f32 / 2.0;
+        for t in -2..=2 {
+            imageproc::drawing::draw_line_segment_mut(
+                &mut img,
+                (0.0, 200.0 - drop + t as f32),
+                (w as f32, 200.0 + drop + t as f32),
+                Rgb([20, 20, 20]),
+            );
+        }
+        let full = rect(0.0, 0.0, 1.0, 1.0);
+        let gap = |degrees| line_height_gap(&hand_crop(&img, degrees, full).unwrap());
+        assert!(gap(0.0) > 25.0, "{}", gap(0.0));
+        assert!(gap(-4.0).abs() < 1.5, "{}", gap(-4.0));
+        assert!(gap(4.0) > 50.0, "{}", gap(4.0));
+    }
+
+    #[test]
+    fn a_hand_crop_keeps_what_the_photo_looks_like() {
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+
+        let dir = std::env::temp_dir().join("pa_imaging_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hand_orient.jpg");
+        // 80x40 pixels that the scanner says to show turned right: 40x80.
+        let img = RgbImage::from_fn(80, 40, |x, _| Rgb([if x < 40 { 200 } else { 30 }, 90, 90]));
+        save_rgb(&img, &p).unwrap();
+        let mut md = Metadata::new();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(&p).unwrap();
+        assert_eq!(crate::exif::read_orientation(&p), Some(6));
+
+        // The top half of what is shown is the left half of the pixels.
+        crop_by_hand(&p, 0.0, rect(0.0, 0.0, 1.0, 0.5)).unwrap();
+        assert_eq!(image::image_dimensions(&p).unwrap(), (40, 40));
+        assert!(crate::exif::read_orientation(&p).is_none_or(|o| o <= 1));
+        let out = open_rgb(&p).unwrap();
+        assert!(
+            out.get_pixel(20, 20)[0] > 150,
+            "{:?}",
+            out.get_pixel(20, 20)
+        );
+        std::fs::remove_file(&p).unwrap();
     }
 }

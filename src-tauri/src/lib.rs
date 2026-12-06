@@ -122,6 +122,7 @@ pub fn run() {
             commands::list_tasks,
             commands::image_timeline,
             commands::bulk_rotate,
+            commands::manual_crop,
             commands::update_image,
             commands::bulk_update,
             commands::bulk_delete,

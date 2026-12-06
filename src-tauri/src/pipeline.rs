@@ -24,6 +24,18 @@ pub const STEP_ORDER: &[&str] = &[
     "enhance",
 ];
 
+/// A crop and straighten made by hand. It is recorded as one step, and stands in
+/// for `crop` and `deskew`: a photo framed by hand is never framed again.
+pub const MANUAL_CROP: &str = "manual_crop";
+
+/// Whether `step` is already part of what an image has been through. `applied`
+/// holds the labels of the history up to where the image is now.
+fn already_done(applied: &[String], step: &str) -> bool {
+    applied
+        .iter()
+        .any(|s| s == step || (s == MANUAL_CROP && matches!(step, "crop" | "deskew")))
+}
+
 pub fn base_name(img: &ImageRecord) -> String {
     let stem = if let Some(s) = &img.scan_id {
         s.clone()
@@ -222,7 +234,7 @@ async fn process_image(
                 enhanced_now = true;
                 true
             }
-        } else if applied.iter().any(|s| s == step) {
+        } else if already_done(&applied, step) {
             false
         } else {
             let abs = output_dir.join(&rel);
@@ -400,6 +412,7 @@ mod tests {
     use image::{Rgb, RgbImage};
 
     use crate::dates::{PhotoDate, Precision};
+    use crate::models::{CropRect, ImageFilters};
     use crate::state::Settings;
 
     async fn setup(root: &Path) -> AppState {
@@ -571,6 +584,154 @@ mod tests {
             let img = get().await;
             assert_eq!((img.status.as_str(), img.organized_path), ("new", None));
             assert!(!out.join(&rel).exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_crop_by_hand_counts_as_crop_and_straighten() {
+        let done = |applied: &[&str], step| {
+            let applied: Vec<String> = applied.iter().map(|s| s.to_string()).collect();
+            already_done(&applied, step)
+        };
+        assert!(done(&["manual_crop"], "crop"));
+        assert!(done(&["manual_crop"], "deskew"));
+        assert!(done(&["rotate_left", "manual_crop"], "crop"));
+        // Only those two: colour, dust and the rest still run.
+        for step in [
+            "orient",
+            "auto_orient",
+            "restore_color",
+            "remove_dust",
+            "enhance",
+        ] {
+            assert!(!done(&["manual_crop"], step), "{step}");
+        }
+        // An automatic crop does not stand in for a straighten, nor a turn for a crop.
+        assert!(done(&["crop"], "crop"));
+        assert!(!done(&["crop"], "deskew"));
+        assert!(!done(&["rotate_left", "rotate_right"], "crop"));
+        assert!(!done(&[], "crop"));
+    }
+
+    #[test]
+    fn a_crop_by_hand_is_one_undoable_step_that_recipes_leave_alone() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_hand_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let out = state.output_dir();
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            let size = || async {
+                let rel = get().await.organized_path.unwrap();
+                image::image_dimensions(out.join(rel)).unwrap()
+            };
+            let applied = || async { db::applied_steps(&state.db, 1).await.unwrap() };
+            let stack = || async { db::list_snapshots(&state.db, 1).await.unwrap().len() };
+            let state_ref = &state;
+            let hand = |angle: f64| async move {
+                let rect = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(state_ref, 1, angle, rect).await
+            };
+
+            // A photo that was never filed is filed, then cropped, as a step of its own.
+            assert_eq!(get().await.status, "new");
+            let thumb = state.thumbnails_dir().join("1.jpg");
+            std::fs::write(&thumb, b"stale").unwrap();
+            let img = hand(0.0).await.unwrap();
+            assert_eq!(img.status, "restored");
+            assert_eq!((img.width, img.height), (Some(120), Some(90)));
+            assert_eq!(size().await, (120, 90));
+            assert_eq!(applied().await, ["manual_crop"]);
+            assert_eq!(stack().await, 1);
+            assert!(
+                !thumb.exists(),
+                "the thumbnail is made again from the new copy"
+            );
+            let by_step = ImageFilters {
+                step: Some("manual_crop".into()),
+                ..Default::default()
+            };
+            assert_eq!(db::list_image_ids(&state.db, &by_step).await.unwrap(), [1]);
+
+            // A recipe asking for the automatic crop and straighten leaves it be.
+            restore(&state, &["organize", "crop", "deskew"], false).await;
+            assert_eq!(applied().await, ["manual_crop"]);
+            assert_eq!((size().await, stack().await), ((120, 90), 1));
+            // …but the other steps still run on top of it.
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            assert_eq!(applied().await, ["manual_crop", "restore_color"]);
+            assert_eq!(size().await, (120, 90));
+
+            // Undo brings the full copy back, and now the recipe does crop it.
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 2)
+                .await
+                .unwrap();
+            assert_eq!((size().await, applied().await.len()), ((240, 180), 0));
+            assert_eq!(get().await.status, "organized");
+            restore(&state, &["organize", "crop"], false).await;
+            assert_eq!(applied().await, ["crop"]);
+            let auto = size().await;
+            assert!(
+                auto.0 < 240 && auto.1 < 180 && auto != (120, 90),
+                "{auto:?}"
+            );
+
+            // By hand on top of the automatic crop; the recipe does neither again.
+            hand(2.5).await.unwrap();
+            assert_eq!(applied().await, ["crop", "manual_crop"]);
+            let framed = size().await;
+            assert!(framed.0 < auto.0 && framed.1 < auto.1, "{framed:?}");
+            restore(&state, &["organize", "crop", "deskew"], false).await;
+            assert_eq!(applied().await, ["crop", "manual_crop"]);
+            assert_eq!((size().await, stack().await), (framed, 2));
+
+            // Undo and redo walk over it like over any step.
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                (size().await, applied().await),
+                (auto, ["crop"].map(String::from).to_vec())
+            );
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                .await
+                .unwrap();
+            assert_eq!((size().await, applied().await.len()), (framed, 2));
+            let img = get().await;
+            assert_eq!(
+                (img.width, img.height),
+                (Some(framed.0 as i64), Some(framed.1 as i64))
+            );
+
+            // A crop that cannot be made changes nothing; neither does a busy photo.
+            let bad = CropRect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 1.0,
+            };
+            assert!(crate::commands::crop_one(&state, 1, 0.0, bad)
+                .await
+                .is_err());
+            assert!(hand(60.0).await.is_err());
+            state.set_busy(&[1]);
+            assert!(hand(0.0).await.is_err());
+            state.release(1);
+            assert_eq!(
+                (size().await, applied().await.len(), stack().await),
+                (framed, 2, 2)
+            );
+
+            // Starting over goes back to the scan and forgets the crop by hand.
+            restore(&state, &["organize"], true).await;
+            assert_eq!((size().await, applied().await.len()), ((240, 180), 0));
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

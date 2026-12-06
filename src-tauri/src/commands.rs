@@ -7,8 +7,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::models::{
-    AppSettings, DuplicateGroup, FilterCounts, ImageFilters, ImageListResponse, ImageRecord,
-    ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, TaskOut,
+    AppSettings, CropRect, DuplicateGroup, FilterCounts, ImageFilters, ImageListResponse,
+    ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, TaskOut,
 };
 use crate::state::AppState;
 use crate::{db, hash, imaging, ml, pipeline, scan, snapshots, thumbnails};
@@ -263,6 +263,24 @@ async fn refile_ids(state: &AppState, ids: &[i64]) -> CmdResult<()> {
     Ok(())
 }
 
+/// The organized copy an edit works on, filed from the scan first if it is not
+/// there yet.
+async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf> {
+    let source_dir = state.source_dir().ok_or("No source folder selected")?;
+    let output_dir = state.output_dir();
+    let rel = match img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    {
+        Some(r) => r,
+        None => pipeline::do_organize(state, img, &source_dir, &output_dir)
+            .await
+            .map_err(err)?,
+    };
+    Ok(output_dir.join(rel))
+}
+
 /// Rotate one image's organized copy 90°, snapshotting so it can be undone.
 async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
     if state.is_busy(id) {
@@ -272,22 +290,9 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
         .await
         .map_err(err)?
         .ok_or("Image not found")?;
-    let source_dir = state.source_dir().ok_or("No source folder selected")?;
-    let output_dir = state.output_dir();
 
     // Rotation operates on the organized copy; create it if needed.
-    let rel = match img
-        .organized_path
-        .clone()
-        .filter(|r| output_dir.join(r).exists())
-    {
-        Some(r) => r,
-        None => pipeline::do_organize(state, &img, &source_dir, &output_dir)
-            .await
-            .map_err(err)?,
-    };
-
-    let abs = output_dir.join(&rel);
+    let abs = working_copy(state, &img).await?;
     // Seed a base snapshot of the pre-rotate state if the stack is empty.
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
@@ -314,6 +319,49 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
     after_edit(state, &img).await
 }
 
+/// Crop and straighten one image's organized copy by hand, as one undoable step.
+/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
+/// (see `imaging::crop_by_hand`).
+pub(crate) async fn crop_one(
+    state: &AppState,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    if state.is_busy(id) {
+        return Err(BUSY.into());
+    }
+    let img = db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or("Image not found")?;
+    let abs = working_copy(state, &img).await?;
+    snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
+
+    let target = abs.clone();
+    tauri::async_runtime::spawn_blocking(move || imaging::crop_by_hand(&target, angle, rect))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+
+    if let Ok((w, h)) = image::image_dimensions(&abs) {
+        db::set_image_dimensions(&state.db, id, w as i64, h as i64)
+            .await
+            .map_err(err)?;
+    }
+    snapshots::record(state, id, pipeline::MANUAL_CROP, &abs)
+        .await
+        .map_err(err)?;
+    db::add_history(&state.db, id, pipeline::MANUAL_CROP)
+        .await
+        .map_err(err)?;
+    after_edit(state, &img).await?;
+    db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
+}
+
 #[tauri::command]
 pub async fn bulk_rotate(
     state: State<'_, AppState>,
@@ -330,6 +378,16 @@ pub async fn bulk_rotate(
         }
     }
     Ok(n)
+}
+
+#[tauri::command]
+pub async fn manual_crop(
+    state: State<'_, AppState>,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    crop_one(state.inner(), id, angle, rect).await
 }
 
 #[tauri::command]
@@ -444,7 +502,7 @@ pub async fn clear_history(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResu
 
 // ─── Undo / redo (snapshot stack) ──────────────────────────────────────────────
 
-async fn go_to_snapshot(
+pub(crate) async fn go_to_snapshot(
     state: &AppState,
     id: i64,
     pick: impl FnOnce(i64) -> i64,

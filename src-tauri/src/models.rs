@@ -80,6 +80,16 @@ pub struct FilterCounts {
     pub total: i64,
 }
 
+/// A crop rectangle as fractions of the working image: its top-left corner,
+/// width and height. See `imaging::crop_by_hand` for the frame it is measured in.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
 /// One entry of an image's undo stack (`seq` 1.. — the base copy is implicit).
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct TimelineStep {
