@@ -5,6 +5,7 @@
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
+  import Crop from './Crop.svelte'
 
   type Variant = 'source' | 'organized' | 'enhanced'
 
@@ -57,7 +58,7 @@
       if (beforeUrl) URL.revokeObjectURL(beforeUrl)
       beforeUrl = null
     } else if (!variants.includes(variant)) {
-      variant = 'source'
+      variant = img.organized_path ? 'organized' : 'source'
     }
     void load(img.id)
   })
@@ -162,13 +163,25 @@
     }
   })
 
+  $effect(() => {
+    if (!store.cropping) return
+    comparing = false
+    peeking = false
+    resetZoom()
+  })
+
+  // Leaving the large view ends a crop that was not applied.
+  $effect(() => () => {
+    store.cropping = false
+  })
+
   function history(redo: boolean) {
     if (image) store.undoRedo(image.id, redo)
   }
 
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (store.view !== 'loupe' || e.defaultPrevented) return
+      if (store.view !== 'loupe' || e.defaultPrevented || store.cropping) return
       const t = e.target as HTMLElement
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
       if (store.settingsOpen || store.shortcutsOpen || store.confirmRequest || store.menu) return
@@ -214,7 +227,7 @@
 
 <div class="@container flex h-full min-w-0 flex-col">
   <div class="flex h-11 shrink-0 items-center gap-2 border-b border-line px-2">
-    <button class="btn-sm" onclick={() => (store.view = 'grid')} title="Back to grid (Esc)">
+    <button class="btn-sm" disabled={store.cropping} onclick={() => (store.view = 'grid')} title="Back to grid (Esc)">
       <Icon name="arrowLeft" size={13} />Grid
     </button>
     {#if image}
@@ -224,7 +237,10 @@
       <span class="shrink-0 text-xs tabular-nums @max-xl:hidden {image.year == null ? 'text-warning' : 'text-ink-dim'}">{dateLabel(image) ?? 'no date'}</span>
       <span class="shrink-0 text-xs text-ink-faint tabular-nums @max-xl:hidden">{idx + 1} / {store.total}</span>
 
-      <div class="ml-auto flex shrink-0 items-center gap-1">
+      {#if store.cropping}
+        <span class="ml-auto shrink-0 text-xs text-ink-dim">Crop and straighten</span>
+      {/if}
+      <div class="ml-auto flex shrink-0 items-center gap-1" class:hidden={store.cropping}>
         {#if variants.length > 2}
           <div class="seg mr-1">
             <button aria-pressed={variant === 'organized'} onclick={() => pick('organized')} title="The restored copy at its scanned size">1×</button>
@@ -269,13 +285,20 @@
         <button class="icon-btn @max-xl:hidden" title="Rotate right (])" aria-label="Rotate right" onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
         </button>
+        <button class="icon-btn" title="Crop and straighten by hand (X)" aria-label="Crop by hand" disabled={store.busy} onclick={() => store.startCrop()}>
+          <Icon name="crop" size={15} />
+        </button>
       </div>
     {/if}
   </div>
 
+  {#if store.cropping && image}
+    {#key image.id}<Crop {image} />{/key}
+  {/if}
   <div
     bind:this={stageEl}
     class="relative min-h-0 flex-1 overflow-hidden bg-[#0e0c0a]"
+    class:hidden={store.cropping}
     class:cursor-ew-resize={comparing}
     class:cursor-grab={!comparing && scale > 1 && !panning}
     class:cursor-grabbing={panning}
@@ -354,7 +377,12 @@
     {/if}
   </div>
 
-  <div bind:this={stripEl} data-thumb-root class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2">
+  <div
+    bind:this={stripEl}
+    data-thumb-root
+    inert={store.cropping}
+    class="flex h-[84px] shrink-0 gap-1.5 overflow-x-auto overflow-y-hidden border-t border-line bg-surface px-2 py-2 transition-opacity {store.cropping ? 'opacity-40' : ''}"
+  >
     {#each store.images as img (img.id)}
       {@const active = img.id === store.focusedId}
       <button

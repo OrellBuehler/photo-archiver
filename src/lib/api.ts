@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Precision } from './dates'
 import type {
   AppSettings,
+  CropRect,
   DuplicateGroup,
   FilterCounts,
   Image,
@@ -43,6 +44,9 @@ export const imageTimeline = (id: number) => invoke<ImageTimeline>('image_timeli
 
 export const bulkRotate = (ids: number[], clockwise: boolean) =>
   invoke<number>('bulk_rotate', { ids, clockwise })
+
+export const manualCrop = (id: number, angle: number, rect: CropRect) =>
+  invoke<Image>('manual_crop', { id, angle, rect })
 
 export const setFolder = (ids: number[], folder: string | null) =>
   invoke<number>('set_folder', { ids, folder })

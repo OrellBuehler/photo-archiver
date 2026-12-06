@@ -24,6 +24,7 @@ import {
   clearHistory,
   goToStep,
   getImage,
+  manualCrop,
   updateImage,
   updateSettings,
 } from './api'
@@ -34,6 +35,7 @@ import {
   STATUS,
   plural,
   type AppSettings,
+  type CropRect,
   type FilterCounts,
   type Image,
   type ImageFilters,
@@ -160,6 +162,8 @@ class AppStore {
   gridFit = $state(loadPref('gridFit', true))
   settingsOpen = $state(false)
   shortcutsOpen = $state(false)
+  /// The large view is cropping its photo by hand.
+  cropping = $state(false)
 
   /// The date/folder last typed in, for "same as last photo".
   lastMeta = $state<Omit<Meta, 'title'> | null>(loadLastMeta())
@@ -563,6 +567,15 @@ class AppStore {
     this.view = 'loupe'
   }
 
+  /// Crop and straighten a photo by hand in the large view.
+  startCrop(id?: number) {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    const target = id ?? this.focusedId ?? this.images[0]?.id
+    if (target == null) return
+    this.openLoupe(target)
+    this.cropping = true
+  }
+
   step(delta: number) {
     if (!this.images.length) return
     const idx = this.images.findIndex((i) => i.id === this.focusedId)
@@ -709,6 +722,20 @@ class AppStore {
       if (n < ids.length) this.toast(`${plural(ids.length - n, 'photo')} could not be rotated`, 'error')
     } catch (e) {
       this.fail(e)
+    }
+  }
+
+  /// Crop and straighten one photo; resolves to whether it worked.
+  async cropImage(id: number, angle: number, rect: CropRect) {
+    try {
+      await manualCrop(id, angle, rect)
+      invalidateThumb(id)
+      this.thumbVersion++
+      await this.refresh()
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
     }
   }
 

@@ -51,6 +51,14 @@ export interface ImageTimeline {
   base_available: boolean
 }
 
+/// A crop as fractions of the turned frame; see `crop.ts`.
+export interface CropRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
 export interface ImageListResponse {
   images: Image[]
   total: number
@@ -157,6 +165,7 @@ const STEP_LABELS: Record<string, string> = {
   organize: 'Filed',
   rotate_left: 'Rotated left',
   rotate_right: 'Rotated right',
+  manual_crop: 'Crop by hand',
 }
 
 export function stepLabel(key: string): string {
