@@ -18,8 +18,9 @@ Crop, straighten, revive colour and clear dust — then file clean copies by yea
 </div>
 
 Photo Archiver is a desktop app for the pile of scans that comes out of digitizing family albums,
-shoeboxes and slides. It turns a folder of raw flatbed scans into a tidy archive of cleaned-up JPEGs
-that any photo library (Immich, Apple Photos, a plain folder…) can take from there.
+shoeboxes and slides. It turns a folder of raw flatbed scans into a tidy archive of cleaned-up copies
+(JPEG, or lossless TIFF or PNG if you prefer) that any photo library (Immich, Apple Photos, a plain
+folder…) can take from there.
 
 - **Runs on your computer.** No account, no telemetry, nothing uploaded.
 - **Never touches your scans.** Every step works on a copy in a separate archive folder.
@@ -86,13 +87,39 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   everywhere, a decade has its own entry in the sidebar, and neither counts as *Needs a date*.
 - Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
   `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
-- Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` with the date and the
-  source path written to EXIF. A circa date files as `<year>/<year>-ca_<name>.jpg`, a decade as
-  `1970s/1970s_<name>.jpg`. EXIF cannot say "around", so it holds 1 January of the year (of a decade's
-  first year) and photo libraries still sort the photo; its description says `circa 1975` or `1970s`.
-  Change a date or folder later and the file moves along.
+- Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` (`.tif` or `.png` if you
+  chose another [archive format](#archive-format)) with the date and the source path written to EXIF.
+  A circa date files as `<year>/<year>-ca_<name>.jpg`, a decade as `1970s/1970s_<name>.jpg`. EXIF cannot
+  say "around", so it holds 1 January of the year (of a decade's first year) and photo libraries still
+  sort the photo; its description says `circa 1975` or `1970s`. Change a date or folder later and the
+  file moves along.
 - **Find duplicates** by how photos look (perceptual hash), so rescans are caught too.
 - Large view with a before/after slider, zoom, and hold-<kbd>O</kbd> to peek at the original.
+
+### Archive format
+
+*Settings → Archive copies → File type* chooses what the archive's copies are written as:
+
+| Format | Good for |
+| --- | --- |
+| **JPEG** (default) | Small files that every photo library reads. Quality 97. A JPEG scan filed with no step is copied without re-encoding; every step saves the photo again, with a little loss. |
+| **TIFF** | Lossless (Deflate-compressed). Nothing is lost however many steps a photo goes through. |
+| **PNG** | Lossless too, and opens everywhere. |
+
+- **Disk space.** TIFF and PNG files are several times the size of the JPEG (about 1.5× for a grainy print,
+  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format.
+- **It applies to photos filed from now on.** Photos already in the archive keep their format, also when a
+  date change moves them. *Convert N photos to …* in the same place writes them again in the chosen format
+  from how they look now, removes the old file and keeps every step: older undo states stay as they were
+  saved and are converted when you go back to them. It can be stopped, and converting to JPEG is the one way
+  that loses quality. Your scans are never touched.
+- **Everything is 8-bit RGB**, in every format: a 16-bit scan is reduced to 8 bits when it is opened, and no
+  colour profile is embedded. TIFF and PNG hold exactly what the JPEG would, without the compression loss.
+- **The date and the source path** are written to the EXIF of all three (PNG in its standard `eXIf` chunk)
+  and written again after every step, edit and undo. Other tags from the scan, such as the scanner model,
+  stay only in a JPEG that was filed and left as it is.
+- The **4× upscale** is always a JPEG in `enhanced/`, and the cut-outs of a split scan are JPEGs in the
+  hidden `.splits` folder. The archive format does not change either.
 
 <img src="docs/assets/compare.webp" alt="Comparing a scan with its restored copy in the large view">
 
@@ -109,7 +136,12 @@ Grab the installer for your system from the [latest release](https://github.com/
 The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper ask for confirmation on
 first start.
 
-Supported input formats: JPEG, PNG, TIFF, WebP, BMP and GIF.
+Supported input formats: JPEG, PNG, TIFF, WebP, BMP, GIF and HEIC / HEIF (the format phones write).
+HEIC is read by a decoder built into the app, so there is nothing more to install on any system. It reads
+8-bit photos, which is what iPhones write by default; a 10-bit HEIC is reported as unreadable for that one
+photo, and a damaged file fails alone without stopping a folder scan. Photos in Display P3 are
+converted to sRGB, and rotation, mirroring and cropping stored in the file are applied. HEIC uses the HEVC
+video codec, which is covered by patents; the decoder does not come with a patent licence.
 
 ## Keyboard
 
@@ -160,7 +192,8 @@ src/                 Svelte 5 + Tailwind 4 frontend
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
-  imaging.rs           crop, straighten, colour, dust (pure Rust)
+  imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
+  heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, upscale
