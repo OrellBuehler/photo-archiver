@@ -69,6 +69,8 @@ pub struct TimelineStep {
     pub seq: i64,
     pub label: String,
     pub created_at: String,
+    /// False once its stored copy was cleared: it can no longer be gone back to.
+    pub available: bool,
 }
 
 /// The undo stack plus the active position: steps with `seq > pos` are undone.
@@ -76,6 +78,7 @@ pub struct TimelineStep {
 pub struct ImageTimeline {
     pub pos: i64,
     pub steps: Vec<TimelineStep>,
+    pub base_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

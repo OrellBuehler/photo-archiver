@@ -1,11 +1,11 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { imageTimeline } from '../api'
   import { store, type Meta, type MetaField } from '../store.svelte'
-  import { MONTHS, STATUS, dateLabel, stepLabel, type Image, type ImageTimeline } from '../types'
+  import { MONTHS, STATUS, dateLabel, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
+  import History from './History.svelte'
 
   let { image }: { image: Image } = $props()
 
@@ -20,7 +20,6 @@
   // What the form was last filled from, to tell typed edits from stale values.
   let base = fromImage()
   let saving = false
-  let timeline = $state<ImageTimeline>({ pos: 0, steps: [] })
   const inputs: Partial<Record<MetaField, HTMLInputElement>> = $state({})
 
   const parsed = (): Meta => ({
@@ -51,12 +50,6 @@
       if (JSON.stringify(form) === JSON.stringify(base)) form = next
       base = next
     })
-  })
-
-  $effect(() => {
-    void store.thumbVersion
-    void image.updated_at
-    imageTimeline(image.id).then((t) => (timeline = t)).catch(() => (timeline = { pos: 0, steps: [] }))
   })
 
   // Land in the field the previous photo was being typed in.
@@ -218,38 +211,12 @@
   </section>
 
   <section class="border-b border-line px-3 py-3">
-    <div class="mb-2 flex items-center">
-      <h3 class="eyebrow">Restoration</h3>
-      {#if timeline.steps.length}
-        <div class="ml-auto flex">
-          <button class="icon-btn h-6 w-6" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={timeline.pos <= 0} onclick={() => store.undoRedo(image.id, false)}>
-            <Icon name="undo" size={14} />
-          </button>
-          <button class="icon-btn h-6 w-6" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={timeline.pos >= timeline.steps.length} onclick={() => store.undoRedo(image.id, true)}>
-            <Icon name="redo" size={14} />
-          </button>
-        </div>
-      {/if}
-    </div>
     {#if !image.organized_path}
+      <h3 class="eyebrow mb-2">Restoration</h3>
       <p class="text-xs text-ink-faint">Still an untouched scan.</p>
       <button class="btn-sm mt-2" onclick={() => store.openInspector('restore')}><Icon name="wand" size={13} />Restore…</button>
     {:else}
-      <ol class="flex flex-wrap gap-1">
-        <li class="rounded-full bg-info-soft px-2 py-0.5 text-[11px] text-info">Filed</li>
-        {#each timeline.steps as s (s.seq)}
-          {@const undone = s.seq > timeline.pos}
-          <li
-            class="rounded-full px-2 py-0.5 text-[11px] {undone ? 'bg-surface-2 text-ink-faint line-through' : 'bg-success-soft text-success'}"
-            title={undone ? 'Undone — redo brings it back' : s.created_at.replace('T', ' ').slice(0, 16)}
-          >
-            {stepLabel(s.label)}
-          </li>
-        {/each}
-        {#if image.enhanced_path}
-          <li class="rounded-full bg-success-soft px-2 py-0.5 text-[11px] text-success">Upscaled 4×</li>
-        {/if}
-      </ol>
+      <History {image} />
       <div class="mt-2.5 flex gap-1.5">
         <button class="btn-sm" onclick={() => store.openInspector('restore')}><Icon name="wand" size={13} />More steps…</button>
         <button class="btn-sm" title="Discard the archive copy and every step" onclick={() => store.resetTargets()}>Start over</button>

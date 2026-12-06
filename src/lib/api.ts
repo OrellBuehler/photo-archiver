@@ -29,6 +29,7 @@ export const listImages = (filters: ImageFilters, page: number, perPage: number)
 export const imageStats = (filters: ImageFilters) =>
   invoke<FilterCounts>('image_stats', { filters })
 
+export const getImage = (id: number) => invoke<Image | null>('get_image', { id })
 export const listImageIds = (filters: ImageFilters) => invoke<number[]>('list_image_ids', { filters })
 
 export function startBatch(imageIds: number[], steps: string[], force: boolean, onEvent: Channel<ProgressEvent>) {
@@ -46,6 +47,8 @@ export const setFolder = (ids: number[], folder: string | null) =>
   invoke<number>('set_folder', { ids, folder })
 
 export const undoImage = (id: number) => invoke<Image>('undo_image', { id })
+export const goToStep = (id: number, seq: number) => invoke<Image>('go_to_step', { id, seq })
+export const clearHistory = (ids: number[]) => invoke<number>('clear_history', { ids })
 export const redoImage = (id: number) => invoke<Image>('redo_image', { id })
 export const resetImages = (ids: number[]) => invoke<number>('reset_images', { ids })
 

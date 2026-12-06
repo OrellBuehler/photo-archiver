@@ -679,7 +679,7 @@ pub async fn add_snapshot(
 /// The undo stack above the base copy, oldest first.
 pub async fn list_snapshots(pool: &SqlitePool, image_id: i64) -> Result<Vec<TimelineStep>> {
     Ok(sqlx::query_as::<_, TimelineStep>(
-        "SELECT seq, label, created_at FROM image_snapshots WHERE image_id = ? AND seq > 0 ORDER BY seq",
+        "SELECT seq, label, created_at, path != '' AS available FROM image_snapshots WHERE image_id = ? AND seq > 0 ORDER BY seq",
     )
     .bind(image_id)
     .fetch_all(pool)
@@ -703,7 +703,7 @@ pub async fn snapshot_path_at(
     seq: i64,
 ) -> Result<Option<String>> {
     Ok(
-        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ? AND seq = ?")
+        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ? AND seq = ? AND path != ''")
             .bind(image_id)
             .bind(seq)
             .fetch_optional(pool)
@@ -729,7 +729,7 @@ pub async fn take_snapshots_after(
     pos: i64,
 ) -> Result<Vec<String>> {
     let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT path FROM image_snapshots WHERE image_id = ? AND seq > ?",
+        "SELECT path FROM image_snapshots WHERE image_id = ? AND seq > ? AND path != ''",
     )
     .bind(image_id)
     .bind(pos)
@@ -746,7 +746,7 @@ pub async fn take_snapshots_after(
 /// Delete every snapshot row for an image and return their paths.
 pub async fn take_all_snapshots(pool: &SqlitePool, image_id: i64) -> Result<Vec<String>> {
     let paths: Vec<String> =
-        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ?")
+        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ? AND path != ''")
             .bind(image_id)
             .fetch_all(pool)
             .await?;
@@ -755,6 +755,32 @@ pub async fn take_all_snapshots(pool: &SqlitePool, image_id: i64) -> Result<Vec<
         .execute(pool)
         .await?;
     Ok(paths)
+}
+
+/// Forget where the remaining snapshots are stored (the rows stay, since the
+/// status and the skip-if-done logic read their labels) and return the paths
+/// so the caller can remove the files.
+pub async fn clear_snapshot_paths(pool: &SqlitePool, image_id: i64) -> Result<Vec<String>> {
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ? AND path != ''")
+            .bind(image_id)
+            .fetch_all(pool)
+            .await?;
+    sqlx::query("UPDATE image_snapshots SET path = '' WHERE image_id = ?")
+        .bind(image_id)
+        .execute(pool)
+        .await?;
+    Ok(paths)
+}
+
+pub async fn set_snapshot_path(pool: &SqlitePool, image_id: i64, seq: i64, path: &str) -> Result<()> {
+    sqlx::query("UPDATE image_snapshots SET path = ? WHERE image_id = ? AND seq = ?")
+        .bind(path)
+        .bind(image_id)
+        .bind(seq)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -787,6 +813,14 @@ mod tests {
             refresh_status(&pool, 1).await.unwrap();
             assert_eq!(status().await, "restored");
             assert_eq!(applied_steps(&pool, 1).await.unwrap(), ["rotate_left", "crop"]);
+
+            // Clearing the history frees the files but keeps status and steps.
+            assert_eq!(clear_snapshot_paths(&pool, 1).await.unwrap().len(), 3);
+            refresh_status(&pool, 1).await.unwrap();
+            assert_eq!(status().await, "restored");
+            assert_eq!(applied_steps(&pool, 1).await.unwrap(), ["rotate_left", "crop"]);
+            assert!(snapshot_path_at(&pool, 1, 1).await.unwrap().is_none());
+            assert!(list_snapshots(&pool, 1).await.unwrap().iter().all(|s| !s.available));
 
             // Undoing the crop leaves it on the stack but no longer applied.
             set_history_pos(&pool, 1, 1).await.unwrap();

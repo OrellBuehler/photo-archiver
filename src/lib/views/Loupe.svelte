@@ -15,7 +15,7 @@
   let loadingImg = $state(false)
   let comparing = $state(false)
   let split = $state(50)
-  let snap = $state({ pos: 0, max: 0 })
+  let snap = $state({ pos: 0, max: 0, back: false })
   // Holding O shows the untouched scan for as long as the key is down.
   let peeking = $state(false)
 
@@ -69,7 +69,11 @@
       if (store.focusedId !== id) return URL.revokeObjectURL(next)
       if (url) URL.revokeObjectURL(url)
       url = next
-      snap = { pos: t.pos, max: t.steps.length }
+      snap = {
+        pos: t.pos,
+        max: t.steps.length,
+        back: t.pos === 1 ? t.base_available : !!t.steps.find((s) => s.seq === t.pos - 1)?.available,
+      }
       if (comparing) await loadBefore(id)
     } catch (e) {
       store.fail(e)
@@ -253,7 +257,7 @@
           {scale === 1 ? 'Fit' : `${Math.round(scale * 100)}%`}
         </button>
         <div class="mx-1 h-4 w-px bg-line @max-xl:hidden"></div>
-        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={snap.pos <= 0} onclick={() => history(false)}>
+        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={snap.pos <= 0 || !snap.back} onclick={() => history(false)}>
           <Icon name="undo" size={15} />
         </button>
         <button class="icon-btn @max-xl:hidden" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={snap.pos >= snap.max} onclick={() => history(true)}>
