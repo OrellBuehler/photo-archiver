@@ -92,7 +92,11 @@ fn enhanced_rel(organized_rel: &str) -> String {
 /// path if the photo has a copy on disk.
 pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String>> {
     let output_dir = state.output_dir();
-    let Some(old) = img.organized_path.clone().filter(|r| output_dir.join(r).exists()) else {
+    let Some(old) = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    else {
         return Ok(None);
     };
     let new = organize::rel_path(img.folder.as_deref(), img.year, img.month, &base_name(img));
@@ -100,7 +104,11 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
         return Ok(Some(old));
     }
     organize::move_file(&output_dir, &old, &new)?;
-    let enhanced = match img.enhanced_path.as_ref().filter(|e| output_dir.join(e).exists()) {
+    let enhanced = match img
+        .enhanced_path
+        .as_ref()
+        .filter(|e| output_dir.join(e).exists())
+    {
         Some(e) => {
             let to = enhanced_rel(&new);
             organize::move_file(&output_dir, e, &to)?;
@@ -109,7 +117,12 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
         None => None,
     };
     db::set_image_paths(&state.db, img.id, &new, enhanced.as_deref()).await?;
-    crate::exif::write_provenance(&output_dir.join(&new), &img.source_path, img.year, img.month);
+    crate::exif::write_provenance(
+        &output_dir.join(&new),
+        &img.source_path,
+        img.year,
+        img.month,
+    );
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -127,7 +140,10 @@ pub async fn drop_enhanced(state: &AppState, img: &ImageRecord) -> Result<()> {
 /// so it is an untouched new photo again. The scan itself is never touched.
 pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     let output_dir = state.output_dir();
-    for p in [&img.organized_path, &img.enhanced_path].into_iter().flatten() {
+    for p in [&img.organized_path, &img.enhanced_path]
+        .into_iter()
+        .flatten()
+    {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
     db::take_all_snapshots(&state.db, img.id).await?;
@@ -160,7 +176,10 @@ async fn process_image(
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
-    let mut organized_rel = img.organized_path.clone().filter(|r| output_dir.join(r).exists());
+    let mut organized_rel = img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists());
     let applied = match organized_rel {
         Some(_) => db::applied_steps(&state.db, img_id).await?,
         None => Vec::new(),
@@ -296,7 +315,8 @@ pub async fn run(
     // A bookkeeping (database) error stops the whole task, not just one photo.
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let (steps, source_dir, output_dir) = (&steps, &source_dir, &output_dir);
-    let (completed_ref, failed_ref, cancelled_ref, fatal_ref) = (&completed, &failed, &cancelled, &fatal);
+    let (completed_ref, failed_ref, cancelled_ref, fatal_ref) =
+        (&completed, &failed, &cancelled, &fatal);
 
     stream::iter(image_ids)
         .for_each_concurrent(workers, |img_id| async move {
@@ -305,22 +325,31 @@ pub async fn run(
                 return;
             }
             let outcome: Result<()> = async {
-                let _ = channel.send(ProgressEvent::ImageStarted { task_id, image_id: img_id });
+                let _ = channel.send(ProgressEvent::ImageStarted {
+                    task_id,
+                    image_id: img_id,
+                });
                 db::set_task_item(&state.db, task_id, img_id, "running", None, None).await?;
-                match process_image(state, task_id, img_id, steps, force, source_dir, output_dir, channel)
-                    .await
+                match process_image(
+                    state, task_id, img_id, steps, force, source_dir, output_dir, channel,
+                )
+                .await
                 {
                     Ok(()) => {
                         completed_ref.fetch_add(1, Ordering::SeqCst);
-                        db::set_task_item(&state.db, task_id, img_id, "completed", None, None).await?;
+                        db::set_task_item(&state.db, task_id, img_id, "completed", None, None)
+                            .await?;
                     }
                     Err(e) => {
                         failed_ref.fetch_add(1, Ordering::SeqCst);
                         let msg = e.to_string();
                         log::error!("task {task_id} image {img_id} failed: {msg}");
-                        db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg)).await?;
+                        db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg))
+                            .await?;
                         db::set_image_failed(&state.db, img_id, &msg).await?;
-                        let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
+                        let _ = std::fs::remove_file(
+                            state.thumbnails_dir().join(format!("{img_id}.jpg")),
+                        );
                         let _ = channel.send(ProgressEvent::ImageFailed {
                             task_id,
                             image_id: img_id,
@@ -328,7 +357,10 @@ pub async fn run(
                         });
                     }
                 }
-                let (c, f) = (completed_ref.load(Ordering::SeqCst), failed_ref.load(Ordering::SeqCst));
+                let (c, f) = (
+                    completed_ref.load(Ordering::SeqCst),
+                    failed_ref.load(Ordering::SeqCst),
+                );
                 db::update_task_counts(&state.db, task_id, c, f).await?;
                 let _ = channel.send(ProgressEvent::Progress {
                     task_id,
@@ -351,7 +383,11 @@ pub async fn run(
         return Err(e);
     }
     let (completed, failed) = (completed.into_inner(), failed.into_inner());
-    let status = if cancelled.into_inner() { "cancelled" } else { "completed" };
+    let status = if cancelled.into_inner() {
+        "cancelled"
+    } else {
+        "completed"
+    };
     log::info!("task {task_id} {status}: {completed} done, {failed} failed");
     db::set_task_status(&state.db, task_id, status, None).await?;
     let _ = channel.send(ProgressEvent::TaskCompleted {
@@ -412,7 +448,9 @@ mod tests {
         let task = db::create_task(&state.db, "[]", 1).await.unwrap();
         db::add_task_items(&state.db, task, &[1]).await.unwrap();
         let channel = Channel::new(|_| Ok(()));
-        run(state, task, vec![1], steps, force, &channel).await.unwrap();
+        run(state, task, vec![1], steps, force, &channel)
+            .await
+            .unwrap();
         state.finish();
     }
 
@@ -423,7 +461,10 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let state = setup_n(&root, 9).await;
             let ids: Vec<i64> = (1..=9).collect();
-            let steps: Vec<String> = ["organize", "crop", "restore_color"].iter().map(|s| s.to_string()).collect();
+            let steps: Vec<String> = ["organize", "crop", "restore_color"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             assert!(worker_count(&steps) >= 1);
             assert_eq!(worker_count(&["enhance".to_string()]), 2);
             let task = db::create_task(&state.db, "[]", 9).await.unwrap();
@@ -436,14 +477,22 @@ mod tests {
                 }
                 Ok(())
             });
-            assert_eq!(run(&state, task, ids.clone(), steps, false, &channel).await.unwrap(), "completed");
+            assert_eq!(
+                run(&state, task, ids.clone(), steps, false, &channel)
+                    .await
+                    .unwrap(),
+                "completed"
+            );
             state.finish();
 
             let out = state.output_dir();
             let mut paths = HashSet::new();
             for img in db::fetch_images(&state.db, &ids).await.unwrap() {
                 assert_eq!(img.status, "restored");
-                assert_eq!(db::applied_steps(&state.db, img.id).await.unwrap(), ["crop", "restore_color"]);
+                assert_eq!(
+                    db::applied_steps(&state.db, img.id).await.unwrap(),
+                    ["crop", "restore_color"]
+                );
                 let rel = img.organized_path.unwrap();
                 assert!(out.join(&rel).exists());
                 paths.insert(rel);
@@ -453,7 +502,10 @@ mod tests {
             assert_eq!((t.completed_images, t.failed_images), (9, 0));
             // Every photo reports back once, and the last report says all nine.
             let events = events.lock().unwrap();
-            let progress: Vec<_> = events.iter().filter(|e| e.contains("\"type\":\"progress\"")).collect();
+            let progress: Vec<_> = events
+                .iter()
+                .filter(|e| e.contains("\"type\":\"progress\""))
+                .collect();
             assert_eq!(progress.len(), 9);
             assert!(progress.last().unwrap().contains("\"completed\":9"));
             state.db.close().await;
@@ -463,7 +515,8 @@ mod tests {
 
     #[test]
     fn rerun_skips_done_steps_and_edits_refile() {
-        let root: PathBuf = std::env::temp_dir().join(format!("pa_pipeline_{}", std::process::id()));
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_pipeline_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         tauri::async_runtime::block_on(async {
             let state = setup(&root).await;
@@ -474,7 +527,10 @@ mod tests {
             restore(&state, &["organize"], false).await;
             let img = get().await;
             assert_eq!(img.status, "organized");
-            assert_eq!(img.organized_path.as_deref(), Some("organized/unsorted/SCAN_0001_1.jpg"));
+            assert_eq!(
+                img.organized_path.as_deref(),
+                Some("organized/unsorted/SCAN_0001_1.jpg")
+            );
 
             restore(&state, &["organize", "crop"], false).await;
             let img = get().await;
@@ -510,7 +566,10 @@ mod tests {
             let img = get().await;
             assert_eq!(img.status, "organized");
             assert!(db::applied_steps(&state.db, 1).await.unwrap().is_empty());
-            assert_eq!(image::image_dimensions(out.join(img.organized_path.clone().unwrap())).unwrap(), (240, 180));
+            assert_eq!(
+                image::image_dimensions(out.join(img.organized_path.clone().unwrap())).unwrap(),
+                (240, 180)
+            );
 
             reset_image(&state, &img).await.unwrap();
             let img = get().await;

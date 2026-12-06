@@ -56,7 +56,10 @@ pub async fn set_source_folder(
     let dir = if pb.is_dir() {
         pb
     } else {
-        pb.parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir()).ok_or("Not a folder")?
+        pb.parent()
+            .map(|p| p.to_path_buf())
+            .filter(|p| p.is_dir())
+            .ok_or("Not a folder")?
     };
     {
         let mut s = state.settings.lock().unwrap();
@@ -173,7 +176,9 @@ pub async fn start_batch(
     let task_id = db::create_task(&state.db, &steps_json, ids.len() as i64)
         .await
         .map_err(err)?;
-    db::add_task_items(&state.db, task_id, &ids).await.map_err(err)?;
+    db::add_task_items(&state.db, task_id, &ids)
+        .await
+        .map_err(err)?;
 
     if !state.try_start(task_id) {
         db::set_task_status(
@@ -219,8 +224,15 @@ pub async fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<TaskOut>> {
 pub async fn image_timeline(state: State<'_, AppState>, id: i64) -> CmdResult<ImageTimeline> {
     let pos = db::get_history_pos(&state.db, id).await.map_err(err)?;
     let steps = db::list_snapshots(&state.db, id).await.map_err(err)?;
-    let base_available = db::snapshot_path_at(&state.db, id, 0).await.map_err(err)?.is_some();
-    Ok(ImageTimeline { pos, steps, base_available })
+    let base_available = db::snapshot_path_at(&state.db, id, 0)
+        .await
+        .map_err(err)?
+        .is_some();
+    Ok(ImageTimeline {
+        pos,
+        steps,
+        base_available,
+    })
 }
 
 // ─── Image mutations ──────────────────────────────────────────────────────────
@@ -263,7 +275,11 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
     let output_dir = state.output_dir();
 
     // Rotation operates on the organized copy; create it if needed.
-    let rel = match img.organized_path.clone().filter(|r| output_dir.join(r).exists()) {
+    let rel = match img
+        .organized_path
+        .clone()
+        .filter(|r| output_dir.join(r).exists())
+    {
         Some(r) => r,
         None => pipeline::do_organize(state, &img, &source_dir, &output_dir)
             .await
@@ -280,13 +296,19 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
         .map_err(err)?
         .map_err(err)?;
 
-    let step = if clockwise { "rotate_right" } else { "rotate_left" };
+    let step = if clockwise {
+        "rotate_right"
+    } else {
+        "rotate_left"
+    };
     if let Ok((w, h)) = image::image_dimensions(&abs2) {
         db::set_image_dimensions(&state.db, id, w as i64, h as i64)
             .await
             .map_err(err)?;
     }
-    snapshots::record(state, id, step, &abs2).await.map_err(err)?;
+    snapshots::record(state, id, step, &abs2)
+        .await
+        .map_err(err)?;
     db::add_history(&state.db, id, step).await.map_err(err)?;
     after_edit(state, &img).await
 }
@@ -373,7 +395,9 @@ pub async fn set_folder(
     let f = folder
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let n = db::set_folder(&state.db, &ids, f.as_deref()).await.map_err(err)?;
+    let n = db::set_folder(&state.db, &ids, f.as_deref())
+        .await
+        .map_err(err)?;
     refile_ids(state.inner(), &ids).await?;
     Ok(n)
 }
@@ -386,7 +410,9 @@ pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResul
     }
     let mut n = 0;
     for img in db::fetch_images(&state.db, &ids).await.map_err(err)? {
-        pipeline::reset_image(state.inner(), &img).await.map_err(err)?;
+        pipeline::reset_image(state.inner(), &img)
+            .await
+            .map_err(err)?;
         n += 1;
     }
     Ok(n)
@@ -433,8 +459,13 @@ async fn go_to_snapshot(
         return Ok(img);
     }
 
-    if snapshots::restore_to(state, id, target, &abs).await.map_err(err)? {
-        db::set_history_pos(&state.db, id, target).await.map_err(err)?;
+    if snapshots::restore_to(state, id, target, &abs)
+        .await
+        .map_err(err)?
+    {
+        db::set_history_pos(&state.db, id, target)
+            .await
+            .map_err(err)?;
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)
                 .await
@@ -569,10 +600,11 @@ pub async fn find_duplicates(
     threshold: i64,
 ) -> CmdResult<Vec<DuplicateGroup>> {
     let rows = db::images_with_phash(&state.db).await.map_err(err)?;
-    let groups =
-        tauri::async_runtime::spawn_blocking(move || group_duplicates(rows, threshold.max(0) as u32))
-            .await
-            .map_err(err)?;
+    let groups = tauri::async_runtime::spawn_blocking(move || {
+        group_duplicates(rows, threshold.max(0) as u32)
+    })
+    .await
+    .map_err(err)?;
     let mut out = Vec::with_capacity(groups.len());
     for (ids, distance) in groups {
         let mut images = db::fetch_images(&state.db, &ids).await.map_err(err)?;

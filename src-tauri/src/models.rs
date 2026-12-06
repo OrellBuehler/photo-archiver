@@ -154,21 +154,60 @@ pub struct ModelStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelEvent {
-    Started { key: String, label: String },
-    Progress { key: String, downloaded: u64, total: Option<u64> },
-    Finished { key: String },
-    Failed { key: String, error: String },
+    Started {
+        key: String,
+        label: String,
+    },
+    Progress {
+        key: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finished {
+        key: String,
+    },
+    Failed {
+        key: String,
+        error: String,
+    },
     AllDone,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProgressEvent {
-    TaskStarted { task_id: i64, total: i64 },
-    ImageStarted { task_id: i64, image_id: i64 },
-    StepStarted { task_id: i64, image_id: i64, step: String },
-    StepCompleted { task_id: i64, image_id: i64, step: String },
-    Progress { task_id: i64, image_id: i64, completed: i64, failed: i64, total: i64 },
-    ImageFailed { task_id: i64, image_id: i64, error: String },
-    TaskCompleted { task_id: i64, status: String },
+    TaskStarted {
+        task_id: i64,
+        total: i64,
+    },
+    ImageStarted {
+        task_id: i64,
+        image_id: i64,
+    },
+    StepStarted {
+        task_id: i64,
+        image_id: i64,
+        step: String,
+    },
+    StepCompleted {
+        task_id: i64,
+        image_id: i64,
+        step: String,
+    },
+    Progress {
+        task_id: i64,
+        image_id: i64,
+        completed: i64,
+        failed: i64,
+        total: i64,
+    },
+    ImageFailed {
+        task_id: i64,
+        image_id: i64,
+        error: String,
+    },
+    TaskCompleted {
+        task_id: i64,
+        status: String,
+    },
 }

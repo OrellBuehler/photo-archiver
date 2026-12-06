@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
@@ -156,16 +154,31 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
         qb.push(" AND folder = ").push_bind(folder.clone());
     }
     if let Some(step) = &f.step {
-        qb.push(" AND EXISTS (SELECT 1 FROM image_history h WHERE h.image_id = images.id AND h.step = ")
-            .push_bind(step.clone())
-            .push(")");
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM image_history h WHERE h.image_id = images.id AND h.step = ",
+        )
+        .push_bind(step.clone())
+        .push(")");
     }
-    if let Some(q) = f.search.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(q) = f
+        .search
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        qb.push(" AND (filename LIKE ").push_bind(like.clone()).push(" ESCAPE '\\'")
-            .push(" OR title LIKE ").push_bind(like.clone()).push(" ESCAPE '\\'")
-            .push(" OR scan_id LIKE ").push_bind(like.clone()).push(" ESCAPE '\\'")
-            .push(" OR source_path LIKE ").push_bind(like).push(" ESCAPE '\\'")
+        qb.push(" AND (filename LIKE ")
+            .push_bind(like.clone())
+            .push(" ESCAPE '\\'")
+            .push(" OR title LIKE ")
+            .push_bind(like.clone())
+            .push(" ESCAPE '\\'")
+            .push(" OR scan_id LIKE ")
+            .push_bind(like.clone())
+            .push(" ESCAPE '\\'")
+            .push(" OR source_path LIKE ")
+            .push_bind(like)
+            .push(" ESCAPE '\\'")
             .push(")");
     }
 }
@@ -173,7 +186,9 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
 /// Listing order. Undated photos always come last.
 fn order_by(f: &ImageFilters) -> &'static str {
     match f.sort.as_deref() {
-        Some("oldest") => " ORDER BY year IS NULL, year ASC, month IS NULL, month ASC, filename ASC",
+        Some("oldest") => {
+            " ORDER BY year IS NULL, year ASC, month IS NULL, month ASC, filename ASC"
+        }
         Some("changed") => " ORDER BY updated_at DESC, id DESC",
         Some("name") => " ORDER BY filename ASC, id ASC",
         _ => " ORDER BY year IS NULL, year DESC, month IS NULL, month DESC, filename ASC",
@@ -219,20 +234,25 @@ pub async fn get_image(pool: &SqlitePool, id: i64) -> Result<Option<ImageRecord>
 
 pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCounts> {
     // Years: every distinct year across the library, plus an "unknown" bucket.
-    let mut years: Vec<FilterCountItem> =
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT year, COUNT(*) FROM images WHERE year IS NOT NULL GROUP BY year ORDER BY year DESC",
-        )
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(y, c)| FilterCountItem { value: y.to_string(), count: c })
-        .collect();
+    let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT year, COUNT(*) FROM images WHERE year IS NOT NULL GROUP BY year ORDER BY year DESC",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(y, c)| FilterCountItem {
+        value: y.to_string(),
+        count: c,
+    })
+    .collect();
     let unknown: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE year IS NULL")
         .fetch_one(pool)
         .await?;
     if unknown > 0 {
-        years.push(FilterCountItem { value: "unknown".into(), count: unknown });
+        years.push(FilterCountItem {
+            value: "unknown".into(),
+            count: unknown,
+        });
     }
 
     // Months: only relevant within a selected year.
@@ -280,18 +300,26 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     apply_filters(&mut total_qb, f);
     let total: i64 = total_qb.build_query_scalar().fetch_one(pool).await?;
 
-    Ok(FilterCounts { years, months, statuses, steps, folders, total })
+    Ok(FilterCounts {
+        years,
+        months,
+        statuses,
+        steps,
+        folders,
+        total,
+    })
 }
 
 // ─── Tasks ────────────────────────────────────────────────────────────────────
 
 pub async fn create_task(pool: &SqlitePool, steps_json: &str, total: i64) -> Result<i64> {
-    let id = sqlx::query("INSERT INTO tasks (status, steps, total_images) VALUES ('pending', ?, ?)")
-        .bind(steps_json)
-        .bind(total)
-        .execute(pool)
-        .await?
-        .last_insert_rowid();
+    let id =
+        sqlx::query("INSERT INTO tasks (status, steps, total_images) VALUES ('pending', ?, ?)")
+            .bind(steps_json)
+            .bind(total)
+            .execute(pool)
+            .await?
+            .last_insert_rowid();
     Ok(id)
 }
 
@@ -317,10 +345,12 @@ pub async fn list_tasks(pool: &SqlitePool) -> Result<Vec<TaskRecord>> {
 }
 
 pub async fn get_task(pool: &SqlitePool, id: i64) -> Result<Option<TaskRecord>> {
-    Ok(sqlx::query_as::<_, TaskRecord>("SELECT * FROM tasks WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_as::<_, TaskRecord>("SELECT * FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 pub async fn set_task_status(
@@ -485,20 +515,24 @@ pub async fn set_image_enhanced(pool: &SqlitePool, id: i64, path: &str) -> Resul
 }
 
 pub async fn clear_image_enhanced(pool: &SqlitePool, id: i64) -> Result<()> {
-    sqlx::query("UPDATE images SET enhanced_path = NULL, updated_at = datetime('now') WHERE id = ?")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE images SET enhanced_path = NULL, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 pub async fn set_image_dimensions(pool: &SqlitePool, id: i64, w: i64, h: i64) -> Result<()> {
-    sqlx::query("UPDATE images SET width = ?, height = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(w)
-        .bind(h)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE images SET width = ?, height = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(w)
+    .bind(h)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -643,11 +677,13 @@ pub async fn set_folder(pool: &SqlitePool, ids: &[i64], folder: Option<&str>) ->
 // ─── Snapshots (undo / redo) ───────────────────────────────────────────────────
 
 pub async fn get_history_pos(pool: &SqlitePool, image_id: i64) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT history_pos FROM images WHERE id = ?")
-        .bind(image_id)
-        .fetch_optional(pool)
-        .await?
-        .unwrap_or(0))
+    Ok(
+        sqlx::query_scalar("SELECT history_pos FROM images WHERE id = ?")
+            .bind(image_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(0),
+    )
 }
 
 pub async fn set_history_pos(pool: &SqlitePool, image_id: i64, pos: i64) -> Result<()> {
@@ -702,13 +738,13 @@ pub async fn snapshot_path_at(
     image_id: i64,
     seq: i64,
 ) -> Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT path FROM image_snapshots WHERE image_id = ? AND seq = ? AND path != ''")
-            .bind(image_id)
-            .bind(seq)
-            .fetch_optional(pool)
-            .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT path FROM image_snapshots WHERE image_id = ? AND seq = ? AND path != ''",
     )
+    .bind(image_id)
+    .bind(seq)
+    .fetch_optional(pool)
+    .await?)
 }
 
 pub async fn max_snapshot_seq(pool: &SqlitePool, image_id: i64) -> Result<i64> {
@@ -773,7 +809,12 @@ pub async fn clear_snapshot_paths(pool: &SqlitePool, image_id: i64) -> Result<Ve
     Ok(paths)
 }
 
-pub async fn set_snapshot_path(pool: &SqlitePool, image_id: i64, seq: i64, path: &str) -> Result<()> {
+pub async fn set_snapshot_path(
+    pool: &SqlitePool,
+    image_id: i64,
+    seq: i64,
+    path: &str,
+) -> Result<()> {
     sqlx::query("UPDATE image_snapshots SET path = ? WHERE image_id = ? AND seq = ?")
         .bind(path)
         .bind(image_id)
@@ -801,26 +842,44 @@ mod tests {
             let status = || async { get_image(&pool, 1).await.unwrap().unwrap().status };
             assert_eq!(status().await, "new");
 
-            set_image_organized(&pool, 1, "organized/unsorted/a_1.jpg").await.unwrap();
-            add_snapshot(&pool, 1, 0, "base", ".snapshots/1/0.jpg").await.unwrap();
-            add_snapshot(&pool, 1, 1, "rotate_left", ".snapshots/1/1.jpg").await.unwrap();
+            set_image_organized(&pool, 1, "organized/unsorted/a_1.jpg")
+                .await
+                .unwrap();
+            add_snapshot(&pool, 1, 0, "base", ".snapshots/1/0.jpg")
+                .await
+                .unwrap();
+            add_snapshot(&pool, 1, 1, "rotate_left", ".snapshots/1/1.jpg")
+                .await
+                .unwrap();
             set_history_pos(&pool, 1, 1).await.unwrap();
             refresh_status(&pool, 1).await.unwrap();
             assert_eq!(status().await, "organized");
 
-            add_snapshot(&pool, 1, 2, "crop", ".snapshots/1/2.jpg").await.unwrap();
+            add_snapshot(&pool, 1, 2, "crop", ".snapshots/1/2.jpg")
+                .await
+                .unwrap();
             set_history_pos(&pool, 1, 2).await.unwrap();
             refresh_status(&pool, 1).await.unwrap();
             assert_eq!(status().await, "restored");
-            assert_eq!(applied_steps(&pool, 1).await.unwrap(), ["rotate_left", "crop"]);
+            assert_eq!(
+                applied_steps(&pool, 1).await.unwrap(),
+                ["rotate_left", "crop"]
+            );
 
             // Clearing the history frees the files but keeps status and steps.
             assert_eq!(clear_snapshot_paths(&pool, 1).await.unwrap().len(), 3);
             refresh_status(&pool, 1).await.unwrap();
             assert_eq!(status().await, "restored");
-            assert_eq!(applied_steps(&pool, 1).await.unwrap(), ["rotate_left", "crop"]);
+            assert_eq!(
+                applied_steps(&pool, 1).await.unwrap(),
+                ["rotate_left", "crop"]
+            );
             assert!(snapshot_path_at(&pool, 1, 1).await.unwrap().is_none());
-            assert!(list_snapshots(&pool, 1).await.unwrap().iter().all(|s| !s.available));
+            assert!(list_snapshots(&pool, 1)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| !s.available));
 
             // Undoing the crop leaves it on the stack but no longer applied.
             set_history_pos(&pool, 1, 1).await.unwrap();

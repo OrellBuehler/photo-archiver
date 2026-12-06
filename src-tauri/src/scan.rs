@@ -22,9 +22,7 @@ struct ScannedFile {
 
 /// Image extensions we ingest. The `image` crate decodes all of these by
 /// default. HEIC/HEIF need a system libheif and are intentionally excluded.
-pub const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif",
-];
+pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif"];
 
 fn is_image_ext(ext: &str) -> bool {
     IMAGE_EXTS.contains(&ext)
@@ -76,7 +74,10 @@ fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<Scanned
         .filter(|e| e.file_type().is_file())
         .filter_map(|entry| {
             let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase());
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase());
             if !ext.as_deref().map(is_image_ext).unwrap_or(false) {
                 return None;
             }
@@ -94,7 +95,11 @@ fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<Scanned
     candidates
         .into_par_iter()
         .map(|(path, source_path, file_size)| {
-            let filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             let comps: Vec<&str> = source_path.split('/').collect();
             let mut year = None;
             let mut month = None;
@@ -195,7 +200,11 @@ mod tests {
         let source = root.join("scans");
         std::fs::create_dir_all(source.join("1978/Juni")).unwrap();
         let save = |rel: &str, w: u32| {
-            crate::imaging::save_rgb(&RgbImage::from_pixel(w, 40, Rgb([90, 120, 150])), &source.join(rel)).unwrap()
+            crate::imaging::save_rgb(
+                &RgbImage::from_pixel(w, 40, Rgb([90, 120, 150])),
+                &source.join(rel),
+            )
+            .unwrap()
         };
         save("1978/Juni/SCAN_0001_Oma.jpg", 60);
         save("loose.jpg", 60);
@@ -204,22 +213,41 @@ mod tests {
             let pool = crate::db::init_pool(&root).await.unwrap();
             assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 2);
             let img = crate::db::get_image(&pool, 1).await.unwrap().unwrap();
-            let dated = if img.year.is_some() { img } else { crate::db::get_image(&pool, 2).await.unwrap().unwrap() };
-            assert_eq!((dated.year, dated.month, dated.title.as_deref()), (Some(1978), Some(6), Some("Oma")));
+            let dated = if img.year.is_some() {
+                img
+            } else {
+                crate::db::get_image(&pool, 2).await.unwrap().unwrap()
+            };
+            assert_eq!(
+                (dated.year, dated.month, dated.title.as_deref()),
+                (Some(1978), Some(6), Some("Oma"))
+            );
             assert_eq!(dated.width, Some(60));
 
             // Nothing changed: every file is skipped without being opened.
             let known: HashMap<String, i64> =
-                sqlx::query_as("SELECT source_path, file_size FROM images").fetch_all(&pool).await.unwrap().into_iter().collect();
+                sqlx::query_as("SELECT source_path, file_size FROM images")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
             assert!(collect_files(&source, &known).is_empty());
             assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 0);
 
             // A replaced scan is re-read; a new one is added. Typed-in dates survive.
-            sqlx::query("UPDATE images SET year = 1980 WHERE id = ?").bind(dated.id).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE images SET year = 1980 WHERE id = ?")
+                .bind(dated.id)
+                .execute(&pool)
+                .await
+                .unwrap();
             save("1978/Juni/SCAN_0001_Oma.jpg", 200);
             save("another.png", 30);
             assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 1);
-            let again = crate::db::get_image(&pool, dated.id).await.unwrap().unwrap();
+            let again = crate::db::get_image(&pool, dated.id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!((again.width, again.year), (Some(200), Some(1980)));
             pool.close().await;
         });
