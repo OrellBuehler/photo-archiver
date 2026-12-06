@@ -773,6 +773,106 @@ mod tests {
     }
 
     #[test]
+    fn iphone_photos_are_scanned_filed_and_shown_and_a_broken_one_only_fails_itself() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_heic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let (source, out) = (state.source_dir().unwrap(), state.output_dir());
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            std::fs::create_dir_all(source.join("1978/06")).unwrap();
+            std::fs::copy(
+                fixtures.join("iphone-like.heic"),
+                source.join("IMG_0001.HEIC"),
+            )
+            .unwrap();
+            std::fs::copy(
+                fixtures.join("plain.heic"),
+                source.join("1978/06/SCAN_0002_Strand.heif"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.join("IMG_0003.heic"),
+                b"\0\0\0\x18ftypheic\0\0\0\0heic",
+            )
+            .unwrap();
+            assert_eq!(
+                crate::scan::scan_source(&state.db, source.clone())
+                    .await
+                    .unwrap(),
+                3
+            );
+
+            let by_name = |name: &str| {
+                let name = name.to_string();
+                let db = state.db.clone();
+                async move {
+                    let id: i64 = sqlx::query_scalar("SELECT id FROM images WHERE filename = ?")
+                        .bind(name)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap();
+                    db::get_image(&db, id).await.unwrap().unwrap()
+                }
+            };
+            let (phone, strand, broken) = (
+                by_name("IMG_0001.HEIC").await,
+                by_name("SCAN_0002_Strand.heif").await,
+                by_name("IMG_0003.heic").await,
+            );
+            // The size is that of the photo as shown, turned; a broken one has none.
+            assert_eq!((phone.width, phone.height), (Some(120), Some(180)));
+            assert_eq!((strand.width, strand.height), (Some(96), Some(64)));
+            assert_eq!((strand.year, strand.month), (Some(1978), Some(6)));
+            assert_eq!((broken.width, broken.height), (None, None));
+
+            // Thumbnails, the large view and duplicate finding all take them.
+            let thumb = state.thumbnails_dir().join("phone.jpg");
+            let jpeg =
+                crate::thumbnails::ensure_thumbnail(&source.join("IMG_0001.HEIC"), &thumb, 64)
+                    .unwrap();
+            assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+            assert_eq!(image::image_dimensions(&thumb).unwrap(), (43, 64));
+            let shown = crate::imaging::displayable(&source.join("IMG_0001.HEIC")).unwrap();
+            assert_eq!(shown[..2], [0xFF, 0xD8]);
+            assert!(crate::hash::phash(&source.join("IMG_0001.HEIC")).is_ok());
+            assert!(crate::hash::phash(&source.join("IMG_0003.heic")).is_err());
+
+            // Restoring works for the two and fails the third, and only that one.
+            let ids = [phone.id, strand.id, broken.id];
+            let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+            db::add_task_items(&state.db, task, &ids).await.unwrap();
+            let steps = ["organize", "orient", "crop"].map(String::from).to_vec();
+            let channel = Channel::new(|_| Ok(()));
+            run(&state, task, ids.to_vec(), steps, false, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (2, 1));
+
+            let phone = by_name("IMG_0001.HEIC").await;
+            let filed = out.join(phone.organized_path.as_ref().unwrap());
+            assert!(phone.organized_path.unwrap().ends_with("IMG_0001_2.jpg"));
+            assert_eq!(std::fs::read(&filed).unwrap()[..2], [0xFF, 0xD8]);
+            let (w, h) = image::image_dimensions(&filed).unwrap();
+            assert!(w <= 120 && h <= 180 && h > w, "{w}×{h}");
+            let strand = by_name("SCAN_0002_Strand.heif").await;
+            assert_eq!(
+                strand.organized_path.as_deref(),
+                Some("organized/1978/1978-06_SCAN_0002_3.jpg")
+            );
+            assert_eq!(strand.status, "restored");
+            let broken = by_name("IMG_0003.heic").await;
+            assert_eq!(broken.status, "failed");
+            assert!(broken.error.unwrap().contains("HEIC"));
+            assert!(broken.organized_path.is_none());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn changing_the_precision_moves_the_filed_copy() {
         let root: PathBuf = std::env::temp_dir().join(format!("pa_rough_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

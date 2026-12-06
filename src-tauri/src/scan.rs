@@ -22,8 +22,10 @@ struct ScannedFile {
 }
 
 /// Image extensions we ingest. The `image` crate decodes all of these by
-/// default. HEIC/HEIF need a system libheif and are intentionally excluded.
-pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif"];
+/// default except the last two, which `heic` takes care of.
+pub const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "heic", "heif",
+];
 
 fn is_image_ext(ext: &str) -> bool {
     IMAGE_EXTS.contains(&ext)
@@ -131,7 +133,7 @@ fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<Scanned
                 .captures(&filename)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string());
-            let (width, height) = match image::image_dimensions(&path) {
+            let (width, height) = match crate::imaging::dimensions(&path) {
                 Ok((w, h)) => (Some(w as i64), Some(h as i64)),
                 Err(_) => (None, None),
             };

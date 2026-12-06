@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, ImageEncoder, ImageReader};
+use image::{ExtendedColorType, ImageEncoder};
 
 fn generate(src: &Path, dest: &Path, size: u32) -> Result<Vec<u8>> {
-    let img = ImageReader::open(src)?.with_guessed_format()?.decode()?;
+    let img = crate::imaging::open_image(src)?;
     // Preserves aspect ratio, fitting within `size` x `size`.
     let thumb = img.thumbnail(size, size).to_rgb8();
     let (w, h) = thumb.dimensions();

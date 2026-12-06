@@ -2,8 +2,12 @@ use std::path::Path;
 
 use crate::dates::PhotoDate;
 
-/// Read the EXIF orientation tag (1..8) if present.
+/// Read the EXIF orientation tag (1..8) if present. A HEIC has none to apply: its
+/// decoder already turns the photo the way the file says.
 pub fn read_orientation(path: &Path) -> Option<u16> {
+    if crate::heic::is_heif(path) {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
     let exif = ::exif::Reader::new()

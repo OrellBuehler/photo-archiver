@@ -2,7 +2,9 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage};
+use image::{
+    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage,
+};
 use imageproc::distance_transform::Norm;
 use imageproc::geometric_transformations::{
     self as warp, rotate_about_center, Border, Interpolation, Projection,
@@ -16,11 +18,41 @@ use crate::models::CropRect;
 
 const JPEG_QUALITY: u8 = 97;
 
+/// Decode any photo we take in. A HEIC is told by its content, since an iPhone
+/// photo is sometimes renamed.
+pub(crate) fn open_image(path: &Path) -> Result<DynamicImage> {
+    if crate::heic::is_heif(path) {
+        return Ok(DynamicImage::ImageRgb8(crate::heic::decode(path)?));
+    }
+    Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
 pub(crate) fn open_rgb(path: &Path) -> Result<RgbImage> {
+    Ok(open_image(path)?.into_rgb8())
+}
+
+/// The file as it is if a webview can show it; otherwise (TIFF, HEIC) a JPEG of it.
+pub(crate) fn displayable(path: &Path) -> Result<Vec<u8>> {
+    let shown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+            .iter()
+            .any(|k| e.eq_ignore_ascii_case(k))
+    });
+    if shown && !crate::heic::is_heif(path) {
+        Ok(std::fs::read(path)?)
+    } else {
+        encode_jpeg(&open_rgb(path)?)
+    }
+}
+
+/// The size of a photo as it is shown, without decoding its pixels.
+pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
+    if crate::heic::is_heif(path) {
+        return crate::heic::dimensions(path);
+    }
     Ok(ImageReader::open(path)?
         .with_guessed_format()?
-        .decode()?
-        .to_rgb8())
+        .into_dimensions()?)
 }
 
 pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {

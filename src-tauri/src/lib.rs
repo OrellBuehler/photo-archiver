@@ -3,6 +3,7 @@ mod dates;
 mod db;
 mod exif;
 mod hash;
+mod heic;
 mod imaging;
 mod ml;
 mod models;

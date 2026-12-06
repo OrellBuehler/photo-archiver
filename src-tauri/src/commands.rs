@@ -607,21 +607,10 @@ pub async fn get_variant(
     }
     .ok_or("Variant not available")?;
 
-    let bytes = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        // Webviews can't show TIFF scans, so those are served as JPEG.
-        let tiff = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
-        if tiff {
-            imaging::encode_jpeg(&imaging::open_rgb(&path)?)
-        } else {
-            Ok(std::fs::read(&path)?)
-        }
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || imaging::displayable(&path))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
     Ok(Response::new(bytes))
 }
 
