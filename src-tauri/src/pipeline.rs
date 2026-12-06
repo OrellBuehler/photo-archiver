@@ -1289,14 +1289,20 @@ mod tests {
 
             let phone = by_name("IMG_0001.HEIC").await;
             let filed = out.join(phone.organized_path.as_ref().unwrap());
-            assert!(phone.organized_path.unwrap().ends_with("IMG_0001_2.jpg"));
+            assert!(phone
+                .organized_path
+                .unwrap()
+                .ends_with(&format!("IMG_0001_{}.jpg", phone.id)));
             assert_eq!(std::fs::read(&filed).unwrap()[..2], [0xFF, 0xD8]);
             let (w, h) = image::image_dimensions(&filed).unwrap();
             assert!(w <= 120 && h <= 180 && h > w, "{w}×{h}");
             let strand = by_name("SCAN_0002_Strand.heif").await;
             assert_eq!(
-                strand.organized_path.as_deref(),
-                Some("organized/1978/1978-06_SCAN_0002_3.jpg")
+                strand.organized_path,
+                Some(format!(
+                    "organized/1978/1978-06_SCAN_0002_{}.jpg",
+                    strand.id
+                ))
             );
             assert_eq!(strand.status, "restored");
             let broken = by_name("IMG_0003.heic").await;
