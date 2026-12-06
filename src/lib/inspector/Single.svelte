@@ -1,17 +1,20 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { store, type Meta, type MetaField } from '../store.svelte'
+  import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
   import { MONTHS, STATUS, dateLabel, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import History from './History.svelte'
+  import PrecisionPick from './PrecisionPick.svelte'
 
   let { image }: { image: Image } = $props()
 
   const fromImage = () => ({
     title: image.title ?? '',
     year: image.year?.toString() ?? '',
+    precision: image.date_precision,
     month: image.month?.toString() ?? '',
     folder: image.folder ?? '',
   })
@@ -22,24 +25,37 @@
   let saving = false
   const inputs: Partial<Record<MetaField, HTMLInputElement>> = $state({})
 
+  // The typed year and the precision switch, read together.
+  const read = $derived(readYear(form.year, form.precision))
+  const yearValid = $derived(read !== null)
+  const monthLocked = $derived(form.precision !== 'exact')
   const parsed = (): Meta => ({
     title: form.title.trim() || null,
-    year: form.year.trim() ? Number(form.year) : null,
-    month: form.month ? Number(form.month) : null,
+    year: read?.year ?? null,
+    month: form.month && !monthLocked ? Number(form.month) : null,
+    date_precision: read?.precision ?? 'exact',
     folder: form.folder.trim() || null,
   })
   const dirty = $derived.by(() => {
     const m = parsed()
-    return m.title !== image.title || m.year !== image.year || m.month !== image.month || m.folder !== image.folder
+    return (
+      m.title !== image.title ||
+      m.year !== image.year ||
+      m.month !== image.month ||
+      m.date_precision !== image.date_precision ||
+      m.folder !== image.folder
+    )
   })
-  const yearValid = $derived(form.year.trim() === '' || /^(1[89]|20)\d{2}$/.test(form.year.trim()))
   const st = $derived(STATUS[image.status])
   const last = $derived(store.lastMeta)
   const lastLabel = $derived(
     last ? [last.year != null ? dateLabel(last) : null, last.folder].filter(Boolean).join(' · ') : '',
   )
   const lastDiffers = $derived(
-    !!last && ((last.year != null && (last.year !== image.year || last.month !== image.month)) || (!!last.folder && last.folder !== image.folder)),
+    !!last &&
+      ((last.year != null &&
+        (last.year !== image.year || last.month !== image.month || last.date_precision !== image.date_precision)) ||
+        (!!last.folder && last.folder !== image.folder)),
   )
 
   // Pick up changes made elsewhere (batch edits, "same as last", a restore).
@@ -74,10 +90,19 @@
     }
     saving = true
     try {
-      await store.saveMeta(image, parsed(), advance)
+      const m = parsed()
+      await store.saveMeta(image, m, advance)
+      // Show the saved date plainly: "~1975" becomes 1975 with Circa lit.
+      form.year = m.year?.toString() ?? ''
+      form.precision = m.date_precision
     } finally {
       saving = false
     }
+  }
+
+  function pick(precision: Precision) {
+    pickPrecision(form, precision)
+    commit()
   }
 
   function onKey(e: KeyboardEvent, field: MetaField) {
@@ -88,7 +113,7 @@
       e.preventDefault()
       form = fromImage()
       ;(e.currentTarget as HTMLElement).blur()
-    } else if (e.key === '.' && field === 'year' && last) {
+    } else if (e.key === '.' && field === 'year' && last && !/^\s*ca?$/i.test(form.year)) {
       e.preventDefault()
       form = fromImage()
       store.refocus = 'year'
@@ -144,7 +169,7 @@
   {/if}
 
   <section class="flex flex-col gap-2.5 border-b border-line px-3 pt-3 pb-4">
-    <div class="grid grid-cols-[84px_1fr] gap-2">
+    <div class="grid grid-cols-[96px_1fr] gap-2">
       <label class="flex flex-col gap-1">
         <span class="eyebrow">Year</span>
         <input
@@ -153,15 +178,21 @@
           class:!border-danger={!yearValid}
           bind:value={form.year}
           placeholder="YYYY"
-          inputmode="numeric"
-          maxlength="4"
+          maxlength="12"
+          oninput={() => followTyped(form)}
           onchange={() => commit()}
           onkeydown={(e) => onKey(e, 'year')}
         />
       </label>
       <label class="flex flex-col gap-1">
         <span class="eyebrow">Month</span>
-        <select class="input" bind:value={form.month} onchange={() => commit()}>
+        <select
+          class="input disabled:opacity-40"
+          bind:value={form.month}
+          disabled={monthLocked}
+          title={monthLocked ? 'Only an exact date has a month' : undefined}
+          onchange={() => commit()}
+        >
           <option value="">Unknown</option>
           {#each MONTHS.slice(1) as name, i (i)}
             <option value={String(i + 1)}>{name}</option>
@@ -169,8 +200,9 @@
         </select>
       </label>
     </div>
+    <PrecisionPick value={form.precision} onpick={pick} />
     {#if !yearValid}
-      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978.</p>
+      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ~1975 or 1970s.</p>
     {/if}
     <label class="flex flex-col gap-1">
       <span class="eyebrow">Title</span>
@@ -206,7 +238,8 @@
       </button>
     {/if}
     <p class="text-[11px] leading-snug text-ink-faint">
-      <span class="kbd">Enter</span> saves and moves to the next photo.
+      <span class="kbd">Enter</span> saves and moves to the next photo. Not sure of the year? Type
+      <span class="kbd">~1975</span> or <span class="kbd">1970s</span>.
     </p>
   </section>
 

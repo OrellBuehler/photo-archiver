@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
+import type { Precision } from './dates'
 import type {
   AppSettings,
   DuplicateGroup,
@@ -56,15 +57,17 @@ export const updateImage = (
   id: number,
   year: number | null,
   month: number | null,
+  precision: Precision,
   title: string | null,
-) => invoke<Image>('update_image', { id, year, month, title })
+) => invoke<Image>('update_image', { id, year, month, precision, title })
 
 export const bulkUpdate = (
   ids: number[],
   year: number | null,
   month: number | null,
+  precision: Precision,
   title: string | null,
-) => invoke<number>('bulk_update', { ids, year, month, title })
+) => invoke<number>('bulk_update', { ids, year, month, precision, title })
 
 export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids })
 

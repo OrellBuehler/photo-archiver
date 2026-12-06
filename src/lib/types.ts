@@ -1,3 +1,5 @@
+import type { Precision } from './dates'
+
 export interface Image {
   id: number
   source_path: string
@@ -8,6 +10,7 @@ export interface Image {
   height: number | null
   year: number | null
   month: number | null
+  date_precision: Precision
   title: string | null
   status: string
   organized_path: string | null
@@ -23,6 +26,8 @@ export interface Image {
 
 export interface ImageFilters {
   year?: number | null
+  /// The first year of a decade: photos dated to just that decade.
+  decade?: number | null
   month?: number | null
   status?: string | null
   step?: string | null
@@ -202,9 +207,11 @@ export const MONTHS = [
   'Dezember',
 ]
 
-/// "06.1978", "1978" or null when undated.
-export function dateLabel(img: { year: number | null; month: number | null }): string | null {
+/// "06.1978", "1978", "c. 1975", "1970s" or null when undated.
+export function dateLabel(img: { year: number | null; month: number | null; date_precision: Precision }): string | null {
   if (img.year == null) return null
+  if (img.date_precision === 'circa') return `c. ${img.year}`
+  if (img.date_precision === 'decade') return `${img.year}s`
   return img.month ? `${String(img.month).padStart(2, '0')}.${img.year}` : String(img.year)
 }
 

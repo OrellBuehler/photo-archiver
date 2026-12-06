@@ -27,6 +27,7 @@ import {
   updateImage,
   updateSettings,
 } from './api'
+import type { Precision } from './dates'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   MONTHS,
@@ -72,6 +73,7 @@ export interface Meta {
   title: string | null
   year: number | null
   month: number | null
+  date_precision: Precision
   folder: string | null
 }
 
@@ -126,6 +128,13 @@ function savePref(key: string, value: unknown) {
   } catch {}
 }
 
+/// The saved "same as last", which older versions stored without a precision.
+function loadLastMeta(): Omit<Meta, 'title'> | null {
+  const m = loadPref<Partial<Omit<Meta, 'title'>> | null>('lastMeta', null)
+  if (!m) return null
+  return { year: m.year ?? null, month: m.month ?? null, date_precision: m.date_precision ?? 'exact', folder: m.folder ?? null }
+}
+
 class AppStore {
   settings = $state<AppSettings | null>(null)
   ready = $state(false)
@@ -153,7 +162,7 @@ class AppStore {
   shortcutsOpen = $state(false)
 
   /// The date/folder last typed in, for "same as last photo".
-  lastMeta = $state<Omit<Meta, 'title'> | null>(loadPref('lastMeta', null))
+  lastMeta = $state<Omit<Meta, 'title'> | null>(loadLastMeta())
   /// Which inspector field to focus once the next photo's form mounts.
   refocus = $state<MetaField | null>(null)
 
@@ -193,7 +202,7 @@ class AppStore {
 
   get hasPlace() {
     const f = this.filters
-    return f.year != null || f.month != null || f.status != null || f.folder != null || f.year_unknown
+    return f.year != null || f.decade != null || f.month != null || f.status != null || f.folder != null || f.year_unknown
   }
 
   get hasFilters() {
@@ -206,6 +215,7 @@ class AppStore {
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
     if (f.year_unknown) return 'Needs a date'
+    if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
     return 'All photos'
   }
@@ -631,7 +641,7 @@ class AppStore {
 
   private remember(m: Omit<Meta, 'title'>) {
     if (m.year == null && !m.folder) return
-    this.lastMeta = { year: m.year, month: m.month, folder: m.folder }
+    this.lastMeta = { year: m.year, month: m.month, date_precision: m.date_precision, folder: m.folder }
     savePref('lastMeta', this.lastMeta)
   }
 
@@ -641,8 +651,8 @@ class AppStore {
     const idx = this.images.findIndex((i) => i.id === image.id)
     const nextId = (this.images[idx + 1] ?? this.images[idx - 1])?.id
     try {
-      if (m.title !== image.title || m.year !== image.year || m.month !== image.month) {
-        await updateImage(image.id, m.year, m.month, m.title)
+      if (m.title !== image.title || m.year !== image.year || m.month !== image.month || m.date_precision !== image.date_precision) {
+        await updateImage(image.id, m.year, m.month, m.date_precision, m.title)
       }
       if (m.folder !== image.folder) await setFolder([image.id], m.folder)
       this.remember(m)
@@ -658,12 +668,12 @@ class AppStore {
     }
   }
 
-  async editTargets(year: number | null, month: number | null, title: string | null) {
+  async editTargets(year: number | null, month: number | null, precision: Precision, title: string | null) {
     const ids = this.targetIds
     if (!ids.length) return
     try {
-      await bulkUpdate(ids, year, month, title)
-      if (year != null) this.remember({ year, month, folder: null })
+      await bulkUpdate(ids, year, month, precision, title)
+      if (year != null) this.remember({ year, month, date_precision: precision, folder: null })
       await this.refresh()
       this.toast(`Updated ${plural(ids.length, 'photo')}`, 'success')
     } catch (e) {
@@ -679,7 +689,7 @@ class AppStore {
     const idx = this.images.findIndex((i) => i.id === this.focusedId)
     const nextId = ids.length === 1 ? (this.images[idx + 1] ?? this.images[idx - 1])?.id : undefined
     try {
-      if (last.year != null) await bulkUpdate(ids, last.year, last.month, null)
+      if (last.year != null) await bulkUpdate(ids, last.year, last.month, last.date_precision, null)
       if (last.folder) await setFolder(ids, last.folder)
       if (advance && nextId != null) this.click(nextId)
       await this.refresh()
@@ -707,7 +717,7 @@ class AppStore {
     if (!ids.length) return
     try {
       await setFolder(ids, folder)
-      if (folder) this.remember({ year: this.lastMeta?.year ?? null, month: this.lastMeta?.month ?? null, folder })
+      if (folder) this.remember({ year: null, month: null, date_precision: 'exact', ...this.lastMeta, folder })
       await this.refresh()
       this.toast(folder ? `Moved to “${folder}”` : 'Removed from folder', 'success')
     } catch (e) {

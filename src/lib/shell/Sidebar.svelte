@@ -17,6 +17,7 @@
     (f.status ?? null) === (p.status ?? null) &&
     (f.folder ?? null) === (p.folder ?? null) &&
     (f.year ?? null) === (p.year ?? null) &&
+    (f.decade ?? null) === (p.decade ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
     f.year_unknown === (p.year_unknown ?? false)
 
@@ -81,7 +82,9 @@
       <section class="flex flex-col gap-px">
         <h3 class="eyebrow mb-1 px-2">Years</h3>
         {#each store.counts.years as y (y.value)}
-          {#if y.value !== 'unknown'}
+          {#if y.value.endsWith('s')}
+            {@render item(y.value, y.count, { decade: parseInt(y.value) }, 'calendar')}
+          {:else if y.value !== 'unknown'}
             {@const year = Number(y.value)}
             {@render item(y.value, y.count, { year }, 'calendar')}
             {#if f.year === year && grid}

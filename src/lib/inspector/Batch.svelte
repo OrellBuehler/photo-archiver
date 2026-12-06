@@ -1,13 +1,18 @@
 <script lang="ts">
   import { store } from '../store.svelte'
+  import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
   import { MONTHS, dateLabel } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
+  import PrecisionPick from './PrecisionPick.svelte'
 
-  let form = $state({ title: '', year: '', month: '', folder: '' })
+  const blank = () => ({ title: '', year: '', precision: 'exact' as Precision, month: '', folder: '' })
+  let form = $state(blank())
 
   const ids = $derived([...store.selected])
-  const yearValid = $derived(form.year.trim() === '' || /^(1[89]|20)\d{2}$/.test(form.year.trim()))
+  const read = $derived(readYear(form.year, form.precision))
+  const yearValid = $derived(read !== null)
+  const monthLocked = $derived(form.precision !== 'exact')
   const hasMeta = $derived(form.title.trim() !== '' || form.year.trim() !== '' || form.month !== '')
   const canApply = $derived(yearValid && (hasMeta || form.folder.trim() !== ''))
   const last = $derived(store.lastMeta)
@@ -20,13 +25,14 @@
     const folder = form.folder.trim()
     if (hasMeta) {
       await store.editTargets(
-        form.year.trim() ? Number(form.year) : null,
-        form.month ? Number(form.month) : null,
+        read?.year ?? null,
+        form.month && !monthLocked ? Number(form.month) : null,
+        read?.precision ?? 'exact',
         form.title.trim() || null,
       )
     }
     if (folder) await store.setFolderTargets(folder)
-    form = { title: '', year: '', month: '', folder: '' }
+    form = blank()
   }
 </script>
 
@@ -59,23 +65,32 @@
       <h3 class="eyebrow">Date, title and folder</h3>
       <p class="mt-0.5 text-[11px] text-ink-faint">Only what you fill in changes. Filed copies move along.</p>
     </div>
-    <div class="grid grid-cols-[84px_1fr] gap-2">
+    <div class="grid grid-cols-[96px_1fr] gap-2">
       <input
         class="input tabular-nums"
         class:!border-danger={!yearValid}
         bind:value={form.year}
         placeholder="Year"
-        inputmode="numeric"
-        maxlength="4"
+        maxlength="12"
+        oninput={() => followTyped(form)}
         onkeydown={(e) => e.key === 'Enter' && apply()}
       />
-      <select class="input" bind:value={form.month}>
+      <select
+        class="input disabled:opacity-40"
+        bind:value={form.month}
+        disabled={monthLocked}
+        title={monthLocked ? 'Only an exact date has a month' : undefined}
+      >
         <option value="">Month —</option>
         {#each MONTHS.slice(1) as name, i (i)}
           <option value={String(i + 1)}>{name}</option>
         {/each}
       </select>
     </div>
+    <PrecisionPick value={form.precision} onpick={(p) => pickPrecision(form, p)} />
+    {#if !yearValid}
+      <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ~1975 or 1970s.</p>
+    {/if}
     <input class="input" bind:value={form.title} placeholder="Title" onkeydown={(e) => e.key === 'Enter' && apply()} />
     <input
       class="input"
