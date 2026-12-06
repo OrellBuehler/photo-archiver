@@ -2,17 +2,14 @@ name: ci
 
 # Build + test on every PR (including Dependabot's dependency-bump PRs) and on
 # pushes to main, so a dependency update can't silently break the build.
+#
+# The workflow always runs, so the final `ci` job exists on every PR and can be
+# the one required status check. Docs-only changes skip the heavy jobs.
 on:
   pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
   push:
     branches:
       - main
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
 
 # Cancel superseded runs on the same ref to save CI minutes.
 concurrency:
@@ -23,10 +20,55 @@ permissions:
   contents: read
 
 jobs:
-  frontend:
+  # Decides whether anything besides docs changed.
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      # Full history, so the base commit of a PR or push is there to diff against.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check whether code changed
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=$PR_BASE
+          if [ "$EVENT" = push ]; then
+            base=$PUSH_BEFORE
+          fi
+          # Anything unexpected (new branch, force push, missing commit) counts
+          # as a code change.
+          if [ -z "$base" ] || ! files=$(git diff --name-only "$base" HEAD); then
+            echo "No usable base commit, assuming code changed"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$files"
+          # Docs-only means every changed file is under docs/ or is markdown.
+          if grep -qvE '^docs/|\.md$' <<< "$files"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
@@ -40,6 +82,8 @@ jobs:
         run: bun run build
 
   rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -49,9 +93,12 @@ jobs:
           - macos-latest
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -93,3 +140,27 @@ jobs:
       - name: Test
         working-directory: ./src-tauri
         run: cargo test --locked
+
+  # The one check branch protection requires. It passes when every job it waits
+  # for succeeded or was skipped (docs-only change), and fails otherwise.
+  ci:
+    if: always()
+    needs:
+      - changes
+      - frontend
+      - rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != success ] && [ "$result" != skipped ]; then
+              echo "::error::a required job did not succeed ($result)"
+              exit 1
+            fi
+          done
