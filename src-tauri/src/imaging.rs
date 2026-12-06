@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{
     DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage,
 };
@@ -13,10 +14,60 @@ use imageproc::geometry::min_area_rect;
 use imageproc::point::Point;
 use imageproc::region_labelling::{connected_components, Connectivity};
 use rayon::prelude::*;
+use tiff::encoder::colortype::RGB8;
+use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder};
 
 use crate::models::CropRect;
 
 const JPEG_QUALITY: u8 = 97;
+
+/// What the archive's copies are written as. Every file says which it is by its
+/// extension, so photos filed under one setting stay what they are under another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    #[default]
+    Jpeg,
+    Tiff,
+    Png,
+}
+
+impl ArchiveFormat {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "tiff" => Self::Tiff,
+            "png" => Self::Png,
+            _ => Self::Jpeg,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Tiff => "tiff",
+            Self::Png => "png",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Tiff => "tif",
+            Self::Png => "png",
+        }
+    }
+
+    /// The format a file at `path` is written as, by its extension.
+    pub fn of(path: &Path) -> Self {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+            Self::Tiff
+        } else if ext.eq_ignore_ascii_case("png") {
+            Self::Png
+        } else {
+            Self::Jpeg
+        }
+    }
+}
 
 /// Decode any photo we take in. A HEIC is told by its content, since an iPhone
 /// photo is sometimes renamed.
@@ -66,8 +117,37 @@ pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Deflate with a predictor: the predictor is what lets it shrink a photograph.
+fn encode_tiff(img: &RgbImage) -> Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    TiffEncoder::new(&mut buf)?
+        .with_compression(Compression::Deflate(DeflateLevel::Balanced))
+        .with_predictor(Predictor::Horizontal)
+        .write_image::<RGB8>(img.width(), img.height(), img.as_raw())?;
+    Ok(buf.into_inner())
+}
+
+fn encode_png(img: &RgbImage) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgb8,
+        )?;
+    Ok(buf)
+}
+
+/// Write the photo in the format its file name says: JPEG unless it ends in
+/// `.tif` or `.png`. All of it is 8-bit RGB.
 pub(crate) fn save_rgb(img: &RgbImage, path: &Path) -> Result<()> {
-    std::fs::write(path, encode_jpeg(img)?)?;
+    let bytes = match ArchiveFormat::of(path) {
+        ArchiveFormat::Jpeg => encode_jpeg(img)?,
+        ArchiveFormat::Tiff => encode_tiff(img)?,
+        ArchiveFormat::Png => encode_png(img)?,
+    };
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 

@@ -1,6 +1,9 @@
 use std::path::Path;
 
+use anyhow::{ensure, Result};
+
 use crate::dates::PhotoDate;
+use crate::imaging::ArchiveFormat;
 
 /// Read the EXIF orientation tag (1..8) if present. A HEIC has none to apply: its
 /// decoder already turns the photo the way the file says.
@@ -15,6 +18,38 @@ pub fn read_orientation(path: &Path) -> Option<u16> {
         .ok()?;
     let field = exif.get_field(::exif::Tag::Orientation, ::exif::In::PRIMARY)?;
     field.value.get_uint(0).map(|v| v as u16)
+}
+
+/// Replace the EXIF of a PNG with `exif`, in a standard `eXIf` chunk after the
+/// header. little_exif writes PNG EXIF as an ImageMagick-style text chunk, which
+/// most readers do not look at.
+fn write_png_exif(path: &Path, exif: &[u8]) -> Result<()> {
+    let png = std::fs::read(path)?;
+    ensure!(png.len() >= 8, "not a PNG");
+    let mut out = Vec::with_capacity(png.len() + exif.len() + 12);
+    out.extend_from_slice(&png[..8]);
+    let mut at = 8;
+    while at + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into()?) as usize;
+        let end = at + 12 + len;
+        ensure!(end <= png.len(), "truncated PNG");
+        let kind = &png[at + 4..at + 8];
+        let old_exif = kind == b"eXIf"
+            || (kind == b"zTXt" && png[at + 8..end].starts_with(b"Raw profile type exif\0"));
+        if !old_exif {
+            out.extend_from_slice(&png[at..end]);
+        }
+        if kind == b"IHDR" {
+            out.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+            let mut chunk = b"eXIf".to_vec();
+            chunk.extend_from_slice(exif);
+            out.extend_from_slice(&chunk);
+            out.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+        }
+        at = end;
+    }
+    std::fs::write(path, out)?;
+    Ok(())
 }
 
 /// Best-effort: write provenance (source path) and a synthetic capture date
@@ -42,7 +77,14 @@ pub fn write_provenance(path: &Path, source: &str, date: PhotoDate) {
             "{y:04}:{m:02}:01 00:00:00"
         )));
     }
-    let _ = md.write_to_file(path);
+    if ArchiveFormat::of(path) == ArchiveFormat::Png {
+        let _ = md
+            .encode()
+            .map_err(Into::into)
+            .and_then(|e| write_png_exif(path, &e));
+    } else {
+        let _ = md.write_to_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +164,62 @@ mod tests {
         // Tags written by the scanner survive every rewrite.
         assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"));
         assert_eq!(text(&path, ::exif::Tag::Software), stamp("Photo Archiver"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provenance_is_written_to_every_archive_format_and_the_pixels_stay() {
+        use crate::imaging::{open_rgb, save_rgb, ArchiveFormat};
+
+        let dir = std::env::temp_dir().join(format!("pa_exif_fmt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = RgbImage::from_fn(70, 50, |x, y| {
+            Rgb([(x * 3 + y) as u8, ((x ^ y) * 4) as u8, (x * y % 251) as u8])
+        });
+        let stamp = |s: &str| Some(s.to_string());
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let path = dir.join(format!("a.{}", format.ext()));
+            save_rgb(&img, &path).unwrap();
+            let mut md = Metadata::new_from_path(&path).unwrap_or_else(|_| Metadata::new());
+            md.set_tag(ExifTag::Make("Epson".to_string()));
+            md.write_to_file(&path).unwrap();
+
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                PhotoDate::new(Some(1978), Some(6), Precision::Exact),
+            );
+            assert_eq!(
+                text(&path, ::exif::Tag::DateTimeOriginal),
+                stamp("1978:06:01 00:00:00"),
+                "{format:?}"
+            );
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Source: 1978/a.jpg"),
+                "{format:?}"
+            );
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{format:?}");
+            assert_eq!(open_rgb(&path).unwrap(), img, "{format:?} pixels");
+
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                PhotoDate::new(Some(1975), None, Precision::Circa),
+            );
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Source: 1978/a.jpg; date: circa 1975"),
+                "{format:?}"
+            );
+            assert_eq!(
+                open_rgb(&path).unwrap(),
+                img,
+                "{format:?} pixels after a rewrite"
+            );
+            assert_eq!(ArchiveFormat::of(&path), format);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
