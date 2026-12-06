@@ -81,7 +81,7 @@ pub const DEOLDIFY: Model = Model {
     file: "deoldify.onnx",
     url: "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/deoldify_artistic.onnx",
     label: "Colourize (DeOldify)",
-    approx_mb: 243,
+    approx_mb: 255,
 };
 
 /// Every model the pipeline can download, in UI display order.
