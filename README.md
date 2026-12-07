@@ -69,9 +69,13 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
 
+<img src="docs/assets/crop.webp" width="560" alt="Cropping and straightening by hand in the large view: a crop frame, a straighten slider, a level-a-line button and a shape menu">
+
 ### Several photos on one scan
 
 Put two or more prints on the flatbed and scan them together; the app cuts them apart.
+
+<img src="docs/assets/split.webp" width="560" alt="Splitting a scan: four prints on a flatbed scan, each with a numbered frame">
 
 - Press <kbd>S</kbd> on a scan (or use *Split into photos* in the large view, the restore panel or the
   right-click menu). Every print it finds gets a numbered frame: drag it to move, its handles to resize, the
@@ -241,5 +245,5 @@ your photos (plus a hidden `.snapshots` folder for undo).
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md) — free for personal and other noncommercial use.
 
-Sample photographs on this page and the website are in the public domain (Library of Congress, NASA, via
-Wikimedia Commons).
+Sample photographs on this page and the website are in the public domain (Library of Congress, NASA,
+National Archives and others, via Wikimedia Commons). Titles and dates in the screenshots are made up.
