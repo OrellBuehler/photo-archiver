@@ -48,7 +48,7 @@ ureq = "3"
 image_hasher = "3"
 # Pure-Rust HEIC/HEIF (iPhone photos); see heic.rs for why this one.
 zune-heic = "0.5"
-moxcms = "0.8"
+moxcms = "0.9"
 tauri-plugin-opener = "2.5.4"
 rayon = "1"
 futures-util = "0.3"
