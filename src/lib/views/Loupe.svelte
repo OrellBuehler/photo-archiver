@@ -321,6 +321,17 @@
     </button>
   {/if}
 
+  {#if image?.people.length && !store.editing}
+    <button
+      class="flex w-full shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-left text-[13px] text-ink-dim hover:text-ink"
+      title="Edit the people (P)"
+      onclick={() => store.editPeople()}
+    >
+      <Icon name="user" size={13} class="text-ink-faint" />
+      <span class="truncate">{image.people.join(', ')}</span>
+    </button>
+  {/if}
+
   {#if store.cropping && image}
     {#key image.id}<Crop {image} />{/key}
   {:else if store.splitting && image}
