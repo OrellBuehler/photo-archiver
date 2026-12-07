@@ -56,6 +56,7 @@ pub fn organize(
     album: Option<&str>,
     date: PhotoDate,
     caption: Option<&str>,
+    people: &[String],
     base_name: &str,
     format: ArchiveFormat,
 ) -> Result<String> {
@@ -87,7 +88,7 @@ pub fn organize(
         }
     }
 
-    exif::write_provenance(&dest, source_rel, date, caption);
+    exif::write_provenance(&dest, source_rel, date, caption, people);
     Ok(rel)
 }
 
@@ -293,6 +294,7 @@ mod tests {
             None,
             june,
             None,
+            &[],
             "a_1",
             ArchiveFormat::Jpeg,
         )
@@ -312,6 +314,7 @@ mod tests {
                 None,
                 june,
                 None,
+                &[],
                 "a_1",
                 format,
             )

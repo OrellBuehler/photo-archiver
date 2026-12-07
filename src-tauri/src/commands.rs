@@ -13,6 +13,7 @@ use crate::models::{
     ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
     Rejoin, TaskOut,
 };
+use crate::people::{self, People, Renamed};
 use crate::state::AppState;
 use crate::{db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
@@ -252,26 +253,30 @@ async fn after_edit(state: &AppState, img: &ImageRecord) -> CmdResult<()> {
     Ok(())
 }
 
-/// The captions these photos have now, to tell afterwards which of them changed.
-async fn captions_of(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Option<String>>> {
+/// The caption and the people of a photo: what its filed copy's metadata says.
+type Tagged = (Option<String>, People);
+
+/// What these photos say now, to tell afterwards which of them changed.
+async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>> {
     let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
-    Ok(recs.into_iter().map(|r| (r.id, r.caption)).collect())
+    Ok(recs
+        .into_iter()
+        .map(|r| (r.id, (r.caption, r.people)))
+        .collect())
 }
 
 /// Move the filed copies of these photos to match their current date/folder, and
-/// write the metadata again in place for those whose caption is no longer the one
-/// in `before`.
-async fn refile_ids(
-    state: &AppState,
-    ids: &[i64],
-    before: &HashMap<i64, Option<String>>,
-) -> CmdResult<()> {
+/// write the metadata again in place for those whose caption or people are no
+/// longer what `before` says.
+async fn refile_ids(state: &AppState, ids: &[i64], before: &HashMap<i64, Tagged>) -> CmdResult<()> {
     for img in db::fetch_images(&state.db, ids).await.map_err(err)? {
         // The running task refiles its own photos when it is done with them.
         if state.is_busy(img.id) {
             continue;
         }
-        let retag = before.get(&img.id).is_some_and(|c| *c != img.caption);
+        let retag = before
+            .get(&img.id)
+            .is_some_and(|(caption, people)| *caption != img.caption || *people != img.people);
         if let Err(e) = pipeline::refile(state, &img, retag).await {
             log::warn!("refile: image {} failed: {e}", img.id);
         }
@@ -315,10 +320,15 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let abs2 = abs.clone();
-    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
+    let (source, date, caption, people) = (
+        img.source_path.clone(),
+        img.date(),
+        img.caption.clone(),
+        img.people.clone(),
+    );
     tauri::async_runtime::spawn_blocking(move || {
         imaging::rotate(&abs, clockwise)?;
-        exif::write_provenance(&abs, &source, date, caption.as_deref());
+        exif::write_provenance(&abs, &source, date, caption.as_deref(), &people);
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -362,10 +372,15 @@ pub(crate) async fn crop_one(
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
-    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
+    let (source, date, caption, people) = (
+        img.source_path.clone(),
+        img.date(),
+        img.caption.clone(),
+        img.people.clone(),
+    );
     tauri::async_runtime::spawn_blocking(move || {
         imaging::crop_by_hand(&target, angle, rect)?;
-        exif::write_provenance(&target, &source, date, caption.as_deref());
+        exif::write_provenance(&target, &source, date, caption.as_deref(), &people);
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -453,7 +468,7 @@ pub async fn update_image(
     let precision = precision
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
-    let before = captions_of(state.inner(), &[id]).await?;
+    let before = tagged(state.inner(), &[id]).await?;
     db::update_image_meta(
         &state.db,
         id,
@@ -484,7 +499,7 @@ pub async fn bulk_update(
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
     let date = PhotoDate::new(year, month, precision);
-    let before = captions_of(state.inner(), &ids).await?;
+    let before = tagged(state.inner(), &ids).await?;
     let n = db::bulk_update_meta(
         &state.db,
         &ids,
@@ -498,6 +513,70 @@ pub async fn bulk_update(
     .map_err(err)?;
     refile_ids(state.inner(), &ids, &before).await?;
     Ok(n)
+}
+
+/// Make `names` the people on a photo, in that order.
+#[tauri::command]
+pub async fn set_people(
+    state: State<'_, AppState>,
+    id: i64,
+    names: Vec<String>,
+) -> CmdResult<ImageRecord> {
+    let before = tagged(state.inner(), &[id]).await?;
+    people::set(&state.db, id, &names).await.map_err(err)?;
+    refile_ids(state.inner(), &[id], &before).await?;
+    db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
+}
+
+/// Put `names` on each of the photos, after the people already on them.
+#[tauri::command]
+pub async fn add_people(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    names: Vec<String>,
+) -> CmdResult<u64> {
+    let before = tagged(state.inner(), &ids).await?;
+    people::add(&state.db, &ids, &names).await.map_err(err)?;
+    refile_ids(state.inner(), &ids, &before).await?;
+    Ok(ids.len() as u64)
+}
+
+/// Take `names` off each of the photos.
+#[tauri::command]
+pub async fn remove_people(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    names: Vec<String>,
+) -> CmdResult<u64> {
+    let before = tagged(state.inner(), &ids).await?;
+    people::remove(&state.db, &ids, &names).await.map_err(err)?;
+    refile_ids(state.inner(), &ids, &before).await?;
+    Ok(ids.len() as u64)
+}
+
+/// Spell a person's name differently on every photo. A name somebody else has
+/// already merges the two, but only once asked again with `force`.
+#[tauri::command]
+pub async fn rename_person(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    force: bool,
+) -> CmdResult<Renamed> {
+    let ids = people::photos_of(&state.db, &[from.clone(), to.clone()])
+        .await
+        .map_err(err)?;
+    let before = tagged(state.inner(), &ids).await?;
+    let renamed = people::rename(&state.db, &from, &to, force)
+        .await
+        .map_err(err)?;
+    if !renamed.collides {
+        refile_ids(state.inner(), &ids, &before).await?;
+    }
+    Ok(renamed)
 }
 
 /// Remove photos from the library, with the files made from them. A scan that was
@@ -600,7 +679,13 @@ pub(crate) async fn go_to_snapshot(
             .await
             .map_err(err)?;
         // The state came back with the date, source and caption it was saved with.
-        exif::write_provenance(&abs, &img.source_path, img.date(), img.caption.as_deref());
+        exif::write_provenance(
+            &abs,
+            &img.source_path,
+            img.date(),
+            img.caption.as_deref(),
+            &img.people,
+        );
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)
                 .await

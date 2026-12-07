@@ -3801,6 +3801,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tiff",
  "tokio",
+ "unicode-normalization",
  "ureq",
  "walkdir",
  "zune-heic",

@@ -8,8 +8,9 @@ use crate::dates::{PhotoDate, Precision};
 use crate::models::{
     FilterCountItem, FilterCounts, ImageFilters, ImageRecord, TaskRecord, TimelineStep,
 };
+use crate::people;
 
-const SCHEMA: &str = r#"
+pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS images (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   source_path TEXT NOT NULL UNIQUE,
@@ -107,6 +108,17 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_images_parent ON images(parent_id)",
     // What the photo shows, in a few sentences; it travels in the archive copy's metadata.
     "ALTER TABLE images ADD COLUMN caption TEXT",
+    // The people on photos. A person is one row, found again by the folded form of
+    // the name (see `people::key`); `name` is the spelling shown.
+    "CREATE TABLE IF NOT EXISTS people (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       key TEXT NOT NULL UNIQUE,
+       name TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS image_people (
+       image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+       person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+       PRIMARY KEY (image_id, person_id))",
+    "CREATE INDEX IF NOT EXISTS idx_image_people_person ON image_people(person_id)",
     // A task still marked as running was cut off when the app closed.
     "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
        completed_at = datetime('now') WHERE status IN ('running', 'pending')",
@@ -120,11 +132,15 @@ macro_rules! is_split {
     };
 }
 
-/// Every photo with the number of photos cut from it.
+/// Every photo with the number of photos cut from it and its people, joined
+/// into one text (see `people::People`).
 macro_rules! select_image {
     () => {
         "SELECT images.*,
-           (SELECT COUNT(*) FROM images c WHERE c.parent_id = images.id) AS parts FROM images"
+           (SELECT COUNT(*) FROM images c WHERE c.parent_id = images.id) AS parts,
+           (SELECT group_concat(p.name, char(31) ORDER BY ip.rowid)
+              FROM image_people ip JOIN people p ON p.id = ip.person_id
+              WHERE ip.image_id = images.id) AS people FROM images"
     };
 }
 
@@ -198,6 +214,14 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     if let Some(folder) = &f.folder {
         qb.push(" AND folder = ").push_bind(folder.clone());
     }
+    if let Some(person) = f.person.as_deref().map(people::key) {
+        qb.push(concat!(
+            " AND EXISTS (SELECT 1 FROM image_people ip JOIN people p ON p.id = ip.person_id",
+            " WHERE ip.image_id = images.id AND p.key = "
+        ))
+        .push_bind(person)
+        .push(")");
+    }
     if let Some(step) = &f.step {
         qb.push(
             " AND EXISTS (SELECT 1 FROM image_history h WHERE h.image_id = images.id AND h.step = ",
@@ -211,7 +235,9 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let escape = |s: &str| s.replace('%', "\\%").replace('_', "\\_");
+        let like = format!("%{}%", escape(q));
+        let people_like = format!("%{}%", escape(&people::key(q)));
         qb.push(" AND (filename LIKE ")
             .push_bind(like.clone())
             .push(" ESCAPE '\\'")
@@ -227,6 +253,12 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
             .push(" OR source_path LIKE ")
             .push_bind(like)
             .push(" ESCAPE '\\'")
+            .push(concat!(
+                " OR EXISTS (SELECT 1 FROM image_people ip JOIN people p ON p.id = ip.person_id",
+                " WHERE ip.image_id = images.id AND p.key LIKE "
+            ))
+            .push_bind(people_like)
+            .push(" ESCAPE '\\')")
             .push(")");
     }
 }
@@ -372,6 +404,19 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     .map(|(s, c)| FilterCountItem { value: s, count: c })
     .collect();
 
+    let people: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
+        "SELECT p.name, COUNT(*) AS n FROM image_people ip
+         JOIN people p ON p.id = ip.person_id JOIN images ON images.id = ip.image_id
+         WHERE NOT ",
+        is_split!(),
+        " GROUP BY p.id ORDER BY n DESC, p.name"
+    ))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(s, c)| FilterCountItem { value: s, count: c })
+    .collect();
+
     let mut total_qb = QueryBuilder::new("SELECT COUNT(*) FROM images");
     apply_filters(&mut total_qb, f);
     let total: i64 = total_qb.build_query_scalar().fetch_one(pool).await?;
@@ -386,6 +431,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         statuses,
         steps,
         folders,
+        people,
         total,
         split_scans,
     })
@@ -743,6 +789,7 @@ pub async fn delete_images(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     }
     qb.push(")");
     let res = qb.build().execute(pool).await?;
+    people::prune(&mut *pool.acquire().await?).await?;
     Ok(res.rows_affected())
 }
 
@@ -759,8 +806,8 @@ pub struct NewPart {
     pub file_size: i64,
 }
 
-/// Add the photos cut from `parent`, which they take its date, title, caption and
-/// folder from, and return their ids. All of them, or none.
+/// Add the photos cut from `parent`, which they take its date, title, caption,
+/// people and folder from, and return their ids. All of them, or none.
 pub async fn insert_parts(
     pool: &SqlitePool,
     parent: &ImageRecord,
@@ -793,6 +840,7 @@ pub async fn insert_parts(
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        people::copy(&mut tx, parent.id, id).await?;
         ids.push(id);
     }
     tx.commit().await?;
@@ -840,7 +888,11 @@ pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
            OR c.year IS NOT p.year OR c.month IS NOT p.month
            OR c.date_precision IS NOT p.date_precision
            OR c.title IS NOT p.title OR c.caption IS NOT p.caption
-           OR c.folder IS NOT p.folder)",
+           OR c.folder IS NOT p.folder
+           OR (SELECT group_concat(person_id) FROM
+                 (SELECT person_id FROM image_people WHERE image_id = c.id ORDER BY person_id))
+              IS NOT (SELECT group_concat(person_id) FROM
+                 (SELECT person_id FROM image_people WHERE image_id = p.id ORDER BY person_id)))",
     )
     .bind(parent_id)
     .fetch_one(pool)
