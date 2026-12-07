@@ -189,6 +189,7 @@ pub fn move_file(output_dir: &Path, from_rel: &str, to_rel: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imaging::open_rgb;
 
     fn date(year: Option<i64>, month: Option<i64>, precision: Precision) -> PhotoDate {
         PhotoDate::new(year, month, precision)
@@ -316,6 +317,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_back_of_a_print_is_filed_as_it_is_shown() {
+        use image::{Rgb, RgbImage};
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+
+        let dir = std::env::temp_dir().join(format!("pa_org_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = RgbImage::from_pixel(40, 30, Rgb([60, 90, 120]));
+        img.put_pixel(0, 0, Rgb([250, 10, 10]));
+        let june = date(Some(1978), Some(6), Precision::Exact);
+        let near = |p: &image::Rgb<u8>| p[0] > 200 && p[1] < 60;
+
+        // A scan that is upright is copied as it is, and turned if asked.
+        let upright = dir.join("SCAN_0002.jpg");
+        save_rgb(&img, &upright).unwrap();
+        let plain = dir.join("plain_back.jpg");
+        file_back(&upright, "1978/SCAN_0002.jpg", &plain, june, 0).unwrap();
+        assert_eq!(
+            open_rgb(&plain).unwrap().into_raw(),
+            open_rgb(&upright).unwrap().into_raw()
+        );
+        let right = dir.join("right_back.jpg");
+        file_back(&upright, "1978/SCAN_0002.jpg", &right, june, 1).unwrap();
+        let turned = open_rgb(&right).unwrap();
+        assert_eq!(turned.dimensions(), (30, 40));
+        assert!(near(turned.get_pixel(29, 0)));
+
+        // One the scanner says lies on its side is filed upright, with no tag left to turn it again.
+        let sideways = dir.join("SCAN_0004.jpg");
+        save_rgb(&img, &sideways).unwrap();
+        let mut md = Metadata::new();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(&sideways).unwrap();
+        let filed = dir.join("sideways_back.jpg");
+        file_back(&sideways, "1978/SCAN_0004.jpg", &filed, june, 0).unwrap();
+        assert_eq!(crate::exif::read_orientation(&filed), None);
+        let shown = open_rgb(&filed).unwrap();
+        assert_eq!(shown.dimensions(), (30, 40));
+        assert!(near(shown.get_pixel(29, 0)));
+
+        // In the format the name says, with the print's date and where it came from.
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let dest = dir.join(format!("other_back.{}", format.ext()));
+            file_back(&upright, "1978/SCAN_0002.jpg", &dest, june, 2).unwrap();
+            let rotated = open_rgb(&dest).unwrap();
+            assert_eq!(rotated.dimensions(), (40, 30));
+            assert!(near(rotated.get_pixel(39, 29)));
+            assert_eq!(ArchiveFormat::of(&dest), format);
+        }
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&plain).unwrap());
+        let tags = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .unwrap();
+        let get = |tag| match &tags.get_field(tag, ::exif::In::PRIMARY).unwrap().value {
+            ::exif::Value::Ascii(v) => String::from_utf8_lossy(&v[0]).into_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(get(::exif::Tag::DateTimeOriginal), "1978:06:01 00:00:00");
+        assert_eq!(
+            get(::exif::Tag::ImageDescription),
+            "Source: 1978/SCAN_0002.jpg"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
