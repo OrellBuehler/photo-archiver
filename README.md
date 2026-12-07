@@ -77,8 +77,8 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   right-click menu). Every print it finds gets a numbered frame: drag it to move, its handles to resize, the
   round knob to turn it; drag on the scan to add a photo, <kbd>Del</kbd> removes the selected frame.
   <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels. Dashed frames are ones it was not sure of.
-- Each photo is a photo of its own: date it, restore it, file it. It starts with the scan's date, title and
-  folder and wears a small badge in the grid. *Show the whole scan* goes back to the original.
+- Each photo is a photo of its own: date it, restore it, file it. It starts with the scan's date, title,
+  caption and folder and wears a small badge in the grid. *Show the whole scan* goes back to the original.
 - *Split scans with several photos* (restore panel, or right-click on a selection) does it in a batch, only for
   scans where it clearly finds two or more whole prints. The rest are left alone, and it can be stopped.
 - *Undo the split* removes the photos and puts the scan back in the inbox, asking first if some were already
@@ -94,13 +94,22 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   or `1970s` (or `197x`) for a whole decade. The *Exact / Circa / Decade* switch next to the year field does
   the same without the keyboard, and <kbd>.</kbd> and batch editing keep it. They read `c. 1975` and `1970s`
   everywhere, a decade has its own entry in the sidebar, and neither counts as *Needs a date*.
+- **Captions:** <kbd>N</kbd> jumps to the caption under the title: who is in the photo, where, what happened.
+  <kbd>Enter</kbd> starts a new line, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> or leaving the field saves (and
+  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> moves on to the next photo), <kbd>Esc</kbd> takes back what you typed. Select
+  several photos to give them one caption; left empty, their captions stay as they are. Search finds captions,
+  tiles with one carry a small mark and the large view shows it above the photo. A photo cut from a scan starts
+  with the scan's caption, and <kbd>.</kbd> repeats the date and folder, never a caption. A description that
+  is already in a scanned JPEG is offered as its caption, unless it is only what a scanner or camera leaves
+  there. The caption is written into the archive copy, where photo libraries show it as the
+  description (see [archive format](#archive-format)); changing it later updates the file in place.
 - Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
   `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
 - Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` (`.tif` or `.png` if you
-  chose another [archive format](#archive-format)) with the date and the source path written to EXIF.
-  A circa date files as `<year>/<year>-ca_<name>.jpg`, a decade as `1970s/1970s_<name>.jpg`. EXIF cannot
-  say "around", so it holds 1 January of the year (of a decade's first year) and photo libraries still
-  sort the photo; its description says `circa 1975` or `1970s`. Change a date or folder later and the
+  chose another [archive format](#archive-format)) with the date, the caption and the source path written
+  into the file. A circa date files as `<year>/<year>-ca_<name>.jpg`, a decade as `1970s/1970s_<name>.jpg`.
+  EXIF cannot say "around", so it holds 1 January of the year (of a decade's first year) and photo libraries
+  still sort the photo; the file's note says `circa 1975` or `1970s`. Change a date or folder later and the
   file moves along.
 - **Find duplicates** by how photos look (perceptual hash), so rescans are caught too.
 - Large view with a before/after slider, zoom, and hold-<kbd>O</kbd> to peek at the original.
@@ -124,9 +133,20 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   that loses quality. Your scans are never touched.
 - **Everything is 8-bit RGB**, in every format: a 16-bit scan is reduced to 8 bits when it is opened, and no
   colour profile is embedded. TIFF and PNG hold exactly what the JPEG would, without the compression loss.
-- **The date and the source path** are written to the EXIF of all three (PNG in its standard `eXIf` chunk)
-  and written again after every step, edit and undo. Other tags from the scan, such as the scanner model,
-  stay only in a JPEG that was filed and left as it is.
+- **The date, the source path and the caption** are written into all three (PNG EXIF in its standard `eXIf`
+  chunk) and written again after every step, edit and undo. Other tags from the scan, such as the scanner
+  model, stay only in a JPEG that was filed and left as it is.
+- **Where the caption goes.** It is the image description, which is what Immich shows as the photo's
+  description: EXIF `ImageDescription` (UTF-8, so umlauts and line breaks survive), plus XMP `dc:description` in
+  all three formats and the UTF-16 tags `XPComment` and `XPSubject`, which Windows Explorer shows as
+  *Comments* and *Subject*. Libraries differ in which of these they read.
+- **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
+  `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
+  `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
+  edit rewrites the tags.
+- **Changing or clearing a caption** rewrites only the metadata of the file, in place: the pixels are not
+  encoded again and the history gets no new step. XMP that another program put in a file is left alone, so
+  the caption is then in EXIF only.
 - The **4× upscale** is always a JPEG in `enhanced/`, and the cut-outs of a split scan are JPEGs in the
   hidden `.splits` folder. The archive format does not change either.
 
@@ -158,6 +178,7 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | --- | --- |
 | <kbd>Enter</kbd> / <kbd>Esc</kbd> | Open a photo large / back to the grid |
 | <kbd>D</kbd> | Type the date of the focused photo |
+| <kbd>N</kbd> | Write the caption of the focused photo; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves and moves on, <kbd>Esc</kbd> takes it back |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
