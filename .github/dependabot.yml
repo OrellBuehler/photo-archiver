@@ -22,6 +22,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # Pinned on purpose: newer builds do not link against glibc 2.35.
+      - dependency-name: "ort"
+      - dependency-name: "ort-sys"
     groups:
       cargo-minor-patch:
         update-types:
