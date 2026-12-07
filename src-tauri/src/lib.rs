@@ -1,3 +1,4 @@
+mod backs;
 mod colorize;
 mod commands;
 mod dates;
@@ -140,6 +141,9 @@ pub fn run() {
             commands::update_image,
             commands::bulk_update,
             commands::bulk_delete,
+            commands::link_back,
+            commands::pair_backs,
+            commands::unlink_back,
             commands::set_people,
             commands::add_people,
             commands::remove_people,

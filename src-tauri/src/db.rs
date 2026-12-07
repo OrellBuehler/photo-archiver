@@ -119,6 +119,11 @@ const MIGRATIONS: &[&str] = &[
        person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
        PRIMARY KEY (image_id, person_id))",
     "CREATE INDEX IF NOT EXISTS idx_image_people_person ON image_people(person_id)",
+    // The back of a print is a scan of its own that points at its front, turned
+    // by `turn` quarter turns clockwise. A photo has at most one back.
+    "ALTER TABLE images ADD COLUMN back_of INTEGER REFERENCES images(id) ON DELETE SET NULL",
+    "ALTER TABLE images ADD COLUMN turn INTEGER NOT NULL DEFAULT 0",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_images_back_of ON images(back_of) WHERE back_of IS NOT NULL",
     // A task still marked as running was cut off when the app closed.
     "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
        completed_at = datetime('now') WHERE status IN ('running', 'pending')",
@@ -132,12 +137,21 @@ macro_rules! is_split {
     };
 }
 
-/// Every photo with the number of photos cut from it and its people, joined
-/// into one text (see `people::People`).
+/// True for a photo that is left out of every list and count: a scan that was
+/// split, and the back of a print, which is reached from its front.
+macro_rules! hidden {
+    () => {
+        concat!("(", is_split!(), " OR images.back_of IS NOT NULL)")
+    };
+}
+
+/// Every photo with the number of photos cut from it, the scan that is its back
+/// and its people, joined into one text (see `people::People`).
 macro_rules! select_image {
     () => {
         "SELECT images.*,
            (SELECT COUNT(*) FROM images c WHERE c.parent_id = images.id) AS parts,
+           (SELECT b.id FROM images b WHERE b.back_of = images.id) AS back_id,
            (SELECT group_concat(p.name, char(31) ORDER BY ip.rowid)
               FROM image_people ip JOIN people p ON p.id = ip.person_id
               WHERE ip.image_id = images.id) AS people FROM images"
@@ -189,8 +203,12 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
 fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     qb.push(" WHERE 1 = 1");
     // A split scan is only listed on its own: its photos are what is left to do.
-    qb.push(if f.split { " AND " } else { " AND NOT " })
-        .push(is_split!());
+    // A back is only reached from its front.
+    if f.split {
+        qb.push(" AND ").push(is_split!());
+    } else {
+        qb.push(" AND NOT ").push(hidden!());
+    }
     if let Some(p) = f.parent {
         qb.push(" AND parent_id = ").push_bind(p);
     }
@@ -319,7 +337,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     let mut years: Vec<FilterCountItem> = sqlx::query_as::<_, (i64, i64, i64)>(concat!(
         "SELECT year, date_precision = 'decade' AS decade, COUNT(*) FROM images
          WHERE year IS NOT NULL AND NOT ",
-        is_split!(),
+        hidden!(),
         " GROUP BY year, decade ORDER BY year DESC, decade"
     ))
     .fetch_all(pool)
@@ -336,7 +354,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     .collect();
     let unknown: i64 = sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM images WHERE year IS NULL AND NOT ",
-        is_split!()
+        hidden!()
     ))
     .fetch_one(pool)
     .await?;
@@ -352,7 +370,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         sqlx::query_as::<_, (i64, i64)>(concat!(
             "SELECT month, COUNT(*) FROM images WHERE year = ? AND month IS NOT NULL
              AND NOT ",
-            is_split!(),
+            hidden!(),
             " GROUP BY month ORDER BY month"
         ))
         .bind(y)
@@ -370,7 +388,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
 
     let statuses: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
         "SELECT status, COUNT(*) FROM images WHERE NOT ",
-        is_split!(),
+        hidden!(),
         " GROUP BY status"
     ))
     .fetch_all(pool)
@@ -383,7 +401,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         "SELECT step, COUNT(DISTINCT image_id) FROM image_history
          JOIN images ON images.id = image_history.image_id
          WHERE NOT ",
-        is_split!(),
+        hidden!(),
         " GROUP BY step ORDER BY step"
     ))
     .fetch_all(pool)
@@ -395,7 +413,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     let folders: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
         "SELECT folder, COUNT(*) FROM images WHERE folder IS NOT NULL AND folder <> ''
          AND NOT ",
-        is_split!(),
+        hidden!(),
         " GROUP BY folder ORDER BY folder"
     ))
     .fetch_all(pool)
@@ -408,7 +426,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         "SELECT p.name, COUNT(*) AS n FROM image_people ip
          JOIN people p ON p.id = ip.person_id JOIN images ON images.id = ip.image_id
          WHERE NOT ",
-        is_split!(),
+        hidden!(),
         " GROUP BY p.id ORDER BY n DESC, p.name"
     ))
     .fetch_all(pool)
@@ -777,11 +795,19 @@ pub async fn fetch_images(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<ImageRec
     Ok(qb.build_query_as::<ImageRecord>().fetch_all(pool).await?)
 }
 
-/// Delete rows. A scan can only go with the photos cut from it.
+/// Delete rows. A scan can only go with the photos cut from it. A back whose
+/// front goes is no longer a back.
 pub async fn delete_images(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
+    let mut qb = QueryBuilder::new("UPDATE images SET back_of = NULL, turn = 0 WHERE back_of IN (");
+    let mut sep = qb.separated(", ");
+    for id in ids {
+        sep.push_bind(*id);
+    }
+    qb.push(")");
+    qb.build().execute(pool).await?;
     let mut qb = QueryBuilder::new("DELETE FROM images WHERE id IN (");
     let mut sep = qb.separated(", ");
     for id in ids {
@@ -879,12 +905,14 @@ pub async fn descendants(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<i64>> {
 }
 
 /// How many of the photos cut from a scan were worked on since: filed, split
-/// further, or given a date, title, caption or folder of their own.
+/// further, given a back, or given a date, title, caption, people or folder of
+/// their own.
 pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM images c JOIN images p ON p.id = c.parent_id
          WHERE c.parent_id = ?1 AND (c.organized_path IS NOT NULL
            OR EXISTS (SELECT 1 FROM images g WHERE g.parent_id = c.id)
+           OR EXISTS (SELECT 1 FROM images b WHERE b.back_of = c.id)
            OR c.year IS NOT p.year OR c.month IS NOT p.month
            OR c.date_precision IS NOT p.date_precision
            OR c.title IS NOT p.title OR c.caption IS NOT p.caption
@@ -905,7 +933,7 @@ pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
 pub async fn images_without_phash(pool: &SqlitePool) -> Result<Vec<(i64, String, Option<String>)>> {
     Ok(sqlx::query_as::<_, (i64, String, Option<String>)>(concat!(
         "SELECT id, source_path, base_path FROM images WHERE phash IS NULL AND NOT ",
-        is_split!()
+        hidden!()
     ))
     .fetch_all(pool)
     .await?)
@@ -928,12 +956,78 @@ pub async fn set_phashes(pool: &SqlitePool, hashes: &[(i64, String)]) -> Result<
 pub async fn images_with_phash(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
     Ok(sqlx::query_as::<_, (i64, String)>(concat!(
         "SELECT id, phash FROM images WHERE phash IS NOT NULL AND NOT ",
-        is_split!(),
+        hidden!(),
         "
          ORDER BY COALESCE(width * height, 0) DESC, COALESCE(file_size, 0) DESC, id"
     ))
     .fetch_all(pool)
     .await?)
+}
+
+// ─── Backs of prints ──────────────────────────────────────────────────────────
+
+/// The scans that are the backs of these photos.
+pub async fn backs_of(pool: &SqlitePool, fronts: &[i64]) -> Result<Vec<ImageRecord>> {
+    if fronts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::new(select_image!());
+    qb.push(" WHERE back_of IN (");
+    let mut sep = qb.separated(", ");
+    for id in fronts {
+        sep.push_bind(*id);
+    }
+    qb.push(")");
+    Ok(qb.build_query_as::<ImageRecord>().fetch_all(pool).await?)
+}
+
+/// Make each `(front, back)` pair a print and its back: all of them, or none.
+/// A photo that has a back, or is one, cannot be a front or a back again.
+pub async fn link_backs(pool: &SqlitePool, pairs: &[(i64, i64)]) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for &(front, back) in pairs {
+        let linked = sqlx::query(
+            "UPDATE images SET back_of = ?1, turn = 0, updated_at = datetime('now')
+             WHERE id = ?2 AND back_of IS NULL
+               AND NOT EXISTS (SELECT 1 FROM images b WHERE b.back_of = images.id)
+               AND EXISTS (SELECT 1 FROM images f WHERE f.id = ?1 AND f.back_of IS NULL)",
+        )
+        .bind(front)
+        .bind(back)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if linked != 1 {
+            anyhow::bail!("These photos cannot be linked as a print and its back");
+        }
+        sqlx::query("UPDATE images SET updated_at = datetime('now') WHERE id = ?")
+            .bind(front)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A back is a photo of its own again, unturned.
+pub async fn unlink_back(pool: &SqlitePool, back: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE images SET back_of = NULL, turn = 0, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(back)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Turn a back to `turn` quarter turns clockwise.
+pub async fn set_turn(pool: &SqlitePool, back: i64, turn: i64) -> Result<()> {
+    sqlx::query("UPDATE images SET turn = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(turn)
+        .bind(back)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 // ─── Folder / album assignment ─────────────────────────────────────────────────

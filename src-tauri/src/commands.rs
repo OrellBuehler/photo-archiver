@@ -15,7 +15,7 @@ use crate::models::{
 };
 use crate::people::{self, People, Renamed};
 use crate::state::AppState;
-use crate::{db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
+use crate::{backs, db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -134,6 +134,20 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
         .map_err(err)?
         .ok_or("Image not found")?;
     let output_dir = state.output_dir();
+    let size = state.thumbnail_size();
+    // The back of a print is only ever its scan, turned the way it was turned.
+    if img.back_of.is_some() {
+        let src = split::scan_path(&state, &img).await.map_err(err)?;
+        let turn = img.turn;
+        let _slot = state.thumb_slots.acquire().await.map_err(err)?;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            thumbnails::ensure_back_thumbnail(&src, &dest, size, turn)
+        })
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+        return Ok(Response::new(bytes));
+    }
     // Prefer the most-processed variant so the grid reflects pipeline results.
     let src = if let Some(p) = &img.enhanced_path {
         output_dir.join(p)
@@ -142,7 +156,6 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     } else {
         split::scan_path(&state, &img).await.map_err(err)?
     };
-    let size = state.thumbnail_size();
 
     let _slot = state.thumb_slots.acquire().await.map_err(err)?;
     let bytes = tauri::async_runtime::spawn_blocking(move || {
@@ -243,6 +256,7 @@ pub async fn image_timeline(state: State<'_, AppState>, id: i64) -> CmdResult<Im
 
 const BUSY: &str = "This photo is being restored right now";
 const SPLIT: &str = "This scan was split into separate photos; work on those instead";
+const BACK: &str = "This is the back of a print; it can only be turned";
 
 /// The organized copy was just rewritten by hand: drop the stale upscale,
 /// re-derive the status and let the thumbnail regenerate.
@@ -290,6 +304,9 @@ async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf>
     if img.parts > 0 {
         return Err(SPLIT.into());
     }
+    if img.back_of.is_some() {
+        return Err(BACK.into());
+    }
     let output_dir = state.output_dir();
     let rel = match img
         .organized_path
@@ -313,6 +330,9 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
         .await
         .map_err(err)?
         .ok_or("Image not found")?;
+    if img.back_of.is_some() {
+        return backs::rotate(state, &img, clockwise).await.map_err(err);
+    }
 
     // Rotation operates on the organized copy; create it if needed.
     let abs = working_copy(state, &img).await?;
@@ -589,22 +609,68 @@ pub async fn rename_person(
 }
 
 /// Remove photos from the library, with the files made from them. A scan that was
-/// split goes with its photos, never on its own.
-pub(crate) async fn delete_photos(state: &AppState, ids: &[i64]) -> CmdResult<u64> {
+/// split goes with its photos, never on its own. The back of a print that goes
+/// is a photo of its own again, or goes with it when `with_backs` says so.
+pub(crate) async fn delete_photos(
+    state: &AppState,
+    ids: &[i64],
+    with_backs: bool,
+) -> CmdResult<u64> {
+    let mut ids = ids.to_vec();
+    if with_backs {
+        let backs = db::backs_of(&state.db, &ids).await.map_err(err)?;
+        ids.extend(backs.into_iter().map(|b| b.id));
+    }
+    ids.sort_unstable();
+    ids.dedup();
     if ids.iter().any(|&id| state.is_busy(id)) {
         return Err(BUSY.into());
     }
-    let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
+    let recs = db::fetch_images(&state.db, &ids).await.map_err(err)?;
     if recs.iter().any(|r| r.parts > 0) {
         return Err("A scan that was split goes with its photos: rejoin it first".into());
     }
+    backs::drop_copies(state, &recs).await.map_err(err)?;
     split::discard(state, &recs);
-    db::delete_images(&state.db, ids).await.map_err(err)
+    db::delete_images(&state.db, &ids).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn bulk_delete(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
-    delete_photos(state.inner(), &ids).await
+pub async fn bulk_delete(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    with_backs: Option<bool>,
+) -> CmdResult<u64> {
+    delete_photos(state.inner(), &ids, with_backs.unwrap_or(false)).await
+}
+
+/// Make the second photo the back of the first.
+#[tauri::command]
+pub async fn link_back(
+    state: State<'_, AppState>,
+    front: i64,
+    back: i64,
+) -> CmdResult<ImageRecord> {
+    backs::link(&state, &[(front, back)])
+        .await
+        .map_err(err)?
+        .pop()
+        .ok_or_else(|| "Image not found".into())
+}
+
+/// Make every second photo the back of the one before it.
+#[tauri::command]
+pub async fn pair_backs(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    backs::pair(&state, &ids)
+        .await
+        .map(|n| n as u64)
+        .map_err(err)
+}
+
+/// The back of a print is a photo of its own again.
+#[tauri::command]
+pub async fn unlink_back(state: State<'_, AppState>, front: i64) -> CmdResult<ImageRecord> {
+    backs::unlink(&state, front).await.map_err(err)
 }
 
 #[tauri::command]
@@ -746,10 +812,13 @@ pub async fn get_variant(
     }
     .ok_or("Variant not available")?;
 
-    let bytes = tauri::async_runtime::spawn_blocking(move || imaging::displayable(&path))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
+    // A back is shown turned the way it is filed.
+    let turn = if img.back_of.is_some() { img.turn } else { 0 };
+    let bytes =
+        tauri::async_runtime::spawn_blocking(move || imaging::displayable_turned(&path, turn))
+            .await
+            .map_err(err)?
+            .map_err(err)?;
     Ok(Response::new(bytes))
 }
 

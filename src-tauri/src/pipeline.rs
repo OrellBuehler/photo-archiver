@@ -9,7 +9,7 @@ use tauri::ipc::Channel;
 use crate::imaging::ArchiveFormat;
 use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
-use crate::{db, imaging, organize, snapshots};
+use crate::{backs, db, imaging, organize, snapshots};
 
 /// Canonical execution order; requested steps run in this order regardless of input order.
 ///
@@ -118,6 +118,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     db::set_image_organized(&state.db, img.id, &rel).await?;
     // Fresh organized copy → reset the undo stack to this as the base state.
     snapshots::reset(state, img.id, &output_dir.join(&rel)).await?;
+    backs::sync(state, img, &rel, None).await?;
     Ok(rel)
 }
 
@@ -167,6 +168,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
             })
             .await?;
         }
+        backs::sync(state, img, &old, None).await?;
         return Ok(Some(old));
     }
     organize::move_file(&output_dir, &old, &new)?;
@@ -190,6 +192,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
         img.caption.as_deref(),
         &img.people,
     );
+    backs::sync(state, img, &new, Some(&old)).await?;
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -213,6 +216,7 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
+    backs::remove_copy(state, img);
     db::take_all_snapshots(&state.db, img.id).await?;
     let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", img.id)));
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
@@ -248,8 +252,9 @@ async fn process_image(
             .ok_or_else(|| anyhow!("image not found"))
     };
     let mut img = fetch().await?;
-    // A split scan stands behind its photos, which are what gets restored.
-    if img.parts > 0 {
+    // A split scan stands behind its photos, which are what gets restored, and
+    // a back is only ever a copy of its scan, beside its front.
+    if img.parts > 0 || img.back_of.is_some() {
         return Ok(());
     }
     if ask.force {
@@ -444,6 +449,7 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     .await??;
     db::set_image_organized(&state.db, img.id, &new).await?;
     db::set_image_dimensions(&state.db, img.id, w as i64, h as i64).await?;
+    backs::sync(state, img, &new, Some(&old)).await?;
     let _ = std::fs::remove_file(from);
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
     Ok(true)

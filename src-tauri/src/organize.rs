@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::exif;
-use crate::imaging::{open_oriented, save_rgb, ArchiveFormat};
+use crate::imaging::{open_oriented, open_turned, save_rgb, ArchiveFormat};
 
 /// Photos are restored in parallel. Creating a folder for one while pruning the
 /// emptied folder of another must not interleave, so both take this lock.
@@ -90,6 +90,57 @@ pub fn organize(
 
     exif::write_provenance(&dest, source_rel, date, caption, people);
     Ok(rel)
+}
+
+/// Where the copy of a print's back goes: next to the print, in its folder, under
+/// its name with `_back` before the extension.
+pub fn back_rel(front_rel: &str) -> String {
+    let name = front_rel.rfind('/').map_or(0, |s| s + 1);
+    let dot = front_rel[name..]
+        .rfind('.')
+        .map_or(front_rel.len(), |d| name + d);
+    format!("{}_back{}", &front_rel[..dot], &front_rel[dot..])
+}
+
+/// Write the copy of a print's back to `dest`, in the format its name says, turned
+/// `turn` quarter turns clockwise. It carries the print's date, so a library puts
+/// the two side by side, and where it came from; the caption and the people are
+/// the print's. A JPEG scan that needs no turning is copied as it is.
+pub fn file_back(
+    source_abs: &Path,
+    source_rel: &str,
+    dest: &Path,
+    date: PhotoDate,
+    turn: i64,
+) -> Result<()> {
+    let is_jpeg = source_abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let upright = exif::read_orientation(source_abs).map_or(true, |o| o <= 1);
+    let copy_as_is = ArchiveFormat::of(dest) == ArchiveFormat::Jpeg
+        && is_jpeg
+        && upright
+        && turn.rem_euclid(4) == 0;
+    let decoded = if copy_as_is {
+        None
+    } else {
+        Some(open_turned(source_abs, turn)?)
+    };
+    {
+        let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match &decoded {
+            Some(img) => save_rgb(img, dest)?,
+            None => {
+                std::fs::copy(source_abs, dest)?;
+            }
+        }
+    }
+    exif::write_provenance(dest, source_rel, date, None, &[]);
+    Ok(())
 }
 
 /// Keep an album folder name to a single safe path segment.
