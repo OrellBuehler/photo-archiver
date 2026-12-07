@@ -75,6 +75,24 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
+      # `tauri build` refuses to run when an npm package and its Rust crate
+      # differ in major.minor; ci never runs it, so check the lock files here.
+      - name: Tauri npm and Rust packages match
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          cargo = open("src-tauri/Cargo.lock").read()
+          bun = open("bun.lock").read()
+          crates = dict(re.findall(r'name = "(tauri(?:-plugin-[a-z-]+)?)"\nversion = "(\d+\.\d+)\.', cargo))
+          bad = []
+          for npm, ver in re.findall(r'"@tauri-apps/(api|plugin-[a-z-]+)@(\d+\.\d+)\.', bun):
+              crate = "tauri" if npm == "api" else "tauri-" + npm
+              if crate in crates and crates[crate] != ver:
+                  bad.append(f"{crate} {crates[crate]} != @tauri-apps/{npm} {ver}")
+          print("\n".join(bad) or "ok")
+          sys.exit(1 if bad else 0)
+          PY
+
       - name: Type-check
         run: bun run check
 
