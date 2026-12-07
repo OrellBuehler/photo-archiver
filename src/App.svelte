@@ -115,6 +115,11 @@
     } else if (k === 'n') {
       e.preventDefault()
       store.editCaption()
+    } else if (k === 'p') {
+      e.preventDefault()
+      store.editPeople()
+    } else if (e.key === ',') {
+      store.samePeople()
     } else if (e.key === '.') {
       store.applyLast(store.selected.size <= 1)
     }

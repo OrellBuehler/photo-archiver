@@ -32,6 +32,8 @@ export interface Image {
   base_path: string | null
   /// How many photos were cut from this one; above 0 it is a split scan.
   parts: number
+  /// Who is on the photo, in the order added.
+  people: string[]
 }
 
 export interface ImageFilters {
@@ -42,6 +44,8 @@ export interface ImageFilters {
   status?: string | null
   step?: string | null
   folder?: string | null
+  /// Photos this person is on.
+  person?: string | null
   search?: string | null
   sort?: string | null
   year_unknown: boolean
@@ -94,6 +98,16 @@ export interface Rejoin {
   edited: number
 }
 
+/// What renaming a person came to; see `renamePerson`.
+export interface Renamed {
+  name: string
+  /// Someone else already has that name, so nothing changed yet.
+  collides: boolean
+  merged: boolean
+  /// How many photos the renamed person is on.
+  photos: number
+}
+
 /// A crop as fractions of the turned frame; see `crop.ts`.
 export interface CropRect {
   x: number
@@ -120,6 +134,8 @@ export interface FilterCounts {
   statuses: FilterCountItem[]
   steps: FilterCountItem[]
   folders: FilterCountItem[]
+  /// Everyone on a photo, the most photographed first.
+  people: FilterCountItem[]
   total: number
   /// Scans that were split into photos; they are not part of any other count.
   split_scans: number

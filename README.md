@@ -107,6 +107,18 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   is already in a scanned JPEG is offered as its caption, unless it is only what a scanner or camera leaves
   there. The caption is written into the archive copy, where photo libraries show it as the
   description (see [archive format](#archive-format)); changing it later updates the file in place.
+- **People:** <kbd>P</kbd> jumps to *People* under the caption. Type a name and press <kbd>Enter</kbd> or a
+  comma; <kbd>Backspace</kbd> on an empty line takes the last one off, <kbd>↑</kbd> <kbd>↓</kbd> choose from the
+  names you used before (the most photographed first) and <kbd>Esc</kbd> closes them. <kbd>Enter</kbd> on an
+  empty line moves to the next photo. Names are free text, with no face recognition. What you type is the same
+  person as an earlier entry when it differs only in case, spaces or the way an umlaut is encoded:
+  `rosa bühler`, `Rosa  Bühler ` and `ROSA BÜHLER` are one person, shown as first typed; `Rosa Buehler` is
+  another (`ß` counts as `ss`). A name cannot contain a comma or semicolon, and a photo holds at most 30. <kbd>,</kbd>
+  adds the people of the photo before this one (the button says whose they were), `.` stays date and folder.
+  The sidebar lists the people with their photo counts and a click shows their photos; search finds names too.
+  Select several photos to add names to all of them or to take one off. Click a name to spell it differently
+  on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
+  more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
 - Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
   `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
 - Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` (`.tif` or `.png` if you
@@ -144,6 +156,12 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   description: EXIF `ImageDescription` (UTF-8, so umlauts and line breaks survive), plus XMP `dc:description` in
   all three formats and the UTF-16 tags `XPComment` and `XPSubject`, which Windows Explorer shows as
   *Comments* and *Subject*. Libraries differ in which of these they read.
+- **Where the names go.** Into the same copy, in all three formats and without touching the pixels: XMP
+  `dc:subject` (the keywords most programs read), `Iptc4xmpExt:PersonInImage` (the property for the people in a
+  photo), `digiKam:TagsList` (what Immich imports as tags; it reads neither of the others) and the UTF-16 tag
+  `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
+  where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
+  nobody left, the app's own entries are removed. No face regions are written.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
@@ -183,6 +201,8 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | <kbd>Enter</kbd> / <kbd>Esc</kbd> | Open a photo large / back to the grid |
 | <kbd>D</kbd> | Type the date of the focused photo |
 | <kbd>N</kbd> | Write the caption of the focused photo; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves and moves on, <kbd>Esc</kbd> takes it back |
+| <kbd>P</kbd> | Type who is in the focused photo; <kbd>Enter</kbd> or <kbd>,</kbd> adds a name, <kbd>Backspace</kbd> takes the last one off |
+| <kbd>,</kbd> | The same people as the photo before this one (not in a text field, where it adds a name) |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |

@@ -10,6 +10,8 @@ use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::models::FilterCountItem;
+
 pub const MAX_NAME: usize = 80;
 pub const MAX_PER_PHOTO: usize = 30;
 
@@ -255,6 +257,28 @@ pub async fn photos_of(pool: &SqlitePool, names: &[String]) -> Result<Vec<i64>> 
     }
     qb.push(") ORDER BY ip.image_id");
     Ok(qb.build_query_scalar().fetch_all(pool).await?)
+}
+
+/// The people on any of these photos, and on how many of them each is, the
+/// most first.
+pub async fn on_photos(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<FilterCountItem>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT p.name, COUNT(*) AS n FROM image_people ip JOIN people p ON p.id = ip.person_id
+         WHERE ip.image_id IN (",
+    );
+    let mut sep = qb.separated(", ");
+    for id in ids {
+        sep.push_bind(*id);
+    }
+    qb.push(") GROUP BY p.id ORDER BY n DESC, p.name");
+    let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(value, count)| FilterCountItem { value, count })
+        .collect())
 }
 
 /// What renaming a person came to.
@@ -531,6 +555,12 @@ mod tests {
             assert_eq!(on(&pool, b).await, ["Hans", "Anna", "Rosa"]);
             assert_eq!(on(&pool, c).await, ["Rosa"]);
             assert_eq!(rows(&pool).await, 4);
+
+            let on_two = on_photos(&pool, &[a, c]).await.unwrap();
+            let on_two: Vec<(&str, i64)> =
+                on_two.iter().map(|p| (p.value.as_str(), p.count)).collect();
+            assert_eq!(on_two, [("Rosa", 2), ("Zoë", 1)]);
+            assert!(on_photos(&pool, &[]).await.unwrap().is_empty());
 
             // Nobody on a photo any more: the name goes, and is not offered again.
             remove(&pool, &[b], &strings(&["Hans"])).await.unwrap();

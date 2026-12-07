@@ -144,6 +144,7 @@ pub fn run() {
             commands::add_people,
             commands::remove_people,
             commands::rename_person,
+            commands::people_on,
             commands::set_folder,
             commands::undo_image,
             commands::clear_history,

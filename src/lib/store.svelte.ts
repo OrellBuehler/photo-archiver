@@ -26,12 +26,17 @@ import {
   clearHistory,
   goToStep,
   getImage,
+  addPeople,
   manualCrop,
+  removePeople,
+  renamePerson,
+  setPeople,
   updateImage,
   updateSettings,
   convertiblePhotos,
 } from './api'
 import type { Precision } from './dates'
+import { cleanName, nameKey, withNames } from './people'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
@@ -59,6 +64,7 @@ const emptyCounts: FilterCounts = {
   statuses: [],
   steps: [],
   folders: [],
+  people: [],
   total: 0,
   split_scans: 0,
 }
@@ -67,7 +73,7 @@ const PAGE = 120
 
 export type View = 'grid' | 'loupe' | 'duplicates'
 export type InspectorTab = 'info' | 'restore'
-export type MetaField = 'title' | 'caption' | 'year' | 'folder'
+export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people'
 
 export const SORTS = [
   { key: 'newest', label: 'Newest first' },
@@ -242,6 +248,7 @@ class AppStore {
       f.month != null ||
       f.status != null ||
       f.folder != null ||
+      f.person != null ||
       f.year_unknown ||
       !!f.split ||
       f.parent != null
@@ -259,6 +266,7 @@ class AppStore {
     if (f.parent != null) return this.scanName ? `Photos from ${this.scanName}` : 'Photos from one scan'
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
+    if (f.person) return f.person
     if (f.year_unknown) return 'Needs a date'
     if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
@@ -323,6 +331,10 @@ class AppStore {
 
   editCaption() {
     this.editField('caption')
+  }
+
+  editPeople() {
+    this.editField('people')
   }
 
   // ── Feedback ────────────────────────────────────────────────────────────────
@@ -764,6 +776,95 @@ class AppStore {
       }
     } catch (e) {
       this.fail(e)
+    }
+  }
+
+  /// Make `names` the people on one photo. The photo stays in view even if this
+  /// takes it out of the person being shown.
+  async setPeople(image: Image, names: string[]) {
+    try {
+      await setPeople(image.id, names)
+      await this.refresh({ ...image, people: names })
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Put `names` on every target, after the people already on them.
+  async addPeopleTargets(names: string[]) {
+    const ids = this.targetIds
+    if (!ids.length || !names.length) return false
+    try {
+      await addPeople(ids, names)
+      await this.refresh()
+      this.toast(`Added ${names.join(', ')} to ${plural(ids.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Take `names` off every target.
+  async removePeopleTargets(names: string[]) {
+    const ids = this.targetIds
+    if (!ids.length || !names.length) return false
+    try {
+      await removePeople(ids, names)
+      await this.refresh()
+      this.toast(`Took ${names.join(', ')} off ${plural(ids.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// The photo before this one in the list.
+  previousOf(id: number | null): Image | null {
+    const idx = this.images.findIndex((i) => i.id === id)
+    return idx > 0 ? this.images[idx - 1] : null
+  }
+
+  /// Put the people of the photo before this one on it, and say whose they were.
+  async samePeople() {
+    const image = this.focused
+    if (!image || this.selected.size > 1 || image.parts > 0) return
+    const prev = this.previousOf(image.id)
+    if (!prev) return this.toast('There is no photo before this one')
+    const from = prev.title ?? prev.scan_id ?? prev.filename
+    if (!prev.people.length) return this.toast(`Nobody is on the photo before this one (${from})`)
+    const next = withNames(image.people, prev.people)
+    if (next.length === image.people.length) return this.toast(`${prev.people.join(', ')} from ${from} ${prev.people.length === 1 ? 'is' : 'are'} on this photo already`)
+    await this.setPeople(image, next)
+    this.toast(`Added ${prev.people.join(', ')} from the photo before (${from})`, 'success')
+  }
+
+  /// Spell a person differently on every photo. A name somebody else has
+  /// already merges the two, after asking.
+  async renamePerson(from: string, to: string) {
+    const name = cleanName(to)
+    if (!name || name === from) return false
+    try {
+      let r = await renamePerson(from, name, false)
+      if (r.collides) {
+        const ok = await this.confirm({
+          title: `Merge ${from} into ${r.name}?`,
+          message: `${r.name} is somebody you have already. Merging makes them one person, spelled “${name}”, on all their photos. ${from} is on ${plural(r.photos, 'photo')}.`,
+          confirmLabel: 'Merge',
+        })
+        if (!ok) return false
+        r = await renamePerson(from, name, true)
+      }
+      if (this.filters.person && nameKey(this.filters.person) === nameKey(from)) {
+        this.filters = { ...this.filters, person: r.name }
+      }
+      await this.refresh()
+      this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
     }
   }
 

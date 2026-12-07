@@ -1,14 +1,18 @@
 <script lang="ts">
+  import { peopleOn } from '../api'
   import { store } from '../store.svelte'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
   import { MONTHS, dateLabel } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
+  import PeopleField from './PeopleField.svelte'
   import PrecisionPick from './PrecisionPick.svelte'
 
   const blank = () => ({ title: '', caption: '', year: '', precision: 'exact' as Precision, month: '', folder: '' })
   let form = $state(blank())
   let captionEl = $state<HTMLTextAreaElement>()
+  let adding = $state<string[]>([])
+  let onThem = $state<{ value: string; count: number }[]>([])
 
   const ids = $derived([...store.selected])
   const read = $derived(readYear(form.year, form.precision))
@@ -38,6 +42,23 @@
     if (folder) await store.setFolderTargets(folder)
     form = blank()
   }
+
+  async function addPeople() {
+    if (!adding.length) return
+    if (await store.addPeopleTargets(adding)) adding = []
+  }
+
+  // Who is on the selected photos, to take them off again.
+  let asked = 0
+  $effect(() => {
+    void store.images
+    const mine = ++asked
+    peopleOn(ids)
+      .then((found) => {
+        if (mine === asked) onThem = found
+      })
+      .catch(() => {})
+  })
 
   // The caption field is as tall as its text, up to a limit.
   $effect(() => {
@@ -141,6 +162,44 @@
         <span class="truncate">Same as last: {lastLabel}</span>
         <span class="kbd ml-auto">.</span>
       </button>
+    {/if}
+  </section>
+
+  <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
+    <div>
+      <h3 class="eyebrow">People</h3>
+      <p class="mt-0.5 text-[11px] text-ink-faint">Names are added to the ones each photo has already.</p>
+    </div>
+    <PeopleField
+      label="Add to all {ids.length}"
+      names={adding}
+      onchange={(next) => (adding = next)}
+      onadvance={addPeople}
+      placeholder="Who is in them?"
+    />
+    <button class="btn-sm justify-center" disabled={!adding.length} onclick={addPeople}>
+      <Icon name="user" size={13} />Add to {ids.length}
+    </button>
+    {#if onThem.length}
+      <div class="flex flex-col gap-1">
+        <span class="eyebrow">On these photos</span>
+        <div class="flex flex-wrap gap-1">
+          {#each onThem as p (p.value)}
+            <span class="inline-flex h-6 max-w-full items-center gap-1 rounded-full border border-line bg-surface-2 pr-0.5 pl-2.5 text-xs text-ink">
+              <span class="min-w-0 truncate">{p.value}</span>
+              <span class="text-ink-faint tabular-nums">{p.count}</span>
+              <button
+                class="grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full text-ink-faint hover:bg-surface hover:text-danger"
+                title="Take {p.value} off these photos"
+                aria-label="Take {p.value} off these photos"
+                onclick={() => store.removePeopleTargets([p.value])}
+              >
+                <Icon name="x" size={10} stroke={2.2} />
+              </button>
+            </span>
+          {/each}
+        </div>
+      </div>
     {/if}
   </section>
 

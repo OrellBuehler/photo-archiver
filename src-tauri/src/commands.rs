@@ -9,7 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::dates::{PhotoDate, Precision};
 use crate::imaging::ArchiveFormat;
 use crate::models::{
-    AppSettings, CropRect, Detection, DuplicateGroup, FilterCounts, ImageFilters,
+    AppSettings, CropRect, Detection, DuplicateGroup, FilterCountItem, FilterCounts, ImageFilters,
     ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
     Rejoin, TaskOut,
 };
@@ -555,6 +555,15 @@ pub async fn remove_people(
     people::remove(&state.db, &ids, &names).await.map_err(err)?;
     refile_ids(state.inner(), &ids, &before).await?;
     Ok(ids.len() as u64)
+}
+
+/// Who is on these photos, and on how many of them.
+#[tauri::command]
+pub async fn people_on(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> CmdResult<Vec<FilterCountItem>> {
+    people::on_photos(&state.db, &ids).await.map_err(err)
 }
 
 /// Spell a person's name differently on every photo. A name somebody else has

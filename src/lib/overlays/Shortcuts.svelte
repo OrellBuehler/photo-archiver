@@ -35,6 +35,17 @@
       ],
     },
     {
+      title: 'People',
+      items: [
+        [['P'], 'Type who is in the photo'],
+        [['Enter'], 'Add the name; on an empty line, go to the next photo'],
+        [[','], 'In the field: add the name · otherwise the same people as the photo before'],
+        [['↑', '↓'], 'Choose a known name'],
+        [['Backspace'], 'On an empty line: take off the last name'],
+        [['Esc'], 'Close the names / leave the field'],
+      ],
+    },
+    {
       title: 'Edit',
       items: [
         [['['], 'Rotate left'],

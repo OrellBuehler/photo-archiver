@@ -35,6 +35,7 @@
       items.push(
         { label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() },
         { label: image.caption ? 'Edit caption' : 'Add a caption', icon: 'text', hint: 'N', run: () => store.editCaption() },
+        { label: image.people.length ? 'Edit people' : 'Add people', icon: 'user', hint: 'P', run: () => store.editPeople() },
       )
     }
     if (last?.year != null || last?.folder) {
@@ -344,6 +345,9 @@
               <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink' : 'text-ink-faint'}">
                 {image.title ?? image.scan_id ?? image.filename}
               </span>
+              {#if image.people.length}
+                <span class="shrink-0 text-ink-faint" title={image.people.join(', ')}><Icon name="user" size={12} /></span>
+              {/if}
               {#if image.caption}
                 <span class="shrink-0 text-ink-faint" title={image.caption}><Icon name="text" size={12} /></span>
               {/if}

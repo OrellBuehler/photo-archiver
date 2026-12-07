@@ -6,6 +6,7 @@ import type {
   CropRect,
   Detection,
   DuplicateGroup,
+  FilterCountItem,
   FilterCounts,
   Image,
   ImageFilters,
@@ -16,6 +17,7 @@ import type {
   ProgressEvent,
   Region,
   Rejoin,
+  Renamed,
   Task,
 } from './types'
 
@@ -73,6 +75,13 @@ export const updateImage = (
   title: string | null,
   caption: string | null,
 ) => invoke<Image>('update_image', { id, year, month, precision, title, caption })
+
+export const setPeople = (id: number, names: string[]) => invoke<Image>('set_people', { id, names })
+export const addPeople = (ids: number[], names: string[]) => invoke<number>('add_people', { ids, names })
+export const removePeople = (ids: number[], names: string[]) => invoke<number>('remove_people', { ids, names })
+export const peopleOn = (ids: number[]) => invoke<FilterCountItem[]>('people_on', { ids })
+export const renamePerson = (from: string, to: string, force: boolean) =>
+  invoke<Renamed>('rename_person', { from, to, force })
 
 export const bulkUpdate = (
   ids: number[],
