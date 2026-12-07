@@ -92,7 +92,11 @@ export const bulkUpdate = (
   caption: string | null,
 ) => invoke<number>('bulk_update', { ids, year, month, precision, title, caption })
 
-export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids })
+export const bulkDelete = (ids: number[], withBacks = false) => invoke<number>('bulk_delete', { ids, withBacks })
+
+export const linkBack = (front: number, back: number) => invoke<Image>('link_back', { front, back })
+export const pairBacks = (ids: number[]) => invoke<number>('pair_backs', { ids })
+export const unlinkBack = (front: number) => invoke<Image>('unlink_back', { front })
 
 export async function getVariant(id: number, variant: string): Promise<string> {
   const buf = await invoke<ArrayBuffer>('get_variant', { id, variant })

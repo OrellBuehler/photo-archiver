@@ -15,6 +15,17 @@
   let onThem = $state<{ value: string; count: number }[]>([])
 
   const ids = $derived([...store.selected])
+  // Two photos: the second, in the grid's order, is the back of the first, unless swapped.
+  let swapped = $state(false)
+  const pair = $derived.by(() => {
+    const [a, b] = store.selectedInOrder
+    return ids.length === 2 && a && b ? (swapped ? [b, a] : [a, b]) : null
+  })
+  const linkable = $derived(!!pair && store.loose(pair[0]) && store.loose(pair[1]))
+  $effect(() => {
+    void ids.join()
+    swapped = false
+  })
   const read = $derived(readYear(form.year, form.precision))
   const yearValid = $derived(read !== null)
   const monthLocked = $derived(form.precision !== 'exact')
@@ -93,6 +104,48 @@
     <button class="btn-sm flex-1" onclick={() => store.rotateTargets(true)}><Icon name="rotateCw" size={13} />Right</button>
     <button class="btn-sm flex-1" onclick={() => store.openInspector('restore')}><Icon name="wand" size={13} />Restore</button>
   </div>
+
+  {#if pair}
+    <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
+      <div>
+        <h3 class="eyebrow">Print and back</h3>
+        <p class="mt-0.5 text-[11px] text-ink-faint">Is one of these the back of the other? Swap them if the first is the back.</p>
+      </div>
+      <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+        {#each [pair[0], pair[1]] as photo, i (photo.id)}
+          <div class="flex min-w-0 flex-col gap-1 {i === 1 ? 'order-3' : ''}">
+            <span class="eyebrow">{i === 0 ? 'Print' : 'Back'}</span>
+            <div class="aspect-[4/3] overflow-hidden rounded-[5px] bg-[#0e0c0a]"><Thumb id={photo.id} fit="contain" /></div>
+            <span class="truncate text-[11px] text-ink-dim" title={photo.filename}>{photo.title ?? photo.scan_id ?? photo.filename}</span>
+          </div>
+        {/each}
+        <button class="icon-btn order-2" title="Swap print and back" aria-label="Swap print and back" onclick={() => (swapped = !swapped)}>
+          <Icon name="repeat" size={15} />
+        </button>
+      </div>
+      <button class="btn-sm justify-center" disabled={!linkable} onclick={() => store.linkBack(pair[0], pair[1])}>
+        <Icon name="flip" size={13} />Link as the back
+      </button>
+      {#if !linkable}
+        <p class="-mt-1 text-[11px] text-ink-faint">A scan that was split, or that already has a back or is one, cannot be linked.</p>
+      {/if}
+    </section>
+  {:else if ids.length > 2}
+    <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
+      <div>
+        <h3 class="eyebrow">Prints and their backs</h3>
+        <p class="mt-0.5 text-[11px] text-ink-faint">
+          Scanned print, back, print, back…? Every second scan becomes the back of the one before it, in the order of the grid.
+        </p>
+      </div>
+      <button class="btn-sm justify-center" disabled={ids.length % 2 === 1} onclick={() => store.pairSelected()}>
+        <Icon name="flip" size={13} />Pair every second scan as a back…
+      </button>
+      {#if ids.length % 2 === 1}
+        <p class="-mt-1 text-[11px] text-ink-faint">Select an even number of scans. {ids.length} is odd.</p>
+      {/if}
+    </section>
+  {/if}
 
   <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
     <div>

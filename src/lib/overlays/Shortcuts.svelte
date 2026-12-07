@@ -46,6 +46,14 @@
       ],
     },
     {
+      title: 'Back of a print',
+      items: [
+        [['B'], 'See the back of the photo; again to go back to the front'],
+        [['Alt', 'B'], 'The same while typing in a field'],
+        [['[', ']'], 'In the back: turn it'],
+      ],
+    },
+    {
       title: 'Edit',
       items: [
         [['['], 'Rotate left'],

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { store } from '../store.svelte'
   import { getVariant, imageTimeline } from '../api'
-  import { dateLabel } from '../types'
+  import { dateLabel, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
@@ -30,8 +30,15 @@
   let stageEl = $state<HTMLDivElement>()
   let stripEl = $state<HTMLDivElement>()
 
+  // The back of the print, when the view is flipped to it.
+  const backId = $derived(store.showBack ? (image?.back_id ?? null) : null)
+  const flipped = $derived(backId != null)
+
+  const bestVariant = (img: Image): Variant => (img.enhanced_path ? 'enhanced' : img.organized_path ? 'organized' : 'source')
+
   const variants = $derived.by<Variant[]>(() => {
     if (!image) return []
+    if (flipped) return ['source']
     const v: Variant[] = ['source']
     if (image.organized_path) v.push('organized')
     if (image.enhanced_path) v.push('enhanced')
@@ -40,18 +47,23 @@
   const idx = $derived(image ? store.images.findIndex((i) => i.id === image.id) : -1)
   const canCompare = $derived(variants.length > 1 && variant !== 'source')
 
-  // Reload the preview whenever the focused photo or its files change.
+  // Reload the preview whenever the focused photo or its files change. The back
+  // does not change when its print is edited, so typing a date leaves it alone.
   let loadedKey = ''
+  let wasFlipped = false
   $effect(() => {
     const img = image
     void store.thumbVersion
     if (!img) return
-    const key = `${img.id}:${img.updated_at}:${store.thumbVersion}`
+    const shown = backId
+    const key = `${img.id}:${shown == null ? img.updated_at : `back ${shown}`}:${store.thumbVersion}`
     if (key === loadedKey) return
     const sameImage = loadedKey.startsWith(`${img.id}:`)
     loadedKey = key
-    if (!sameImage) {
-      variant = img.enhanced_path ? 'enhanced' : img.organized_path ? 'organized' : 'source'
+    const flips = (shown != null) !== wasFlipped
+    wasFlipped = shown != null
+    if (!sameImage || flips) {
+      variant = shown != null ? 'source' : bestVariant(img)
       comparing = false
       peeking = false
       split = 50
@@ -61,14 +73,16 @@
     } else if (!variants.includes(variant)) {
       variant = img.organized_path ? 'organized' : 'source'
     }
-    void load(img.id)
+    void load(img.id, shown ?? img.id)
   })
 
-  async function load(id: number) {
+  let loading = 0
+  async function load(id: number, shown: number) {
+    const mine = ++loading
     loadingImg = true
     try {
-      const [next, t] = await Promise.all([getVariant(id, variant), imageTimeline(id)])
-      if (store.focusedId !== id) return URL.revokeObjectURL(next)
+      const [next, t] = await Promise.all([getVariant(shown, shown === id ? variant : 'source'), imageTimeline(id)])
+      if (store.focusedId !== id || mine !== loading) return URL.revokeObjectURL(next)
       if (url) URL.revokeObjectURL(url)
       url = next
       snap = {
@@ -80,7 +94,7 @@
     } catch (e) {
       store.fail(e)
     } finally {
-      loadingImg = false
+      if (mine === loading) loadingImg = false
     }
   }
 
@@ -101,7 +115,7 @@
     if (!image || v === variant) return
     variant = v
     if (v === 'source') comparing = false
-    await load(image.id)
+    await load(image.id, image.id)
   }
 
   async function toggleCompare() {
@@ -183,14 +197,15 @@
     }
   })
 
-  // Leaving the large view ends a crop or split that was not applied.
+  // Leaving the large view ends a crop or split that was not applied, and shows prints from the front again.
   $effect(() => () => {
     store.cropping = false
     store.splitting = false
+    store.showBack = false
   })
 
   function history(redo: boolean) {
-    if (image) store.undoRedo(image.id, redo)
+    if (image && !flipped) store.undoRedo(image.id, redo)
   }
 
   $effect(() => {
@@ -289,22 +304,34 @@
           {scale === 1 ? 'Fit' : `${Math.round(scale * 100)}%`}
         </button>
         <div class="mx-1 h-4 w-px bg-line @max-xl:hidden"></div>
-        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={snap.pos <= 0 || !snap.back} onclick={() => history(false)}>
+        {#if image.back_id != null || store.showBack}
+          <button
+            class="btn-sm"
+            class:btn-sm-active={flipped}
+            aria-pressed={flipped}
+            title={flipped ? 'Back to the front (B)' : 'Flip to the back (B, or Alt+B while typing)'}
+            onclick={() => store.flip()}
+          >
+            <Icon name="flip" size={13} />Back
+          </button>
+          <div class="mx-1 h-4 w-px bg-line @max-xl:hidden"></div>
+        {/if}
+        <button class="icon-btn @max-xl:hidden" title="Undo last step (Ctrl+Z)" aria-label="Undo" disabled={flipped || snap.pos <= 0 || !snap.back} onclick={() => history(false)}>
           <Icon name="undo" size={15} />
         </button>
-        <button class="icon-btn @max-xl:hidden" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={snap.pos >= snap.max} onclick={() => history(true)}>
+        <button class="icon-btn @max-xl:hidden" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={flipped || snap.pos >= snap.max} onclick={() => history(true)}>
           <Icon name="redo" size={15} />
         </button>
-        <button class="icon-btn @max-xl:hidden" title="Rotate left ([)" aria-label="Rotate left" disabled={image.parts > 0} onclick={() => store.rotateTargets(false)}>
+        <button class="icon-btn @max-xl:hidden" title={flipped ? 'Turn the back left ([)' : 'Rotate left ([)'} aria-label="Rotate left" disabled={image.parts > 0} onclick={() => store.rotateTargets(false)}>
           <Icon name="rotateCcw" size={15} />
         </button>
-        <button class="icon-btn @max-xl:hidden" title="Rotate right (])" aria-label="Rotate right" disabled={image.parts > 0} onclick={() => store.rotateTargets(true)}>
+        <button class="icon-btn @max-xl:hidden" title={flipped ? 'Turn the back right (])' : 'Rotate right (])'} aria-label="Rotate right" disabled={image.parts > 0} onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
         </button>
-        <button class="icon-btn" title="Crop and straighten by hand (X)" aria-label="Crop by hand" disabled={store.busy || image.parts > 0} onclick={() => store.startCrop()}>
+        <button class="icon-btn" title="Crop and straighten by hand (X)" aria-label="Crop by hand" disabled={store.busy || image.parts > 0 || flipped} onclick={() => store.startCrop()}>
           <Icon name="crop" size={15} />
         </button>
-        <button class="icon-btn" title="Split a scan with several photos (S)" aria-label="Split into photos" disabled={store.busy || image.parts > 0} onclick={() => store.startSplit()}>
+        <button class="icon-btn" title="Split a scan with several photos (S)" aria-label="Split into photos" disabled={store.busy || image.parts > 0 || flipped} onclick={() => store.startSplit()}>
           <Icon name="split" size={15} />
         </button>
       </div>
@@ -382,7 +409,7 @@
     {:else if url}
       <img
         src={peeking && beforeUrl ? beforeUrl : url}
-        alt={image.title ?? image.filename}
+        alt={flipped ? `Back of ${image.title ?? image.filename}` : (image.title ?? image.filename)}
         draggable="false"
         class="absolute inset-4 h-[calc(100%-2rem)] w-[calc(100%-2rem)] object-contain select-none"
         style="transform: translate({tx}px, {ty}px) scale({scale}); transition: {panning ? 'none' : 'transform 120ms var(--ease-out)'};"
@@ -391,6 +418,10 @@
 
     {#if peeking}
       <span class="eyebrow pointer-events-none absolute top-3 left-3 rounded-[4px] px-2 py-1 text-ink" style="background: var(--bg-overlay);">Scan</span>
+    {:else if flipped}
+      <span class="eyebrow pointer-events-none absolute top-3 left-3 rounded-[4px] px-2 py-1 text-ink" style="background: var(--bg-overlay);">Back</span>
+    {:else if store.showBack && image}
+      <span class="eyebrow pointer-events-none absolute top-3 left-3 rounded-[4px] px-2 py-1 text-ink" style="background: var(--bg-overlay);">No back linked</span>
     {/if}
 
     {#if loadingImg}

@@ -34,6 +34,12 @@ export interface Image {
   parts: number
   /// Who is on the photo, in the order added.
   people: string[]
+  /// The print this scan is the back of. A back is only reached from its print.
+  back_of: number | null
+  /// The scan that is the back of this print.
+  back_id: number | null
+  /// Quarter turns clockwise a back is shown and filed turned by.
+  turn: number
 }
 
 export interface ImageFilters {

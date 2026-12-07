@@ -119,6 +119,26 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   Select several photos to add names to all of them or to take one off. Click a name to spell it differently
   on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
   more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
+- **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
+  back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
+  *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
+  round), or on one photo choose *This is the back of the previous photo*. For a stack scanned print, back,
+  print, back… select it all and choose *Pair every second scan as a back…*: it follows the order of the grid
+  (sort by file name for scans numbered as the scanner made them), names the first pair and asks first. No OCR:
+  the two are only linked. A back is not a photo of its own, so it leaves the grid, the inbox, *Needs a date*
+  and every count and is never restored; a print has at most one, and a scan that was split cannot have one or
+  be one. A small flip mark on the print's tile says it has a back. <kbd>B</kbd> opens the large view on the
+  back and flips between the two, <kbd>Alt</kbd>+<kbd>B</kbd> does it while you are typing in a field, so you
+  can read a date off the back and type it for the print without moving; the inspector keeps showing the print,
+  and <kbd>[</kbd> <kbd>]</kbd> turn the back while it is shown. *Unlink* (the message after linking, the
+  inspector, the right-click menu) makes it a photo of its own again, in the inbox. Removing a print asks what
+  becomes of its back: by default it goes back to the inbox, or it is removed with the print.
+- **The back in the archive:** a copy of the back is filed next to the print, in the same folder under the same
+  name with `_back` before the extension (`organized/1978/1978-06_SCAN_0412_17_back.jpg`), in the print's
+  format. It carries the print's date, so a library puts the two side by side, and where the scan came from;
+  the caption and the people stay on the print. It follows the print when its date, folder or format change,
+  goes with it when it is removed or started over, and is removed when you unlink. A JPEG scan that needs no
+  turning is copied as it is. The print's own file is never touched, and neither are your scans.
 - Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
   `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
 - Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` (`.tif` or `.png` if you
@@ -205,7 +225,8 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | <kbd>,</kbd> | The same people as the photo before this one (not in a text field, where it adds a name) |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
-| <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
+| <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
+| <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right (the back, while it is shown) |
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
