@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Photo Archiver — restore and organize scanned photos</title>
-<meta name="description" content="A free desktop app for Windows, macOS and Linux that crops, straightens and revives scanned old photos, then files clean copies into year and event folders. Everything runs on your computer.">
+<meta name="description" content="A free desktop app for Windows, macOS and Linux that crops, straightens and revives scanned old photos, cuts apart scans with several prints, then files clean copies into year and event folders. Everything runs on your computer.">
 <meta property="og:title" content="Photo Archiver">
 <meta property="og:description" content="Restore and organize scanned old photos. Crop, straighten, revive colour, clear dust — then file them by year. Runs locally.">
 <meta property="og:type" content="website">
@@ -96,6 +96,7 @@ h2 { font: 500 clamp(28px, 3.6vw, 40px)/1.12 var(--serif); letter-spacing: -.01e
 
 .split { display: grid; gap: 40px; align-items: center; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: 8px; }
 .split.flip > :first-child { order: 2; }
+.split.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
 .split img { border-radius: 10px; border: 1px solid var(--line); box-shadow: 0 18px 50px rgba(0, 0, 0, .45); }
 .split img.panel { width: 320px; justify-self: center; }
 ul.checks { list-style: none; padding: 0; margin: 20px 0 0; display: grid; gap: 10px; }
@@ -104,8 +105,20 @@ ul.checks li::before { content: ''; position: absolute; left: 2px; top: .5em; wi
 ul.checks b { color: var(--ink); font-weight: 600; }
 .tag { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .04em; padding: 1px 5px; border-radius: 3px; background: #1f2c3a; color: var(--blue); vertical-align: 1px; }
 
-.keys { display: grid; gap: 10px 28px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: 28px; }
-.keys div { display: flex; align-items: center; gap: 12px; font-size: 14px; color: var(--ink-dim); }
+.models { list-style: none; padding: 0; margin: 24px 0 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.models li { display: flex; justify-content: space-between; gap: 16px; padding: 11px 18px; font-size: 14px; color: var(--ink-dim); border-top: 1px solid var(--line); }
+.models li:first-child { border-top: 0; }
+.models li.total { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.models span { font: 13px var(--mono); color: var(--ink-faint); white-space: nowrap; }
+.models li.total span { color: var(--ink-dim); }
+
+.keys { display: grid; gap: 14px; align-items: start; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin-top: 28px; }
+.keys .grp { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+.keys h3 { margin: 0 0 10px; font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-faint); }
+.keys ul { list-style: none; margin: 0; padding: 0; }
+.keys li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 5px; font-size: 14px; color: var(--ink-dim); }
+.keys li span { display: flex; flex: none; gap: 4px; }
+code { font: .88em var(--mono); color: var(--ink); }
 kbd { font: 12px var(--mono); min-width: 26px; text-align: center; padding: 3px 7px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--line); box-shadow: inset 0 -1px 0 #4d473f; color: var(--ink); white-space: nowrap; }
 
 .dl { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: 32px; }
@@ -122,7 +135,7 @@ footer a { color: var(--ink-dim); }
 @media (max-width: 820px) {
   header.hero { padding-top: 56px; }
   section { padding-block: 52px; }
-  .split { grid-template-columns: 1fr; gap: 24px; }
+  .split, .split.even { grid-template-columns: 1fr; gap: 24px; }
   .split.flip > :first-child { order: 0; }
   nav a.link.hide { display: none; }
 }
@@ -135,6 +148,7 @@ footer a { color: var(--ink-dim); }
   <div class="wrap">
     <a class="logo" href="#top"><img src="assets/logo.svg" width="26" height="26" alt="">Photo Archiver</a>
     <a class="link hide" href="#restore">Restore</a>
+    <a class="link hide" href="#by-hand">By hand</a>
     <a class="link hide" href="#workflow">Workflow</a>
     <a class="link" href="https://github.com/OrellBuehler/photo-archiver">GitHub</a>
     <a class="btn small" href="#download">Download</a>
@@ -150,7 +164,7 @@ footer a { color: var(--ink-dim); }
     <a class="btn ghost" href="https://github.com/OrellBuehler/photo-archiver">View source</a>
   </div>
   <p class="note" id="version-note">Runs entirely on your computer. Your scans are never modified.</p>
-  <img class="shot" src="assets/grid.webp" width="2880" height="1800" alt="The Photo Archiver window: a sidebar of places, a grid of scanned photos and an inspector for date, title and folder.">
+  <img class="shot" src="assets/grid.webp" width="2880" height="1800" alt="The Photo Archiver window: a sidebar of places and years, a grid of scanned photos with dates such as c. 1975 and 1970s, and an inspector with the date, title, folder and history of the selected photo.">
 </header>
 
 <div class="rule"></div>
@@ -178,6 +192,7 @@ footer a { color: var(--ink-dim); }
   <div class="split" style="margin-top:64px">
     <div>
       <h2 style="font-size:28px">Ten steps, four recipes</h2>
+      <p class="sub">Recipes are bundles of steps: <b>Just file</b> copies photos into folders untouched, <b>Tidy</b> crops and straightens, <b>Restore</b> adds colour and dust, and <b>Everything</b> runs every step except colourizing. Or tick the steps yourself.</p>
       <ul class="checks">
         <li><b>Crop borders</b> — trims the scanner margin and turns a crooked print upright</li>
         <li><b>Straighten</b> — levels photos whose lines clearly lean</li>
@@ -188,7 +203,72 @@ footer a { color: var(--ink-dim); }
         <li><b>Colourize black-and-white</b> <span class="tag">AI</span> — adds guessed colours to black-and-white prints, only when you tick it; the colours are a plausible guess, not the real ones</li>
       </ul>
     </div>
-    <img class="panel" src="assets/restore.webp" width="640" height="1664" alt="The Restore panel with recipes and a checklist of steps" loading="lazy">
+    <img class="panel" src="assets/restore.webp" width="640" height="1664" alt="The Restore panel with the four recipes, the Restore recipe selected, and a checklist of steps" loading="lazy">
+  </div>
+
+  <div class="split flip" style="margin-top:64px">
+    <div>
+      <h2 style="font-size:28px">Colourize, if you want it</h2>
+      <ul class="checks">
+        <li><b>Opt-in.</b> You tick it by hand. It is not part of any recipe, not even Everything.</li>
+        <li><b>The colours are a guess.</b> The model proposes plausible colours, not the real ones. Only those colours are used, laid over the full-size scan, so sharpness and grain stay as they were.</li>
+        <li><b>Black-and-white and sepia prints only.</b> When you restore several photos at once, the ones already in colour are left alone. A single photo you pick yourself is always colourized.</li>
+        <li><b>About 255 MB</b> for the DeOldify model, downloaded once. The app asks before it fetches it.</li>
+      </ul>
+    </div>
+    <img class="panel" src="assets/restore-colourize.webp" width="640" height="1664" alt="The Restore panel with Colourize black-and-white ticked, a note that the colours are a guess, and a prompt to download one AI model of about 255 MB first" loading="lazy">
+  </div>
+
+  <div style="margin-top:64px">
+    <h2 style="font-size:28px">Six AI models, downloaded once</h2>
+    <p class="sub">The classic steps need none of them. A model downloads the first time a step needs it (Settings can fetch them all at once), then runs on your computer. They are the experimental part of the app.</p>
+    <ul class="models">
+      <li>Smart orient (ResNet-50)<span>~98 MB</span></li>
+      <li>Scan-line removal (LaMa)<span>~206 MB</span></li>
+      <li>Face detect (SCRFD)<span>~4 MB</span></li>
+      <li>Face restore (GFPGAN)<span>~333 MB</span></li>
+      <li>Colourize (DeOldify)<span>~255 MB</span></li>
+      <li>Enhance (Real-ESRGAN ×4)<span>~66 MB</span></li>
+      <li class="total">All six<span>about 1 GB</span></li>
+    </ul>
+  </div>
+</section>
+
+<div class="rule"></div>
+
+<section class="wrap" id="by-hand">
+  <div class="eyebrow">By hand</div>
+  <h2>When the automatic result is off</h2>
+  <p class="sub">The automatic crop sometimes cuts too much or too little, and a flatbed has room for more than one print. Both can be done by hand in the large view.</p>
+
+  <div class="split" style="margin-top:40px">
+    <div>
+      <h2 style="font-size:28px">Crop and straighten</h2>
+      <ul class="checks">
+        <li><b>Press <kbd>X</kbd></b> on a photo in the large view, or use the button in the Restore panel</li>
+        <li><b>Drag</b> the corners, the edges or the whole frame</li>
+        <li><b>Turn the photo</b> with the Straighten slider, or pick <b>Level a line</b> and draw along something that should be level or upright</li>
+        <li><b>Shapes:</b> free, the photo's own proportions, 3:2, 4:3, 1:1 or 5:7</li>
+        <li><kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, a double-click goes back to the whole photo</li>
+        <li><b>Recipes leave it alone.</b> A photo you cropped by hand is not cropped again, and undo takes the crop back</li>
+      </ul>
+    </div>
+    <img src="assets/crop.webp" width="1792" height="1664" alt="Crop mode in the large view: a tilted scan with a crop frame around the print, a Straighten slider set to 3.4 degrees, a Level a line button and a shape menu" loading="lazy">
+  </div>
+
+  <div class="split flip" style="margin-top:64px">
+    <div>
+      <h2 style="font-size:28px">Several photos on one scan</h2>
+      <ul class="checks">
+        <li><b>Scan them together.</b> Put two or more prints on the flatbed and press <kbd>S</kbd>; every print the app finds gets a numbered frame</li>
+        <li><b>Adjust the frames:</b> drag to move, use the handles to resize and the round knob to turn. Drag on the scan to add a photo, <kbd>Del</kbd> removes the selected frame, <kbd>Enter</kbd> splits</li>
+        <li><b>Each print becomes a photo of its own</b> to date, restore and file. It starts with the scan's date, title and folder</li>
+        <li><b>A batch option</b> in the Restore panel splits the clear cases and leaves the rest alone</li>
+        <li><b>A split can be undone.</b> The scan file is never touched</li>
+      </ul>
+      <p class="credit">Finding the prints is new and was tuned on sample scans. Where it misses, adjust the frames by hand; prints that touch with no gap between them cannot be told apart, so mark those yourself.</p>
+    </div>
+    <img src="assets/split.webp" width="1792" height="1664" alt="Split mode: a flatbed scan with four prints, each with a numbered frame, one of them selected, and a button to split into 4 photos" loading="lazy">
   </div>
 </section>
 
@@ -199,10 +279,32 @@ footer a { color: var(--ink-dim); }
   <h2>Inbox → date → restore → archive</h2>
   <p class="sub">The sidebar always shows what is left to do, and every photo carries a status you can trust: New, Filed, Restored or Failed.</p>
   <div class="steps">
-    <div class="step"><h3>Point at your scans</h3><p>Any folder or mounted drive. JPEG, PNG, TIFF, WebP, BMP, GIF and HEIC (iPhone) photos are picked up; years and months are read from the folder names.</p></div>
-    <div class="step"><h3>Date them fast</h3><p>Press <kbd>D</kbd>, type a year, <kbd>Enter</kbd> jumps to the next photo. <kbd>.</kbd> repeats the last date for a whole roll.</p></div>
+    <div class="step"><h3>Point at your scans</h3><p>Any folder or mounted drive. JPEG, PNG, TIFF, WebP, BMP, GIF and HEIC / HEIF (iPhone) photos are picked up; years and months are read from the folder names.</p></div>
+    <div class="step"><h3>Date them fast</h3><p>Press <kbd>D</kbd>, type a year, <kbd>Enter</kbd> jumps to the next photo. <kbd>.</kbd> repeats the last date for a whole roll. Unsure? Type <kbd>ca 1975</kbd> or <kbd>1970s</kbd>.</p></div>
     <div class="step"><h3>Restore in batches</h3><p>Several photos are processed at once. Stop any time; running the recipe again only does what is missing.</p></div>
     <div class="step"><h3>Get a tidy archive</h3><p>Clean copies in <code>folder/year/</code> — JPEG, or lossless TIFF or PNG if you prefer — with the date written to EXIF. Change a date later and the file moves along.</p></div>
+  </div>
+  <p class="credit">HEIC is read by a decoder built into the app, so there is nothing to install. It reads 8-bit photos, which is what iPhones write by default; a 10-bit file is reported as unreadable for that one photo.</p>
+
+  <div class="split even" style="margin-top:64px">
+    <div>
+      <h2 style="font-size:28px">Not sure of the year?</h2>
+      <ul class="checks">
+        <li><b>Type it roughly.</b> <kbd>ca 1975</kbd> (also c1975, ~1975, 1975?) means around 1975; <kbd>1970s</kbd> (also 197x) means the whole decade. The Exact / Circa / Decade switch next to the year field does the same without typing</li>
+        <li><b>It shows.</b> The grid reads <em>c. 1975</em> and <em>1970s</em>, a decade gets its own entry under Years, and neither counts as “Needs a date”</li>
+        <li><b>It is filed that way.</b> <code>1975/1975-ca_…</code> and <code>1970s/1970s_…</code>. Scan folders named <code>ca 1975</code> or <code>1970s</code> are read the same way</li>
+        <li><b>EXIF cannot say “around”,</b> so the date inside the file is 1 January of that year (of a decade's first year) and the description says circa 1975 or 1970s. Photo libraries still sort the photo</li>
+      </ul>
+    </div>
+    <div>
+      <h2 style="font-size:28px">Pick the archive format</h2>
+      <ul class="checks">
+        <li><b>JPEG</b> is the default: small files that every photo library reads, with a little loss each time a step saves the photo again</li>
+        <li><b>TIFF or PNG</b> lose nothing however many steps a photo goes through, but the files are several times bigger</li>
+        <li><b>Settings → Archive copies → File type.</b> It applies to photos filed from now on; a button there converts the photos already in the archive</li>
+        <li><b>The date and source path</b> stay in the file's metadata after every step, in all three formats</li>
+      </ul>
+    </div>
   </div>
 
   <div class="split flip" style="margin-top:64px">
@@ -211,6 +313,7 @@ footer a { color: var(--ink-dim); }
       <ul class="checks">
         <li><b>Before/after slider</b> between the scan and the result</li>
         <li><b>Hold <kbd>O</kbd></b> to peek at the untouched original</li>
+        <li><b>History list</b> for every photo: click any earlier state to go back to it, and the later steps can be brought back. Clear the history to free the disk space</li>
         <li><b>Undo and redo</b> every step of every photo</li>
         <li><b>Find duplicates</b> by how photos look, not by file name — rescans and slightly cropped copies are caught too</li>
       </ul>
@@ -224,16 +327,85 @@ footer a { color: var(--ink-dim); }
 <section class="wrap" id="keyboard">
   <div class="eyebrow">Keyboard first</div>
   <h2>Built for a long evening with a stack of scans</h2>
+  <p class="sub">Press <kbd>?</kbd> in the app to see this list.</p>
   <div class="keys">
-    <div><kbd>Enter</kbd> Open a photo large</div>
-    <div><kbd>D</kbd> Type its date</div>
-    <div><kbd>.</kbd> Same date as the last one</div>
-    <div><kbd>R</kbd> Restore</div>
-    <div><kbd>[</kbd> <kbd>]</kbd> Rotate left / right</div>
-    <div><kbd>C</kbd> Compare with the scan</div>
-    <div><kbd>Ctrl</kbd> <kbd>Z</kbd> Undo the last step</div>
-    <div><kbd>/</kbd> Search</div>
-    <div><kbd>?</kbd> All shortcuts</div>
+    <div class="grp">
+      <h3>Browse</h3>
+      <ul>
+        <li>Move between photos<span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></span></li>
+        <li>Open large view<span><kbd>Enter</kbd></span></li>
+        <li>Back to grid / clear selection<span><kbd>Esc</kbd></span></li>
+        <li>Everything you can do with a photo<span><kbd>Right-click</kbd></span></li>
+        <li>Search<span><kbd>/</kbd></span></li>
+        <li>Thumbnail size<span><kbd>Ctrl</kbd><kbd>scroll</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Select</h3>
+      <ul>
+        <li>Toggle photo<span><kbd>Space</kbd></span></li>
+        <li>Extend selection<span><kbd>Shift</kbd><kbd>←→↑↓</kbd></span></li>
+        <li>Select everything in view<span><kbd>Ctrl</kbd><kbd>A</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Date</h3>
+      <ul>
+        <li>Type the date<span><kbd>D</kbd></span></li>
+        <li>Save and go to the next photo<span><kbd>Enter</kbd></span></li>
+        <li>Same date as the last photo<span><kbd>.</kbd></span></li>
+        <li>Around a year (also c1975, ~1975, 1975?)<span><kbd>ca 1975</kbd></span></li>
+        <li>A whole decade (also 197x)<span><kbd>1970s</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Edit</h3>
+      <ul>
+        <li>Rotate left<span><kbd>[</kbd></span></li>
+        <li>Rotate right<span><kbd>]</kbd></span></li>
+        <li>Crop and straighten by hand<span><kbd>X</kbd></span></li>
+        <li>Split a scan with several photos<span><kbd>S</kbd></span></li>
+        <li>Remove from library<span><kbd>Del</kbd></span></li>
+        <li>Restore panel<span><kbd>R</kbd></span></li>
+        <li>Info panel<span><kbd>I</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Large view</h3>
+      <ul>
+        <li>Hold to see the untouched scan<span><kbd>O</kbd></span></li>
+        <li>Slide between scan and result<span><kbd>C</kbd></span></li>
+        <li>Zoom in / out / fit<span><kbd>+</kbd><kbd>−</kbd><kbd>0</kbd></span></li>
+        <li>Undo last step<span><kbd>Ctrl</kbd><kbd>Z</kbd></span></li>
+        <li>Redo<span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Z</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Crop by hand</h3>
+      <ul>
+        <li>Apply the crop<span><kbd>Enter</kbd></span></li>
+        <li>Cancel<span><kbd>Esc</kbd></span></li>
+        <li>Back to the whole photo<span><kbd>Double-click</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Split a scan</h3>
+      <ul>
+        <li>Split into the photos marked<span><kbd>Enter</kbd></span></li>
+        <li>Cancel<span><kbd>Esc</kbd></span></li>
+        <li>Remove the selected frame<span><kbd>Del</kbd></span></li>
+        <li>Mark one more photo<span><kbd>Drag</kbd></span></li>
+      </ul>
+    </div>
+    <div class="grp">
+      <h3>Window</h3>
+      <ul>
+        <li>Toggle sidebar<span><kbd>Ctrl</kbd><kbd>B</kbd></span></li>
+        <li>Toggle inspector<span><kbd>Ctrl</kbd><kbd>I</kbd></span></li>
+        <li>Settings<span><kbd>Ctrl</kbd><kbd>,</kbd></span></li>
+        <li>This list<span><kbd>?</kbd></span></li>
+      </ul>
+    </div>
   </div>
 </section>
 
@@ -242,13 +414,14 @@ footer a { color: var(--ink-dim); }
 <section class="wrap" id="download">
   <div class="eyebrow">Download</div>
   <h2>Get Photo Archiver</h2>
-  <p class="sub">Free for personal and other noncommercial use. No account, no telemetry, nothing uploaded — the only network access is the optional one-time download of the AI models.</p>
+  <p class="sub">Free for personal and other noncommercial use. No account, no telemetry, nothing uploaded — the only network access is the one-time download of the AI models, when a step needs one, and the check for a new version on GitHub.</p>
   <div class="dl">
     <div class="os"><h3>Windows</h3><p>Windows 10 or 11, 64-bit</p><div class="files" data-os="windows"><a class="btn small" href="https://github.com/OrellBuehler/photo-archiver/releases/latest">Latest release</a></div></div>
     <div class="os"><h3>macOS</h3><p>Apple Silicon</p><div class="files" data-os="macos"><a class="btn small" href="https://github.com/OrellBuehler/photo-archiver/releases/latest">Latest release</a></div></div>
     <div class="os"><h3>Linux</h3><p>AppImage, .deb or .rpm, x86-64</p><div class="files" data-os="linux"><a class="btn small" href="https://github.com/OrellBuehler/photo-archiver/releases/latest">Latest release</a></div></div>
   </div>
-  <p class="credit">The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper ask for confirmation on first start.</p>
+  <p class="credit"><b>Updates itself.</b> From 0.6.0 on, the app checks GitHub releases when it starts and every six hours after that, and installs a new version when you press Install update in Settings. Versions up to 0.5.0 have no updater: install 0.6.0 or newer by hand once, and it takes it from there.</p>
+  <p class="credit">The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper ask for confirmation on first start. Each one carries a build provenance attestation: <code>gh attestation verify &lt;file&gt; -R OrellBuehler/photo-archiver</code>.</p>
   <pre>git clone https://github.com/OrellBuehler/photo-archiver
 cd photo-archiver
 bun install
@@ -258,7 +431,7 @@ bun run tauri build</pre>
 <footer>
   <div class="wrap">
     <span>© Orell Bühler · <a href="https://github.com/OrellBuehler/photo-archiver/blob/main/LICENSE.md">PolyForm Noncommercial 1.0.0</a></span>
-    <span>Sample photographs: public domain, via <a href="https://commons.wikimedia.org/">Wikimedia Commons</a> (Library of Congress, NASA)</span>
+    <span>Sample photographs: public domain, via <a href="https://commons.wikimedia.org/">Wikimedia Commons</a> (Library of Congress, NASA, National Archives and others). Titles and dates in the screenshots are made up.</span>
   </div>
 </footer>
 
