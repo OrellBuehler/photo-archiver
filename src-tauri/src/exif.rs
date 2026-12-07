@@ -44,7 +44,7 @@ fn escape_xml(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {}
             c => out.push(c),
         }
     }
@@ -953,7 +953,8 @@ mod tests {
 
     #[test]
     fn xmp_text_is_escaped() {
-        let packet = String::from_utf8(xmp_packet("a & b < c > \"d\" 'e'\u{0}\u{7}\tf")).unwrap();
+        let packet =
+            String::from_utf8(xmp_packet("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf")).unwrap();
         assert!(
             packet.contains(">a &amp; b &lt; c &gt; \"d\" 'e'\tf</rdf:li>"),
             "{packet}"
