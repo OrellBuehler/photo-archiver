@@ -17,6 +17,8 @@ pub struct ImageRecord {
     /// `exact`, `circa` or `decade`; see `dates::Precision`.
     pub date_precision: String,
     pub title: Option<String>,
+    /// What the photo shows; written to the archive copy's metadata.
+    pub caption: Option<String>,
     pub status: String,
     pub organized_path: Option<String>,
     pub enhanced_path: Option<String>,

@@ -19,6 +19,8 @@ struct ScannedFile {
     height: Option<i64>,
     date: PhotoDate,
     title: Option<String>,
+    /// What the scan's own EXIF description says, when it reads like a caption.
+    caption: Option<String>,
 }
 
 /// Image extensions we ingest. The `image` crate decodes all of these by
@@ -133,6 +135,7 @@ fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<Scanned
                 .captures(&filename)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string());
+            let caption = crate::exif::read_caption(&path);
             let (width, height) = match crate::imaging::dimensions(&path) {
                 Ok((w, h)) => (Some(w as i64), Some(h as i64)),
                 Err(_) => (None, None),
@@ -147,6 +150,7 @@ fn collect_files(source_dir: &Path, known: &HashMap<String, i64>) -> Vec<Scanned
                 height,
                 date,
                 title,
+                caption,
             }
         })
         .collect()
@@ -173,8 +177,8 @@ pub async fn scan_source(pool: &SqlitePool, source_dir: PathBuf) -> Result<usize
         sqlx::query(
             r#"
             INSERT INTO images
-              (source_path, filename, scan_id, file_size, width, height, year, month, date_precision, title, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
+              (source_path, filename, scan_id, file_size, width, height, year, month, date_precision, title, caption, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
             ON CONFLICT(source_path) DO UPDATE SET
               filename = excluded.filename,
               file_size = excluded.file_size,
@@ -193,6 +197,7 @@ pub async fn scan_source(pool: &SqlitePool, source_dir: PathBuf) -> Result<usize
         .bind(f.date.month)
         .bind(f.date.precision.as_str())
         .bind(&f.title)
+        .bind(&f.caption)
         .execute(&mut *tx)
         .await?;
     }
@@ -266,6 +271,85 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!((again.width, again.year), (Some(200), Some(1980)));
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_description_somebody_wrote_in_a_scan_is_offered_as_its_caption() {
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+
+        let root = std::env::temp_dir().join(format!("pa_scan_caption_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("scans");
+        std::fs::create_dir_all(&source).unwrap();
+        let save = |name: &str, description: Option<&str>| {
+            let path = source.join(name);
+            crate::imaging::save_rgb(&RgbImage::from_pixel(60, 40, Rgb([90, 120, 150])), &path)
+                .unwrap();
+            if let Some(text) = description {
+                let mut md = Metadata::new();
+                md.set_tag(ExifTag::ImageDescription(text.to_string()));
+                md.write_to_file(&path).unwrap();
+            }
+        };
+        save("written.jpg", Some("Oma Rosa in Thun"));
+        save("scanner.jpg", Some("OLYMPUS DIGITAL CAMERA"));
+        save("plain.jpg", None);
+
+        tauri::async_runtime::block_on(async {
+            let pool = crate::db::init_pool(&root).await.unwrap();
+            assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 3);
+            let caption_of = |name: &'static str| {
+                let pool = &pool;
+                async move {
+                    let (caption,): (Option<String>,) =
+                        sqlx::query_as("SELECT caption FROM images WHERE source_path = ?")
+                            .bind(name)
+                            .fetch_one(pool)
+                            .await
+                            .unwrap();
+                    caption
+                }
+            };
+            assert_eq!(
+                caption_of("written.jpg").await.as_deref(),
+                Some("Oma Rosa in Thun")
+            );
+            assert_eq!(caption_of("scanner.jpg").await, None);
+            assert_eq!(caption_of("plain.jpg").await, None);
+
+            // A caption typed in, or taken away, stays when the scan is read again.
+            sqlx::query("UPDATE images SET caption = 'Am See' WHERE source_path = 'written.jpg'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE images SET caption = NULL WHERE source_path = 'plain.jpg'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let size_of = |name: &'static str| {
+                let pool = &pool;
+                async move {
+                    let (size,): (i64,) =
+                        sqlx::query_as("SELECT file_size FROM images WHERE source_path = ?")
+                            .bind(name)
+                            .fetch_one(pool)
+                            .await
+                            .unwrap();
+                    size
+                }
+            };
+            let before = size_of("written.jpg").await;
+            save("written.jpg", Some("Ein anderer Text, länger als vorher"));
+            save("plain.jpg", Some("Jetzt mit Beschreibung"));
+            // Both are read again, and neither is a new photo.
+            assert_eq!(scan_source(&pool, source.clone()).await.unwrap(), 0);
+            assert_ne!(size_of("written.jpg").await, before);
+            assert_eq!(caption_of("written.jpg").await.as_deref(), Some("Am See"));
+            assert_eq!(caption_of("plain.jpg").await, None);
             pool.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

@@ -48,12 +48,14 @@ pub fn rel_path(
 /// A JPEG scan filed as JPEG is copied as it is. Anything else is decoded, turned
 /// the way its EXIF says and written in `format`, so the file is always what its
 /// extension says rather than foreign bytes under a misleading name.
+#[allow(clippy::too_many_arguments)]
 pub fn organize(
     source_abs: &Path,
     source_rel: &str,
     output_dir: &Path,
     album: Option<&str>,
     date: PhotoDate,
+    caption: Option<&str>,
     base_name: &str,
     format: ArchiveFormat,
 ) -> Result<String> {
@@ -85,7 +87,7 @@ pub fn organize(
         }
     }
 
-    exif::write_provenance(&dest, source_rel, date);
+    exif::write_provenance(&dest, source_rel, date, caption);
     Ok(rel)
 }
 
@@ -290,6 +292,7 @@ mod tests {
             &out,
             None,
             june,
+            None,
             "a_1",
             ArchiveFormat::Jpeg,
         )
@@ -302,8 +305,17 @@ mod tests {
         );
 
         for (format, ext) in [(ArchiveFormat::Tiff, "tif"), (ArchiveFormat::Png, "png")] {
-            let rel =
-                organize(&scan, "1978/SCAN_0001.jpg", &out, None, june, "a_1", format).unwrap();
+            let rel = organize(
+                &scan,
+                "1978/SCAN_0001.jpg",
+                &out,
+                None,
+                june,
+                None,
+                "a_1",
+                format,
+            )
+            .unwrap();
             assert_eq!(rel, format!("organized/1978/1978-06_a_1.{ext}"));
             let filed = out.join(&rel);
             assert_eq!(ArchiveFormat::of(&filed), format);
