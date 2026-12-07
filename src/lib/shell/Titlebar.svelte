@@ -53,7 +53,7 @@
         <input
           id="global-search"
           class="input h-7 rounded-full bg-base pr-12 pl-8"
-          placeholder="Search filename, title, scan id…"
+          placeholder="Search filename, title, caption, scan id…"
           value={store.filters.search ?? ''}
           oninput={(e) => store.setSearch(e.currentTarget.value)}
           onkeydown={(e) => {

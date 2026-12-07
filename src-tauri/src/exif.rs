@@ -20,56 +20,320 @@ pub fn read_orientation(path: &Path) -> Option<u16> {
     field.value.get_uint(0).map(|v| v as u16)
 }
 
+const DOCUMENT_NAME: u16 = 0x010d;
+const XP_COMMENT: u16 = 0x9c9c;
+const XP_SUBJECT: u16 = 0x9c9f;
+const XMP_TIFF_TAG: u16 = 0x02bc;
+const XMP_JPEG_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const XMP_PNG_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+/// Tells the XMP packets this app wrote from those another program did: only
+/// its own are ever replaced or removed.
+const XMP_OWNER: &str = "x:xmptk=\"Photo Archiver\"";
+
+fn is_ours(packet: &[u8]) -> bool {
+    packet
+        .windows(XMP_OWNER.len())
+        .any(|w| w == XMP_OWNER.as_bytes())
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An XMP packet that holds the caption as `dc:description`, the property
+/// photo libraries read as a photo's description.
+fn xmp_packet(caption: &str) -> Vec<u8> {
+    let text = escape_xml(caption);
+    format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\" {XMP_OWNER}>\n\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+         <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{text}</rdf:li></rdf:Alt></dc:description>\n\
+         </rdf:Description>\n\
+         </rdf:RDF>\n\
+         </x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>"
+    )
+    .into_bytes()
+}
+
+/// Text as the Windows tags (XPComment, XPSubject) hold it: UTF-16, little endian.
+fn utf16le(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// Put the entries of IFD0 in ascending order of tag, as TIFF asks of them and
+/// readers that search the table need. little_exif adds the pointer to the Exif
+/// IFD last, which leaves it behind the Windows tags. `tiff` starts at the TIFF
+/// header; the entries only move, so the offsets they hold stay right. Returns
+/// whether anything moved.
+fn sort_ifd0(tiff: &mut [u8]) -> bool {
+    let little = match tiff.get(..4) {
+        Some([b'I', b'I', 42, 0]) => true,
+        Some([b'M', b'M', 0, 42]) => false,
+        _ => return false,
+    };
+    let read16 = |b: &[u8]| {
+        let b = [b[0], b[1]];
+        if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let Some(offset) = tiff.get(4..8).map(|b| {
+        let b = [b[0], b[1], b[2], b[3]];
+        (if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }) as usize
+    }) else {
+        return false;
+    };
+    let Some(count) = tiff.get(offset..offset + 2).map(read16) else {
+        return false;
+    };
+    let Some(table) = tiff.get_mut(offset + 2..offset + 2 + count as usize * 12) else {
+        return false;
+    };
+    let before: Vec<&[u8]> = table.chunks_exact(12).collect();
+    let mut rows = before.clone();
+    rows.sort_by_key(|row| read16(row));
+    if rows == before {
+        return false;
+    }
+    let sorted: Vec<u8> = rows.concat();
+    table.copy_from_slice(&sorted);
+    true
+}
+
+/// Finish a TIFF file little_exif wrote: its metadata `len` bytes long. little_exif
+/// does not shorten a file whose metadata got smaller, so the end of the old one
+/// (with a caption that was cleared) is cut off. The IFD0 is put in order, see
+/// `sort_ifd0`.
+fn finish_tiff(path: &Path, len: usize) -> Result<()> {
+    let mut tiff = std::fs::read(path)?;
+    let cut = tiff.len() > len;
+    tiff.truncate(len);
+    if sort_ifd0(&mut tiff) || cut {
+        std::fs::write(path, tiff)?;
+    }
+    Ok(())
+}
+
+struct JpegHead {
+    /// The TIFF block of the Exif segment.
+    exif: Option<std::ops::Range<usize>>,
+    /// Where an XMP segment goes: after the JFIF and Exif segments.
+    insert_at: usize,
+    /// The XMP segments this app wrote.
+    ours: Vec<std::ops::Range<usize>>,
+    /// Whether another program's XMP segment is there.
+    foreign: bool,
+}
+
+fn scan_jpeg(jpg: &[u8]) -> Result<JpegHead> {
+    ensure!(jpg.starts_with(&[0xff, 0xd8]), "not a JPEG");
+    let mut head = JpegHead {
+        exif: None,
+        insert_at: 2,
+        ours: Vec::new(),
+        foreign: false,
+    };
+    let (mut at, mut leading) = (2, true);
+    while at + 4 <= jpg.len() && jpg[at] == 0xff {
+        let marker = jpg[at + 1];
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        let end = at + 2 + u16::from_be_bytes([jpg[at + 2], jpg[at + 3]]) as usize;
+        ensure!(end >= at + 4 && end <= jpg.len(), "damaged JPEG");
+        let data = &jpg[at + 4..end];
+        if marker == 0xe1 && data.starts_with(XMP_JPEG_HEADER) {
+            if is_ours(data) {
+                head.ours.push(at..end);
+            } else {
+                head.foreign = true;
+            }
+        } else {
+            let exif = marker == 0xe1 && data.starts_with(b"Exif\0\0");
+            if exif && head.exif.is_none() {
+                head.exif = Some(at + 10..end);
+            }
+            if leading && (marker == 0xe0 || exif) {
+                head.insert_at = end;
+            } else {
+                leading = false;
+            }
+        }
+        at = end;
+    }
+    Ok(head)
+}
+
+/// Write `md` into the JPEG, and `packet` as its XMP segment, or with `None` take
+/// this app's XMP out. XMP written by another program is left as it is, and then
+/// not added to. The entries of the Exif segment are put in order on the way.
+/// The file is written whole: little_exif's own write does not shorten a file
+/// whose metadata got smaller and leaves the end of the old one behind.
+fn write_jpeg(
+    path: &Path,
+    md: &little_exif::metadata::Metadata,
+    packet: Option<&[u8]>,
+) -> Result<()> {
+    let mut jpg = std::fs::read(path)?;
+    md.write_to_vec(&mut jpg, little_exif::filetype::FileExtension::JPEG)?;
+    let head = scan_jpeg(&jpg)?;
+    if let Some(r) = head.exif.clone() {
+        sort_ifd0(&mut jpg[r]);
+    }
+    for r in head.ours.iter().rev() {
+        jpg.drain(r.clone());
+    }
+    if let (Some(packet), false) = (packet, head.foreign) {
+        let len = XMP_JPEG_HEADER.len() + packet.len() + 2;
+        ensure!(len <= 0xffff, "caption too long for an XMP segment");
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend_from_slice(&(len as u16).to_be_bytes());
+        segment.extend_from_slice(XMP_JPEG_HEADER);
+        segment.extend_from_slice(packet);
+        let at = scan_jpeg(&jpg)?.insert_at;
+        jpg.splice(at..at, segment);
+    }
+    std::fs::write(path, jpg)?;
+    Ok(())
+}
+
 /// Replace the EXIF of a PNG with `exif`, in a standard `eXIf` chunk after the
-/// header. little_exif writes PNG EXIF as an ImageMagick-style text chunk, which
-/// most readers do not look at.
-fn write_png_exif(path: &Path, exif: &[u8]) -> Result<()> {
+/// header, and its XMP with `xmp` the same way (see `write_jpeg`).
+/// little_exif writes PNG EXIF as an ImageMagick-style text chunk, which most
+/// readers do not look at.
+fn write_png_meta(path: &Path, exif: &[u8], xmp: Option<&[u8]>) -> Result<()> {
     let png = std::fs::read(path)?;
     ensure!(png.len() >= 8, "not a PNG");
-    let mut out = Vec::with_capacity(png.len() + exif.len() + 12);
-    out.extend_from_slice(&png[..8]);
+    let mut chunks = Vec::new();
     let mut at = 8;
     while at + 12 <= png.len() {
         let len = u32::from_be_bytes(png[at..at + 4].try_into()?) as usize;
         let end = at + 12 + len;
         ensure!(end <= png.len(), "truncated PNG");
+        chunks.push((at, end));
+        at = end;
+    }
+    // Some(true): an XMP chunk of this app's; Some(false): of another program's.
+    let xmp_owner = |at: usize, end: usize| {
+        let data = &png[at + 8..end - 4];
+        (&png[at + 4..at + 8] == b"iTXt" && data.starts_with(XMP_PNG_KEYWORD))
+            .then(|| is_ours(data))
+    };
+    let foreign = chunks
+        .iter()
+        .any(|&(at, end)| xmp_owner(at, end) == Some(false));
+    let mut out = Vec::with_capacity(png.len() + exif.len() + 12);
+    out.extend_from_slice(&png[..8]);
+    for (at, end) in chunks {
         let kind = &png[at + 4..at + 8];
         let old_exif = kind == b"eXIf"
             || (kind == b"zTXt" && png[at + 8..end].starts_with(b"Raw profile type exif\0"));
-        if !old_exif {
+        if !old_exif && xmp_owner(at, end) != Some(true) {
             out.extend_from_slice(&png[at..end]);
         }
         if kind == b"IHDR" {
-            out.extend_from_slice(&(exif.len() as u32).to_be_bytes());
-            let mut chunk = b"eXIf".to_vec();
-            chunk.extend_from_slice(exif);
-            out.extend_from_slice(&chunk);
-            out.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+            push_png_chunk(&mut out, b"eXIf", exif);
+            if let (Some(packet), false) = (xmp, foreign) {
+                let mut data = XMP_PNG_KEYWORD.to_vec();
+                // Not compressed, no language, no translated keyword.
+                data.extend_from_slice(&[0, 0, 0, 0]);
+                data.extend_from_slice(packet);
+                push_png_chunk(&mut out, b"iTXt", &data);
+            }
         }
-        at = end;
     }
     std::fs::write(path, out)?;
     Ok(())
 }
 
-/// Best-effort: write provenance (source path) and a synthetic capture date
-/// while preserving any EXIF already present on the file.
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut chunk = kind.to_vec();
+    chunk.extend_from_slice(data);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+}
+
+/// Best-effort: write provenance (source path), a synthetic capture date and the
+/// caption while preserving any EXIF already present on the file.
 ///
 /// EXIF cannot say "around 1975", so a circa date is written as January of that
 /// year and a decade as January of its first year, which keeps photo libraries
-/// sorting it right. The description then says what the date really is.
-pub fn write_provenance(path: &Path, source: &str, date: PhotoDate) {
+/// sorting it right. The provenance note then says what the date really is.
+///
+/// Photo libraries show `ImageDescription` as the photo's description, so with a
+/// caption that holds the caption alone, and the note moves to `DocumentName`
+/// (the document an image was scanned from), which no library shows as a
+/// description. Without a caption `ImageDescription` holds the note, as it always
+/// did. The caption is also written where readers that do not look at
+/// `ImageDescription` do: in XMP as `dc:description` (UTF-8, in every format)
+/// and in the UTF-16 Windows tags `XPComment` and `XPSubject`, since Windows reads
+/// `ImageDescription` as ANSI text.
+pub fn write_provenance(path: &Path, source: &str, date: PhotoDate, caption: Option<&str>) {
     use little_exif::exif_tag::ExifTag;
+    use little_exif::ifd::ExifTagGroup;
     use little_exif::metadata::Metadata;
 
+    let format = ArchiveFormat::of(path);
     // Start from the file's existing metadata so we don't discard tags the
     // scanner or a previous run wrote; fall back to empty if it has none.
     let mut md = Metadata::new_from_path(path).unwrap_or_else(|_| Metadata::new());
-    let description = match date.note() {
+    let note = match date.note() {
         Some(note) => format!("Source: {source}; date: {note}"),
         None => format!("Source: {source}"),
     };
-    md.set_tag(ExifTag::ImageDescription(description));
+    let caption = caption.map(str::trim).filter(|c| !c.is_empty());
+    let group = ExifTagGroup::GENERIC;
+    let unknown_bytes = |tag| ExifTag::UnknownINT8U(Vec::new(), tag, group);
+    // The Windows tags are only taken out of a file this app wrote before.
+    let ours = md
+        .get_tag(&ExifTag::Software(String::new()))
+        .next()
+        .is_some_and(|t| {
+            t.value_as_u8_vec(&md.get_endian())
+                .starts_with(b"Photo Archiver")
+        });
+    md.set_tag(ExifTag::UnknownSTRING(note.clone(), DOCUMENT_NAME, group));
+    let xmp = caption.map(xmp_packet);
+    match caption {
+        Some(caption) => {
+            md.set_tag(ExifTag::ImageDescription(caption.to_string()));
+            for tag in [XP_COMMENT, XP_SUBJECT] {
+                md.set_tag(ExifTag::UnknownINT8U(utf16le(caption), tag, group));
+            }
+        }
+        None => {
+            md.set_tag(ExifTag::ImageDescription(note));
+            if ours {
+                for tag in [XP_COMMENT, XP_SUBJECT] {
+                    md.remove_tag(unknown_bytes(tag));
+                }
+            }
+        }
+    }
     md.set_tag(ExifTag::Software("Photo Archiver".to_string()));
     if let Some(y) = date.year {
         let m = date.month.unwrap_or(1);
@@ -77,13 +341,127 @@ pub fn write_provenance(path: &Path, source: &str, date: PhotoDate) {
             "{y:04}:{m:02}:01 00:00:00"
         )));
     }
-    if ArchiveFormat::of(path) == ArchiveFormat::Png {
-        let _ = md
-            .encode()
-            .map_err(Into::into)
-            .and_then(|e| write_png_exif(path, &e));
-    } else {
-        let _ = md.write_to_file(path);
+    if format == ArchiveFormat::Tiff {
+        let endian = md.get_endian();
+        let theirs = md
+            .get_tag_by_hex(XMP_TIFF_TAG, Some(group))
+            .next()
+            .map(|t| t.value_as_u8_vec(&endian));
+        match (&xmp, theirs) {
+            (_, Some(old)) if !is_ours(&old) => {}
+            (Some(packet), _) => {
+                md.set_tag(ExifTag::UnknownINT8U(packet.clone(), XMP_TIFF_TAG, group))
+            }
+            (None, _) => {
+                md.remove_tag(unknown_bytes(XMP_TIFF_TAG));
+            }
+        }
+    }
+    match format {
+        ArchiveFormat::Png => {
+            let _ = md.encode().map_err(Into::into).and_then(|mut e| {
+                sort_ifd0(&mut e);
+                write_png_meta(path, &e, xmp.as_deref())
+            });
+        }
+        ArchiveFormat::Jpeg => {
+            let _ = write_jpeg(path, &md, xmp.as_deref());
+        }
+        ArchiveFormat::Tiff => {
+            if md.write_to_file(path).is_ok() {
+                let _ = md
+                    .encode()
+                    .map_err(Into::into)
+                    .and_then(|whole| finish_tiff(path, whole.len()));
+            }
+        }
+    }
+}
+
+/// Words a scanner or editor leaves in a description that nobody wrote.
+const NOT_A_CAPTION: &[&str] = &[
+    "scan",
+    "camera",
+    "digital",
+    "epson",
+    "canon",
+    "nikon",
+    "olympus",
+    "sony",
+    "kodak",
+    "fuji",
+    "hewlett",
+    "packard",
+    "lexmark",
+    "brother",
+    "xerox",
+    "ricoh",
+    "konica",
+    "minolta",
+    "pentax",
+    "casio",
+    "panasonic",
+    "samsung",
+    "apple",
+    "iphone",
+    "microsoft",
+    "adobe",
+    "photoshop",
+    "gimp",
+    "vuescan",
+    "silverfast",
+    "irfanview",
+    "created",
+    "generated",
+    "untitled",
+    "unknown",
+    "copyright",
+    "image",
+    "picture",
+    ".jpg",
+    ".jpeg",
+    ".tif",
+];
+
+/// What a scan's `ImageDescription` says if it reads like something a person
+/// wrote: at least two words, not a scanner's or program's name, a file name or
+/// padding, and not what this app wrote itself. Being sure matters more than
+/// finding every one.
+fn real_description(raw: &[u8]) -> Option<String> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text.to_string(),
+        Err(_) => raw.iter().map(|&b| b as char).collect(),
+    };
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    let reads_like_text = text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && text.split_whitespace().count() >= 2
+        && !lower.starts_with("source:")
+        && !NOT_A_CAPTION.iter().any(|w| lower.contains(w));
+    reads_like_text.then(|| text.to_string())
+}
+
+/// The caption a JPEG scan already carries in its EXIF, if there is one. Only
+/// JPEGs are read: the file is not loaded whole.
+pub fn read_caption(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if !(ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")) {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let exif = ::exif::Reader::new()
+        .read_from_container(&mut reader)
+        .ok()?;
+    match &exif
+        .get_field(::exif::Tag::ImageDescription, ::exif::In::PRIMARY)?
+        .value
+    {
+        ::exif::Value::Ascii(v) => real_description(v.first()?),
+        _ => None,
     }
 }
 
@@ -130,13 +508,19 @@ mod tests {
             &path,
             "a/1.jpg",
             date(Some(1978), Some(6), Precision::Exact),
+            None,
         );
         assert_eq!(
             read(),
             (stamp("1978:06:01 00:00:00"), stamp("Source: a/1.jpg"))
         );
 
-        write_provenance(&path, "a/1.jpg", date(Some(1975), None, Precision::Circa));
+        write_provenance(
+            &path,
+            "a/1.jpg",
+            date(Some(1975), None, Precision::Circa),
+            None,
+        );
         assert_eq!(
             read(),
             (
@@ -145,7 +529,12 @@ mod tests {
             )
         );
 
-        write_provenance(&path, "a/1.jpg", date(Some(1975), None, Precision::Decade));
+        write_provenance(
+            &path,
+            "a/1.jpg",
+            date(Some(1975), None, Precision::Decade),
+            None,
+        );
         assert_eq!(
             read(),
             (
@@ -155,7 +544,12 @@ mod tests {
         );
 
         // Back to an exact year: the note about the rough date goes with it.
-        write_provenance(&path, "a/1.jpg", date(Some(1975), None, Precision::Exact));
+        write_provenance(
+            &path,
+            "a/1.jpg",
+            date(Some(1975), None, Precision::Exact),
+            None,
+        );
         assert_eq!(
             read(),
             (stamp("1975:01:01 00:00:00"), stamp("Source: a/1.jpg"))
@@ -189,6 +583,7 @@ mod tests {
                 &path,
                 "1978/a.jpg",
                 PhotoDate::new(Some(1978), Some(6), Precision::Exact),
+                None,
             );
             assert_eq!(
                 text(&path, ::exif::Tag::DateTimeOriginal),
@@ -207,6 +602,7 @@ mod tests {
                 &path,
                 "1978/a.jpg",
                 PhotoDate::new(Some(1975), None, Precision::Circa),
+                None,
             );
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
@@ -220,6 +616,414 @@ mod tests {
             );
             assert_eq!(ArchiveFormat::of(&path), format);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const CAPTION: &str =
+        "Oma Rosa & Tante Heidi vor dem Haus in Thun <Konfirmation>\nZweite Zeile: ä ö ü é";
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pa_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn photo() -> RgbImage {
+        RgbImage::from_fn(70, 50, |x, y| {
+            Rgb([(x * 3 + y) as u8, ((x ^ y) * 4) as u8, (x * y % 251) as u8])
+        })
+    }
+
+    /// A file in `format` with a tag from the scanner, as filed before any caption.
+    fn filed(dir: &Path, format: ArchiveFormat) -> std::path::PathBuf {
+        let path = dir.join(format!("a.{}", format.ext()));
+        crate::imaging::save_rgb(&photo(), &path).unwrap();
+        let mut md = Metadata::new_from_path(&path).unwrap_or_else(|_| Metadata::new());
+        md.set_tag(ExifTag::Make("Epson".to_string()));
+        md.write_to_file(&path).unwrap();
+        path
+    }
+
+    const ALL: [ArchiveFormat; 3] = [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png];
+
+    fn circa() -> PhotoDate {
+        PhotoDate::new(Some(1975), None, Precision::Circa)
+    }
+
+    /// The raw value of an EXIF tag, read with the reader of the other tests.
+    fn raw(path: &Path, tag: u16) -> Option<Vec<u8>> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .unwrap();
+        let field = exif.get_field(::exif::Tag(::exif::Context::Tiff, tag), ::exif::In::PRIMARY)?;
+        match &field.value {
+            ::exif::Value::Byte(v) => Some(v.clone()),
+            ::exif::Value::Ascii(v) => Some(v[0].clone()),
+            _ => None,
+        }
+    }
+
+    fn windows_text(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    /// The XMP packet in a file, found without the code that writes it.
+    fn xmp_of(path: &Path) -> Vec<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let find = |from: usize, needle: &[u8]| {
+            bytes[from..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .map(|p| p + from)
+        };
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(start) = find(from, b"<?xpacket begin") {
+            let end = find(start, b"<?xpacket end=\"w\"?>").unwrap() + 19;
+            found.push(String::from_utf8(bytes[start..end].to_vec()).unwrap());
+            from = end;
+        }
+        found
+    }
+
+    /// Where the compressed pixels of a file start and end: what must not change.
+    fn pixel_bytes(path: &Path) -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        match ArchiveFormat::of(path) {
+            ArchiveFormat::Jpeg => {
+                let sos = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+                bytes[sos..].to_vec()
+            }
+            ArchiveFormat::Png => {
+                let mut out = Vec::new();
+                let mut at = 8;
+                while at + 12 <= bytes.len() {
+                    let end = at
+                        + 12
+                        + u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                    if &bytes[at + 4..at + 8] == b"IDAT" {
+                        out.extend_from_slice(&bytes[at..end]);
+                    }
+                    at = end;
+                }
+                out
+            }
+            ArchiveFormat::Tiff => crate::imaging::open_rgb(path).unwrap().into_raw(),
+        }
+    }
+
+    #[test]
+    fn a_caption_is_the_description_and_the_note_moves_aside() {
+        let dir = scratch("exif_caption");
+        let stamp = |s: &str| Some(s.to_string());
+        for format in ALL {
+            let path = filed(&dir, format);
+            let before = crate::imaging::open_rgb(&path).unwrap();
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+
+            // What libraries show as the description is the caption, line break and umlauts included.
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp(CAPTION),
+                "{format:?}"
+            );
+            // Where the source and the rough date went.
+            assert_eq!(
+                raw(&path, DOCUMENT_NAME),
+                Some(b"Source: 1978/a.jpg; date: circa 1975".to_vec()),
+                "{format:?}"
+            );
+            // Windows reads these as UTF-16.
+            for tag in [XP_COMMENT, XP_SUBJECT] {
+                assert_eq!(
+                    windows_text(&raw(&path, tag).unwrap()),
+                    CAPTION,
+                    "{format:?} {tag:#x}"
+                );
+            }
+            // And XMP, as the escaped text of dc:description.
+            let xmp = xmp_of(&path);
+            assert_eq!(xmp.len(), 1, "{format:?}");
+            assert!(
+                xmp[0].contains(
+                    "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Oma Rosa &amp; Tante Heidi vor dem Haus in Thun &lt;Konfirmation&gt;\nZweite Zeile: ä ö ü é</rdf:li>"
+                ),
+                "{format:?}: {}",
+                xmp[0]
+            );
+            // The rest stays: the scanner's tag, the date, the pixels.
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{format:?}");
+            assert_eq!(
+                text(&path, ::exif::Tag::DateTimeOriginal),
+                stamp("1975:01:01 00:00:00"),
+                "{format:?}"
+            );
+            assert_eq!(text(&path, ::exif::Tag::Software), stamp("Photo Archiver"));
+            assert_eq!(
+                crate::imaging::open_rgb(&path).unwrap(),
+                before,
+                "{format:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_caption_puts_the_note_back_and_takes_out_what_it_added() {
+        let dir = scratch("exif_clear");
+        let stamp = |s: &str| Some(s.to_string());
+        for format in ALL {
+            let path = filed(&dir, format);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            let with = pixel_bytes(&path);
+            // A caption of blanks is none.
+            write_provenance(&path, "1978/a.jpg", circa(), Some(" \n "));
+
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Source: 1978/a.jpg; date: circa 1975"),
+                "{format:?}"
+            );
+            assert_eq!(raw(&path, XP_COMMENT), None, "{format:?}");
+            assert_eq!(raw(&path, XP_SUBJECT), None, "{format:?}");
+            assert!(xmp_of(&path).is_empty(), "{format:?}");
+            // Nothing of the old caption is left lying in the file, either.
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(11).any(|w| w == b"Tante Heidi"),
+                "{format:?}"
+            );
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{format:?}");
+            assert_eq!(pixel_bytes(&path), with, "{format:?}");
+
+            // Set again, changed, and gone again: always one description, one packet.
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Erste"));
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Zweite ö"));
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Zweite ö"),
+                "{format:?}"
+            );
+            assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
+            assert!(
+                xmp_of(&path)[0].contains(">Zweite ö</rdf:li>"),
+                "{format:?}"
+            );
+            assert_eq!(pixel_bytes(&path), with, "{format:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changing_a_caption_in_place_leaves_the_pixels_as_they_are() {
+        let dir = scratch("exif_inplace");
+        for format in ALL {
+            let path = filed(&dir, format);
+            let pixels = pixel_bytes(&path);
+            let decoded = crate::imaging::open_rgb(&path).unwrap();
+            for caption in [Some("Oma"), Some(CAPTION), None, Some("Opa")] {
+                write_provenance(&path, "1978/a.jpg", circa(), caption);
+                assert_eq!(pixel_bytes(&path), pixels, "{format:?} {caption:?}");
+                assert_eq!(
+                    crate::imaging::open_rgb(&path).unwrap(),
+                    decoded,
+                    "{format:?} {caption:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The table of IFD0 is in ascending order of tag in the file as it is written.
+    #[test]
+    fn the_exif_table_stays_in_order_with_the_windows_tags_in_it() {
+        let dir = scratch("exif_order");
+        for format in ALL {
+            let path = filed(&dir, format);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            let mut bytes = std::fs::read(&path).unwrap();
+            let tiff: Vec<u8> = match format {
+                ArchiveFormat::Tiff => bytes,
+                ArchiveFormat::Jpeg => {
+                    let at = bytes.windows(6).position(|w| w == b"Exif\0\0").unwrap() + 6;
+                    bytes.split_off(at)
+                }
+                ArchiveFormat::Png => {
+                    let at = bytes.windows(4).position(|w| w == b"eXIf").unwrap() + 4;
+                    bytes.split_off(at)
+                }
+            };
+            let mut copy = tiff.clone();
+            assert!(!sort_ifd0(&mut copy), "{format:?}");
+            let at = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+            let count = u16::from_le_bytes([tiff[at], tiff[at + 1]]) as usize;
+            let tags: Vec<u16> = (0..count)
+                .map(|n| u16::from_le_bytes([tiff[at + 2 + n * 12], tiff[at + 3 + n * 12]]))
+                .collect();
+            assert!(tags.windows(2).all(|w| w[0] < w[1]), "{format:?} {tags:x?}");
+            assert!(
+                tags.contains(&XP_COMMENT) && tags.contains(&0x8769),
+                "{format:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn xmp_written_by_another_program_is_left_alone() {
+        let dir = scratch("exif_foreign");
+        let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        for format in ALL {
+            let path = filed(&dir, format);
+            write_provenance(&path, "1978/a.jpg", circa(), None);
+            match format {
+                ArchiveFormat::Jpeg => {
+                    let mut jpg = std::fs::read(&path).unwrap();
+                    let at = scan_jpeg(&jpg).unwrap().insert_at;
+                    let mut segment = vec![0xff, 0xe1];
+                    let len = XMP_JPEG_HEADER.len() + foreign.len() + 2;
+                    segment.extend_from_slice(&(len as u16).to_be_bytes());
+                    segment.extend_from_slice(XMP_JPEG_HEADER);
+                    segment.extend_from_slice(foreign.as_bytes());
+                    jpg.splice(at..at, segment);
+                    std::fs::write(&path, jpg).unwrap();
+                }
+                ArchiveFormat::Png => {
+                    let png = std::fs::read(&path).unwrap();
+                    let mut data = XMP_PNG_KEYWORD.to_vec();
+                    data.extend_from_slice(&[0, 0, 0, 0]);
+                    data.extend_from_slice(foreign.as_bytes());
+                    let mut out = png[..33].to_vec();
+                    push_png_chunk(&mut out, b"iTXt", &data);
+                    out.extend_from_slice(&png[33..]);
+                    std::fs::write(&path, out).unwrap();
+                }
+                ArchiveFormat::Tiff => {
+                    let mut md = Metadata::new_from_path(&path).unwrap();
+                    md.set_tag(ExifTag::UnknownINT8U(
+                        foreign.as_bytes().to_vec(),
+                        XMP_TIFF_TAG,
+                        little_exif::ifd::ExifTagGroup::GENERIC,
+                    ));
+                    md.write_to_file(&path).unwrap();
+                }
+            }
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} before");
+
+            // The caption still goes to EXIF; theirs stays, and this app adds no second packet.
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                Some(CAPTION.to_string()),
+                "{format:?}"
+            );
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} with a caption");
+            write_provenance(&path, "1978/a.jpg", circa(), None);
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} cleared");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_tags_of_a_scan_stay_unless_this_app_wrote_them() {
+        let dir = scratch("exif_windows");
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        let mut md = Metadata::new_from_path(&path).unwrap();
+        md.set_tag(ExifTag::UnknownINT8U(
+            utf16le("Kommentar von Hand"),
+            XP_COMMENT,
+            little_exif::ifd::ExifTagGroup::GENERIC,
+        ));
+        md.write_to_file(&path).unwrap();
+        // A file this app has not written: no caption, nothing taken away.
+        write_provenance(&path, "a.jpg", circa(), None);
+        assert_eq!(
+            windows_text(&raw(&path, XP_COMMENT).unwrap()),
+            "Kommentar von Hand"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn xmp_text_is_escaped() {
+        let packet =
+            String::from_utf8(xmp_packet("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf")).unwrap();
+        assert!(
+            packet.contains(">a &amp; b &lt; c &gt; \"d\" 'e'\tf</rdf:li>"),
+            "{packet}"
+        );
+        assert!(is_ours(packet.as_bytes()));
+        assert!(!is_ours(b"<x:xmpmeta x:xmptk=\"Adobe XMP Core\">"));
+    }
+
+    #[test]
+    fn only_a_description_somebody_wrote_is_taken_as_a_caption() {
+        let read = |s: &str| real_description(s.as_bytes());
+        for text in [
+            "Oma Rosa und Tante Heidi in Thun",
+            "Hochzeit 1978",
+            "Strand von Rimini\nSommer",
+        ] {
+            assert_eq!(read(text).as_deref(), Some(text), "{text}");
+        }
+        assert_eq!(
+            read("  Ferien in Thun \0\0").as_deref(),
+            Some("Ferien in Thun")
+        );
+        // Latin-1 from an older scanner.
+        assert_eq!(
+            real_description(b"Z\xfcrich im Winter").as_deref(),
+            Some("Zürich im Winter")
+        );
+        for text in [
+            "",
+            "   ",
+            "\0\0\0\0",
+            "Oma",
+            "OLYMPUS DIGITAL CAMERA",
+            "EPSON Scan",
+            "SONY DSC",
+            "Created with GIMP",
+            "IMG_0042.jpg",
+            "1234 5678",
+            "Source: 1978/a.jpg; date: circa 1975",
+            "KODAK EASYSHARE",
+        ] {
+            assert_eq!(read(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_describes_itself_is_read_as_a_caption() {
+        let dir = scratch("exif_read");
+        let path = dir.join("scan.jpg");
+        crate::imaging::save_rgb(&photo(), &path).unwrap();
+        assert_eq!(read_caption(&path), None);
+        let mut md = Metadata::new();
+        md.set_tag(ExifTag::ImageDescription(
+            "Grosi mit Heidi in Thun".to_string(),
+        ));
+        md.write_to_file(&path).unwrap();
+        assert_eq!(
+            read_caption(&path).as_deref(),
+            Some("Grosi mit Heidi in Thun")
+        );
+        md.set_tag(ExifTag::ImageDescription(
+            "OLYMPUS DIGITAL CAMERA".to_string(),
+        ));
+        md.write_to_file(&path).unwrap();
+        assert_eq!(read_caption(&path), None);
+        // Only JPEGs are looked into.
+        let tif = dir.join("scan.tif");
+        crate::imaging::save_rgb(&photo(), &tif).unwrap();
+        assert_eq!(read_caption(&tif), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

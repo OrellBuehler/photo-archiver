@@ -105,6 +105,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE images ADD COLUMN split_region TEXT",
     "ALTER TABLE images ADD COLUMN base_path TEXT",
     "CREATE INDEX IF NOT EXISTS idx_images_parent ON images(parent_id)",
+    // What the photo shows, in a few sentences; it travels in the archive copy's metadata.
+    "ALTER TABLE images ADD COLUMN caption TEXT",
     // A task still marked as running was cut off when the app closed.
     "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
        completed_at = datetime('now') WHERE status IN ('running', 'pending')",
@@ -214,6 +216,9 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
             .push_bind(like.clone())
             .push(" ESCAPE '\\'")
             .push(" OR title LIKE ")
+            .push_bind(like.clone())
+            .push(" ESCAPE '\\'")
+            .push(" OR caption LIKE ")
             .push_bind(like.clone())
             .push(" ESCAPE '\\'")
             .push(" OR scan_id LIKE ")
@@ -623,20 +628,39 @@ pub async fn set_image_dimensions(pool: &SqlitePool, id: i64, w: i64, h: i64) ->
     Ok(())
 }
 
+/// The longest caption kept, in characters. Metadata segments hold 64 KB.
+pub const MAX_CAPTION: usize = 2000;
+
+/// A caption as it is kept: line breaks as `\n`, no control characters, no blank
+/// ends, at most `MAX_CAPTION` characters, and nothing at all when nothing is left.
+pub fn clean_caption(caption: Option<String>) -> Option<String> {
+    let text: String = caption?
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(MAX_CAPTION)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 pub async fn update_image_meta(
     pool: &SqlitePool,
     id: i64,
     date: PhotoDate,
     title: Option<String>,
+    caption: Option<String>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE images SET year = ?, month = ?, date_precision = ?, title = ?,
+        "UPDATE images SET year = ?, month = ?, date_precision = ?, title = ?, caption = ?,
            updated_at = datetime('now') WHERE id = ?",
     )
     .bind(date.year)
     .bind(date.month)
     .bind(date.precision.as_str())
     .bind(title)
+    .bind(clean_caption(caption))
     .bind(id)
     .execute(pool)
     .await?;
@@ -645,7 +669,7 @@ pub async fn update_image_meta(
 
 /// Change only what is given. A `year` brings its `precision` along, and a
 /// circa or decade date has no month, so any month is cleared. A month on its
-/// own leaves the rough dates alone.
+/// own leaves the rough dates alone. A caption given empty clears the captions.
 pub async fn bulk_update_meta(
     pool: &SqlitePool,
     ids: &[i64],
@@ -653,8 +677,10 @@ pub async fn bulk_update_meta(
     month: Option<i64>,
     precision: Precision,
     title: Option<String>,
+    caption: Option<String>,
 ) -> Result<u64> {
-    if ids.is_empty() || (year.is_none() && month.is_none() && title.is_none()) {
+    if ids.is_empty() || (year.is_none() && month.is_none() && title.is_none() && caption.is_none())
+    {
         return Ok(0);
     }
     let mut qb = QueryBuilder::new("UPDATE images SET updated_at = datetime('now')");
@@ -677,6 +703,9 @@ pub async fn bulk_update_meta(
     }
     if let Some(t) = title {
         qb.push(", title = ").push_bind(t);
+    }
+    if caption.is_some() {
+        qb.push(", caption = ").push_bind(clean_caption(caption));
     }
     qb.push(" WHERE id IN (");
     let mut sep = qb.separated(", ");
@@ -730,8 +759,8 @@ pub struct NewPart {
     pub file_size: i64,
 }
 
-/// Add the photos cut from `parent`, which they take its date, title and folder
-/// from, and return their ids. All of them, or none.
+/// Add the photos cut from `parent`, which they take its date, title, caption and
+/// folder from, and return their ids. All of them, or none.
 pub async fn insert_parts(
     pool: &SqlitePool,
     parent: &ImageRecord,
@@ -743,8 +772,8 @@ pub async fn insert_parts(
         let id = sqlx::query(
             "INSERT INTO images
                (source_path, filename, file_size, width, height, year, month, date_precision,
-                title, folder, status, parent_id, split_index, split_region, base_path)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
+                title, caption, folder, status, parent_id, split_index, split_region, base_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
         )
         .bind(format!("{}#{}", parent.source_path, part.index))
         .bind(&part.filename)
@@ -755,6 +784,7 @@ pub async fn insert_parts(
         .bind(parent.month)
         .bind(&parent.date_precision)
         .bind(&parent.title)
+        .bind(&parent.caption)
         .bind(&parent.folder)
         .bind(parent.id)
         .bind(part.index)
@@ -801,7 +831,7 @@ pub async fn descendants(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<i64>> {
 }
 
 /// How many of the photos cut from a scan were worked on since: filed, split
-/// further, or given a date, title or folder of their own.
+/// further, or given a date, title, caption or folder of their own.
 pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM images c JOIN images p ON p.id = c.parent_id
@@ -809,7 +839,8 @@ pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
            OR EXISTS (SELECT 1 FROM images g WHERE g.parent_id = c.id)
            OR c.year IS NOT p.year OR c.month IS NOT p.month
            OR c.date_precision IS NOT p.date_precision
-           OR c.title IS NOT p.title OR c.folder IS NOT p.folder)",
+           OR c.title IS NOT p.title OR c.caption IS NOT p.caption
+           OR c.folder IS NOT p.folder)",
     )
     .bind(parent_id)
     .fetch_one(pool)
@@ -1284,7 +1315,7 @@ mod tests {
             let row = |y, m, p: &str| (Some(y), m, p.to_string());
 
             // A month on its own only means something for an exact date.
-            bulk_update_meta(&pool, &all, None, Some(9), Precision::Exact, None)
+            bulk_update_meta(&pool, &all, None, Some(9), Precision::Exact, None, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1297,18 +1328,34 @@ mod tests {
             );
 
             // A rough date replaces the month and the precision along with the year.
-            let n = bulk_update_meta(&pool, &all, Some(1960), Some(2), Precision::Decade, None)
-                .await
-                .unwrap();
+            let n = bulk_update_meta(
+                &pool,
+                &all,
+                Some(1960),
+                Some(2),
+                Precision::Decade,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(n, 3);
             assert_eq!(
                 dates_of(&pool, &all).await,
                 vec![row(1960, None, "decade"); 3]
             );
 
-            bulk_update_meta(&pool, &[x], Some(1990), Some(3), Precision::Exact, None)
-                .await
-                .unwrap();
+            bulk_update_meta(
+                &pool,
+                &[x],
+                Some(1990),
+                Some(3),
+                Precision::Exact,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             bulk_update_meta(
                 &pool,
                 &[y],
@@ -1316,6 +1363,7 @@ mod tests {
                 None,
                 Precision::Exact,
                 Some("Opa".into()),
+                None,
             )
             .await
             .unwrap();
@@ -1333,14 +1381,14 @@ mod tests {
             );
 
             // A new year without a month leaves an exact date's month alone, as before.
-            bulk_update_meta(&pool, &[x], Some(1992), None, Precision::Exact, None)
+            bulk_update_meta(&pool, &[x], Some(1992), None, Precision::Exact, None, None)
                 .await
                 .unwrap();
             assert_eq!(dates_of(&pool, &[x]).await, [row(1992, Some(3), "exact")]);
 
             // Nothing to change, nothing touched.
             assert_eq!(
-                bulk_update_meta(&pool, &all, None, None, Precision::Exact, None)
+                bulk_update_meta(&pool, &all, None, None, Precision::Exact, None, None)
                     .await
                     .unwrap(),
                 0
@@ -1348,13 +1396,19 @@ mod tests {
 
             // One photo at a time: everything is set, the precision included.
             let rough = PhotoDate::new(Some(1975), Some(6), Precision::Circa);
-            update_image_meta(&pool, x, rough, Some("Strand".into()))
+            update_image_meta(&pool, x, rough, Some("Strand".into()), None)
                 .await
                 .unwrap();
             assert_eq!(dates_of(&pool, &[x]).await, [row(1975, None, "circa")]);
-            update_image_meta(&pool, x, PhotoDate::new(None, None, Precision::Exact), None)
-                .await
-                .unwrap();
+            update_image_meta(
+                &pool,
+                x,
+                PhotoDate::new(None, None, Precision::Exact),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 dates_of(&pool, &[x]).await,
                 [(None, None, "exact".to_string())]
@@ -1430,11 +1484,13 @@ mod tests {
             let exact = Precision::Exact;
             let scan = add(&pool, "1978/a.jpg", Some(1978), Some(6), exact).await;
             let other = add(&pool, "b.jpg", None, None, exact).await;
-            sqlx::query("UPDATE images SET title = 'Oma', folder = 'Fest' WHERE id = ?")
-                .bind(scan)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE images SET title = 'Oma', folder = 'Fest', caption = 'Am See' WHERE id = ?",
+            )
+            .bind(scan)
+            .execute(&pool)
+            .await
+            .unwrap();
             let all = ImageFilters::default();
             let ids = |f: ImageFilters| {
                 let pool = &pool;
@@ -1475,6 +1531,7 @@ mod tests {
                     (p.title.as_deref(), p.folder.as_deref()),
                     (Some("Oma"), Some("Fest"))
                 );
+                assert_eq!(p.caption.as_deref(), Some("Am See"));
                 assert_eq!(
                     (p.width, p.height, p.organized_path.clone()),
                     (Some(100 + n), Some(80), None)
@@ -1559,6 +1616,7 @@ mod tests {
                 kids[0],
                 PhotoDate::new(Some(1979), None, exact),
                 Some("Oma".into()),
+                None,
             )
             .await
             .unwrap();
@@ -1568,6 +1626,28 @@ mod tests {
                 kids[0],
                 PhotoDate::new(Some(1978), Some(6), exact),
                 Some("Oma".into()),
+                Some("Am See".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 0);
+            // A caption of its own is work as well.
+            update_image_meta(
+                &pool,
+                kids[0],
+                PhotoDate::new(Some(1978), Some(6), exact),
+                Some("Oma".into()),
+                Some("Am See, mit Hund".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited_parts(&pool, scan).await.unwrap(), 1);
+            update_image_meta(
+                &pool,
+                kids[0],
+                PhotoDate::new(Some(1978), Some(6), exact),
+                Some("Oma".into()),
+                Some("Am See".into()),
             )
             .await
             .unwrap();
@@ -1601,6 +1681,180 @@ mod tests {
             assert_eq!(back.parts, 0);
             assert!(ids(all.clone()).await.contains(&scan));
             assert_eq!(image_stats(&pool, &all).await.unwrap().split_scans, 0);
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_database_gains_the_caption_column() {
+        let dir = scratch_dir("db_caption_migrate");
+        tauri::async_runtime::block_on(async {
+            let opts = SqliteConnectOptions::new()
+                .filename(dir.join("photo-archiver.db"))
+                .create_if_missing(true);
+            let old = SqlitePool::connect_with(opts).await.unwrap();
+            sqlx::query(SCHEMA).execute(&old).await.unwrap();
+            sqlx::query(
+                "INSERT INTO images (source_path, filename, title) VALUES ('a.jpg', 'a.jpg', 'Oma')",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+            assert!(sqlx::query("SELECT caption FROM images")
+                .fetch_all(&old)
+                .await
+                .is_err());
+            old.close().await;
+
+            // Opening it again and again keeps what it has and adds nothing more.
+            for round in 0..3 {
+                let pool = init_pool(&dir).await.unwrap();
+                let a = get_image(&pool, 1).await.unwrap().unwrap();
+                assert_eq!(a.title.as_deref(), Some("Oma"));
+                let expected = (round > 0).then(|| "Am See".to_string());
+                assert_eq!(a.caption, expected);
+                sqlx::query("UPDATE images SET caption = 'Am See' WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                pool.close().await;
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn captions_are_kept_cleaned_and_cleared() {
+        assert_eq!(clean_caption(None), None);
+        assert_eq!(clean_caption(Some(String::new())), None);
+        assert_eq!(clean_caption(Some(" \r\n\t \u{0}".into())), None);
+        assert_eq!(
+            clean_caption(Some("  Oma\r\nund\rOpa\u{7} \n".into())).as_deref(),
+            Some("Oma\nund\nOpa")
+        );
+        assert_eq!(
+            clean_caption(Some("Zürich: ä ö ü é\n\nZweiter Absatz".into())).as_deref(),
+            Some("Zürich: ä ö ü é\n\nZweiter Absatz")
+        );
+        let long = clean_caption(Some("ä".repeat(MAX_CAPTION + 50))).unwrap();
+        assert_eq!(long.chars().count(), MAX_CAPTION);
+
+        let dir = scratch_dir("db_caption");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let exact = Precision::Exact;
+            let a = add(&pool, "a.jpg", Some(1978), None, exact).await;
+            let b = add(&pool, "b.jpg", None, None, exact).await;
+            let c = add(&pool, "c.jpg", None, None, exact).await;
+            let caption = |id| {
+                let pool = &pool;
+                async move { get_image(pool, id).await.unwrap().unwrap().caption }
+            };
+            let date = PhotoDate::new(Some(1978), None, exact);
+
+            update_image_meta(&pool, a, date, None, Some("  Oma am See \n".into()))
+                .await
+                .unwrap();
+            assert_eq!(caption(a).await.as_deref(), Some("Oma am See"));
+            // Saving the photo without a caption takes it away.
+            update_image_meta(&pool, a, date, None, Some("   ".into()))
+                .await
+                .unwrap();
+            assert_eq!(caption(a).await, None);
+
+            // A caption for several: given, it is set for all; not given, it is left alone.
+            update_image_meta(&pool, b, date, None, Some("Bei Opa".into()))
+                .await
+                .unwrap();
+            let n = bulk_update_meta(
+                &pool,
+                &[a, b, c],
+                None,
+                None,
+                exact,
+                None,
+                Some("Hochzeit\nin Thun".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(n, 3);
+            for id in [a, b, c] {
+                assert_eq!(caption(id).await.as_deref(), Some("Hochzeit\nin Thun"));
+            }
+            bulk_update_meta(
+                &pool,
+                &[a, b],
+                Some(1980),
+                None,
+                exact,
+                Some("Titel".into()),
+                None,
+            )
+            .await
+            .unwrap();
+            for id in [a, b, c] {
+                assert_eq!(caption(id).await.as_deref(), Some("Hochzeit\nin Thun"));
+            }
+            assert_eq!(
+                bulk_update_meta(&pool, &[a, b, c], None, None, exact, None, None)
+                    .await
+                    .unwrap(),
+                0
+            );
+            // Given empty, it clears them.
+            bulk_update_meta(&pool, &[a, c], None, None, exact, None, Some(" ".into()))
+                .await
+                .unwrap();
+            assert_eq!(caption(a).await, None);
+            assert_eq!(caption(c).await, None);
+            assert_eq!(caption(b).await.as_deref(), Some("Hochzeit\nin Thun"));
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_finds_captions() {
+        let dir = scratch_dir("db_caption_search");
+        tauri::async_runtime::block_on(async {
+            let pool = init_pool(&dir).await.unwrap();
+            let exact = Precision::Exact;
+            let a = add(&pool, "a.jpg", None, None, exact).await;
+            let b = add(&pool, "b.jpg", None, None, exact).await;
+            let c = add(&pool, "c.jpg", None, None, exact).await;
+            let date = PhotoDate::new(None, None, exact);
+            update_image_meta(&pool, a, date, None, Some("Konfirmation in Thun".into()))
+                .await
+                .unwrap();
+            update_image_meta(&pool, b, date, Some("Thun im Winter".into()), None)
+                .await
+                .unwrap();
+            update_image_meta(
+                &pool,
+                c,
+                date,
+                None,
+                Some("Zürich\n100% Sonne_Strand".into()),
+            )
+            .await
+            .unwrap();
+            let find = |q: &str| {
+                let pool = &pool;
+                let f = ImageFilters {
+                    search: Some(q.into()),
+                    ..Default::default()
+                };
+                async move { list_image_ids(pool, &f).await.unwrap() }
+            };
+            assert_eq!(find("thun").await, [a, b]);
+            assert_eq!(find("Konfirmation").await, [a]);
+            assert_eq!(find("Zürich").await, [c]);
+            // The second line is searched too, and % and _ are taken as typed.
+            assert_eq!(find("100% Sonne").await, [c]);
+            assert_eq!(find("Sonne_Strand").await, [c]);
+            assert_eq!(find("Sonne%Strand").await, Vec::<i64>::new());
+            assert_eq!(find("Hochzeit").await, Vec::<i64>::new());
             pool.close().await;
         });
         std::fs::remove_dir_all(&dir).unwrap();

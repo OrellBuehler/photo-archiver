@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tauri::ipc::{Channel, Response};
@@ -251,14 +252,27 @@ async fn after_edit(state: &AppState, img: &ImageRecord) -> CmdResult<()> {
     Ok(())
 }
 
-/// Move the filed copies of these photos to match their current date/folder.
-async fn refile_ids(state: &AppState, ids: &[i64]) -> CmdResult<()> {
+/// The captions these photos have now, to tell afterwards which of them changed.
+async fn captions_of(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Option<String>>> {
+    let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
+    Ok(recs.into_iter().map(|r| (r.id, r.caption)).collect())
+}
+
+/// Move the filed copies of these photos to match their current date/folder, and
+/// write the metadata again in place for those whose caption is no longer the one
+/// in `before`.
+async fn refile_ids(
+    state: &AppState,
+    ids: &[i64],
+    before: &HashMap<i64, Option<String>>,
+) -> CmdResult<()> {
     for img in db::fetch_images(&state.db, ids).await.map_err(err)? {
         // The running task refiles its own photos when it is done with them.
         if state.is_busy(img.id) {
             continue;
         }
-        if let Err(e) = pipeline::refile(state, &img).await {
+        let retag = before.get(&img.id).is_some_and(|c| *c != img.caption);
+        if let Err(e) = pipeline::refile(state, &img, retag).await {
             log::warn!("refile: image {} failed: {e}", img.id);
         }
     }
@@ -301,10 +315,10 @@ async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()>
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let abs2 = abs.clone();
-    let (source, date) = (img.source_path.clone(), img.date());
+    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
     tauri::async_runtime::spawn_blocking(move || {
         imaging::rotate(&abs, clockwise)?;
-        exif::write_provenance(&abs, &source, date);
+        exif::write_provenance(&abs, &source, date, caption.as_deref());
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -348,10 +362,10 @@ pub(crate) async fn crop_one(
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
-    let (source, date) = (img.source_path.clone(), img.date());
+    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
     tauri::async_runtime::spawn_blocking(move || {
         imaging::crop_by_hand(&target, angle, rect)?;
-        exif::write_provenance(&target, &source, date);
+        exif::write_provenance(&target, &source, date, caption.as_deref());
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -434,14 +448,22 @@ pub async fn update_image(
     month: Option<i64>,
     precision: Option<String>,
     title: Option<String>,
+    caption: Option<String>,
 ) -> CmdResult<ImageRecord> {
     let precision = precision
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
-    db::update_image_meta(&state.db, id, PhotoDate::new(year, month, precision), title)
-        .await
-        .map_err(err)?;
-    refile_ids(state.inner(), &[id]).await?;
+    let before = captions_of(state.inner(), &[id]).await?;
+    db::update_image_meta(
+        &state.db,
+        id,
+        PhotoDate::new(year, month, precision),
+        title,
+        caption,
+    )
+    .await
+    .map_err(err)?;
+    refile_ids(state.inner(), &[id], &before).await?;
     db::get_image(&state.db, id)
         .await
         .map_err(err)?
@@ -456,15 +478,25 @@ pub async fn bulk_update(
     month: Option<i64>,
     precision: Option<String>,
     title: Option<String>,
+    caption: Option<String>,
 ) -> CmdResult<u64> {
     let precision = precision
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
     let date = PhotoDate::new(year, month, precision);
-    let n = db::bulk_update_meta(&state.db, &ids, date.year, month, date.precision, title)
-        .await
-        .map_err(err)?;
-    refile_ids(state.inner(), &ids).await?;
+    let before = captions_of(state.inner(), &ids).await?;
+    let n = db::bulk_update_meta(
+        &state.db,
+        &ids,
+        date.year,
+        month,
+        date.precision,
+        title,
+        caption,
+    )
+    .await
+    .map_err(err)?;
+    refile_ids(state.inner(), &ids, &before).await?;
     Ok(n)
 }
 
@@ -499,7 +531,7 @@ pub async fn set_folder(
     let n = db::set_folder(&state.db, &ids, f.as_deref())
         .await
         .map_err(err)?;
-    refile_ids(state.inner(), &ids).await?;
+    refile_ids(state.inner(), &ids, &HashMap::new()).await?;
     Ok(n)
 }
 
@@ -567,8 +599,8 @@ pub(crate) async fn go_to_snapshot(
         db::set_history_pos(&state.db, id, target)
             .await
             .map_err(err)?;
-        // The state came back with the date and source it was saved with.
-        exif::write_provenance(&abs, &img.source_path, img.date());
+        // The state came back with the date, source and caption it was saved with.
+        exif::write_provenance(&abs, &img.source_path, img.date(), img.caption.as_deref());
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)
                 .await

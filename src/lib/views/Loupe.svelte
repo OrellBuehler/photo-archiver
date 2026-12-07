@@ -311,6 +311,16 @@
     {/if}
   </div>
 
+  {#if image?.caption && !store.editing}
+    <button
+      class="block max-h-24 w-full shrink-0 overflow-y-auto border-b border-line px-4 py-2 text-left text-[13px] leading-snug whitespace-pre-line text-ink-dim hover:text-ink"
+      title="Edit the caption (N)"
+      onclick={() => store.editCaption()}
+    >
+      {image.caption}
+    </button>
+  {/if}
+
   {#if store.cropping && image}
     {#key image.id}<Crop {image} />{/key}
   {:else if store.splitting && image}

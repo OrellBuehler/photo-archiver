@@ -99,7 +99,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let date = img.date();
+    let (date, caption) = (img.date(), img.caption.clone());
     let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
@@ -108,6 +108,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
             &out_dir,
             album.as_deref(),
             date,
+            caption.as_deref(),
             &bn,
             format,
         )
@@ -136,8 +137,10 @@ fn enhanced_rel(organized_rel: &str) -> String {
 
 /// Move an already-filed photo (and its upscaled copy) to where its current
 /// date and folder say it belongs, keeping every edit. Returns the organized
-/// path if the photo has a copy on disk.
-pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String>> {
+/// path if the photo has a copy on disk. A file that stays where it is has its
+/// metadata written again in place when `retag` says the caption changed; the
+/// pixels and the history are not touched.
+pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<Option<String>> {
     let output_dir = state.output_dir();
     let Some(old) = img
         .organized_path
@@ -150,6 +153,18 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
     let format = ArchiveFormat::of(Path::new(&old));
     let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
+        if retag {
+            let (path, source, date, caption) = (
+                output_dir.join(&old),
+                img.source_path.clone(),
+                img.date(),
+                img.caption.clone(),
+            );
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::exif::write_provenance(&path, &source, date, caption.as_deref())
+            })
+            .await?;
+        }
         return Ok(Some(old));
     }
     organize::move_file(&output_dir, &old, &new)?;
@@ -166,7 +181,12 @@ pub async fn refile(state: &AppState, img: &ImageRecord) -> Result<Option<String
         None => None,
     };
     db::set_image_paths(&state.db, img.id, &new, enhanced.as_deref()).await?;
-    crate::exif::write_provenance(&output_dir.join(&new), &img.source_path, img.date());
+    crate::exif::write_provenance(
+        &output_dir.join(&new),
+        &img.source_path,
+        img.date(),
+        img.caption.as_deref(),
+    );
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -233,6 +253,8 @@ async fn process_image(
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
+    // What the steps write into the file; a caption typed meanwhile is not in it.
+    let caption = img.caption.clone();
     let mut organized_rel = img
         .organized_path
         .clone()
@@ -299,12 +321,13 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
-            let (source, date) = (img.source_path.clone(), img.date());
+            let (source, date, caption) =
+                (img.source_path.clone(), img.date(), img.caption.clone());
             let did = tauri::async_runtime::spawn_blocking(move || {
                 let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
                 // Writing the pixels again drops what was in the file's EXIF.
                 if did {
-                    crate::exif::write_provenance(&abs, &source, date);
+                    crate::exif::write_provenance(&abs, &source, date, caption.as_deref());
                 }
                 Ok::<_, anyhow::Error>(did)
             })
@@ -341,7 +364,8 @@ async fn process_image(
     if changed && !enhanced_now {
         drop_enhanced(state, &img).await?;
     }
-    refile(state, &fetch().await?).await?;
+    let current = fetch().await?;
+    refile(state, &current, current.caption != caption).await?;
     db::refresh_status(&state.db, img_id).await?;
     // Drop the cached thumbnail so it regenerates from the new best variant.
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
@@ -393,7 +417,7 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     }
     let new = with_ext(&old, format.ext());
     let (from, to) = (output_dir.join(&old), output_dir.join(&new));
-    let (source, date) = (img.source_path.clone(), img.date());
+    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
     let (read, written) = (from.clone(), to);
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
         let pixels = imaging::open_oriented(&read)?;
@@ -401,7 +425,7 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
-        crate::exif::write_provenance(&written, &source, date);
+        crate::exif::write_provenance(&written, &source, date, caption.as_deref());
         Ok::<_, anyhow::Error>(pixels.dimensions())
     })
     .await??;
@@ -733,10 +757,10 @@ mod tests {
 
             // Dating the photo moves the cropped copy; no orphan stays behind.
             let exact = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
-            db::update_image_meta(&state.db, 1, exact, None)
+            db::update_image_meta(&state.db, 1, exact, None, None)
                 .await
                 .unwrap();
-            refile(&state, &get().await).await.unwrap();
+            refile(&state, &get().await, false).await.unwrap();
             let img = get().await;
             let rel = img.organized_path.clone().unwrap();
             assert_eq!(rel, "organized/1978/1978-06_SCAN_0001_1.jpg");
@@ -993,7 +1017,7 @@ mod tests {
             };
             let (colour_id, grey_id) = (id_of("SCAN_0001.jpg").await, id_of("SCAN_0002.jpg").await);
             for id in [colour_id, grey_id] {
-                db::update_image_meta(&state.db, id, june, None)
+                db::update_image_meta(&state.db, id, june, None, None)
                     .await
                     .unwrap();
             }
@@ -1348,11 +1372,14 @@ mod tests {
             ];
             let mut previous = "organized/unsorted/SCAN_0001_1.jpg".to_string();
             for (date, want) in steps {
-                db::update_image_meta(&state.db, 1, date, None)
+                db::update_image_meta(&state.db, 1, date, None, None)
                     .await
                     .unwrap();
                 let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
-                assert_eq!(refile(&state, &img).await.unwrap().as_deref(), Some(want));
+                assert_eq!(
+                    refile(&state, &img, false).await.unwrap().as_deref(),
+                    Some(want)
+                );
                 assert_eq!(img.date(), date);
                 let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
                 assert_eq!(img.organized_path.as_deref(), Some(want));
@@ -1411,6 +1438,124 @@ mod tests {
     }
 
     #[test]
+    fn a_caption_goes_into_the_filed_copy_and_changes_in_place() {
+        const CAPTION: &str = "Oma Rosa & Tante Heidi in Thun\nZweite Zeile: ä ö ü é";
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_caption_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup(&root).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let description = |rel: &str| text(&out.join(rel), ::exif::Tag::ImageDescription);
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                let set = |date: PhotoDate, caption: Option<&str>| {
+                    let state = &state;
+                    let caption = caption.map(String::from);
+                    async move {
+                        db::update_image_meta(&state.db, 1, date, None, caption)
+                            .await
+                            .unwrap();
+                        let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                        refile(state, &img, true).await.unwrap().unwrap()
+                    }
+                };
+                db::update_image_meta(&state.db, 1, june, None, None)
+                    .await
+                    .unwrap();
+
+                restore(&state, &["organize", "crop"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                assert_eq!(rel, format!("organized/1978/1978-06_SCAN_0001_1.{ext}"));
+                assert_eq!(description(&rel).as_deref(), Some("Source: SCAN_0001.jpg"));
+                let tip = pixels(&state, &rel);
+                let before = get().await;
+                let snapshots = db::list_snapshots(&state.db, 1).await.unwrap().len();
+                let applied = db::applied_steps(&state.db, 1).await.unwrap();
+
+                // A caption is the description, and no step of the history.
+                assert_eq!(set(june, Some(CAPTION)).await, rel);
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                assert_eq!(
+                    text(&out.join(&rel), ::exif::Tag::DateTimeOriginal).as_deref(),
+                    Some("1978:06:01 00:00:00")
+                );
+                assert_eq!(set(june, Some("Anders")).await, rel);
+                assert_eq!(description(&rel).as_deref(), Some("Anders"));
+                assert_eq!(pixels(&state, &rel), tip);
+                let after = get().await;
+                assert_eq!(after.caption.as_deref(), Some("Anders"));
+                assert_eq!(
+                    (
+                        after.status.as_str(),
+                        after.history_pos,
+                        after.organized_path.clone()
+                    ),
+                    (
+                        before.status.as_str(),
+                        before.history_pos,
+                        before.organized_path.clone()
+                    )
+                );
+                assert_eq!(
+                    db::list_snapshots(&state.db, 1).await.unwrap().len(),
+                    snapshots
+                );
+                assert_eq!(db::applied_steps(&state.db, 1).await.unwrap(), applied);
+
+                // The caption stays through another step, an undo, and starting over.
+                set(june, Some(CAPTION)).await;
+                restore(&state, &["organize", "crop", "restore_color"], false).await;
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                restore(&state, &["organize"], true).await;
+                assert_eq!(description(&rel).as_deref(), Some(CAPTION));
+                assert_eq!(get().await.caption.as_deref(), Some(CAPTION));
+
+                // A new date moves the file, and the caption goes along.
+                let moved = set(
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    Some(CAPTION),
+                )
+                .await;
+                assert_eq!(moved, format!("organized/1980/1980-ca_SCAN_0001_1.{ext}"));
+                assert_eq!(description(&moved).as_deref(), Some(CAPTION));
+                assert!(!out.join(&rel).exists());
+
+                // Taking it away gives the source note back, in place.
+                assert_eq!(
+                    set(june, None).await,
+                    format!("organized/1978/1978-06_SCAN_0001_1.{ext}")
+                );
+                let rel = get().await.organized_path.unwrap();
+                assert_eq!(description(&rel).as_deref(), Some("Source: SCAN_0001.jpg"));
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
     fn the_upscaled_copy_is_a_jpeg_whatever_the_archive_is() {
         for (organized, enhanced) in [
             ("organized/unsorted/a_1.jpg", "enhanced/unsorted/a_1.jpg"),
@@ -1434,7 +1579,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let state = setup(&root).await;
             let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
-            db::update_image_meta(&state.db, 1, june, None)
+            db::update_image_meta(&state.db, 1, june, None, None)
                 .await
                 .unwrap();
             restore(&state, &["organize"], false).await;
@@ -1481,7 +1626,7 @@ mod tests {
                 let out = state.output_dir();
                 let scan = state.source_dir().unwrap().join("SCAN_0001.jpg");
                 let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
-                db::update_image_meta(&state.db, 1, june, None)
+                db::update_image_meta(&state.db, 1, june, None, None)
                     .await
                     .unwrap();
 
@@ -1565,11 +1710,11 @@ mod tests {
 
                 // Dating it again moves the file and keeps its format.
                 let year = PhotoDate::new(Some(1979), None, Precision::Exact);
-                db::update_image_meta(&state.db, 1, year, None)
+                db::update_image_meta(&state.db, 1, year, None, None)
                     .await
                     .unwrap();
                 let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
-                let moved = refile(&state, &img).await.unwrap().unwrap();
+                let moved = refile(&state, &img, false).await.unwrap().unwrap();
                 assert_eq!(moved, format!("organized/1979/1979_SCAN_0001_1.{ext}"));
                 assert!(!out.join(&rel).exists());
                 assert_eq!(pixels(&state, &moved), by_hand);
@@ -1609,7 +1754,7 @@ mod tests {
             let out = state.output_dir();
             let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
             let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
-            db::update_image_meta(&state.db, 1, june, None)
+            db::update_image_meta(&state.db, 1, june, None, None)
                 .await
                 .unwrap();
             restore(&state, &["organize", "crop", "restore_color"], false).await;
@@ -1670,11 +1815,14 @@ mod tests {
             // A photo that is in the format already is left alone, and a date
             // change moves it without changing its format.
             let year = PhotoDate::new(Some(1979), None, Precision::Exact);
-            db::update_image_meta(&state.db, 1, year, None)
+            db::update_image_meta(&state.db, 1, year, None, None)
                 .await
                 .unwrap();
             assert_eq!(
-                refile(&state, &get().await).await.unwrap().as_deref(),
+                refile(&state, &get().await, false)
+                    .await
+                    .unwrap()
+                    .as_deref(),
                 Some("organized/1979/1979_SCAN_0001_1.tif")
             );
             assert!(!convert(&state, &get().await, ArchiveFormat::Tiff)

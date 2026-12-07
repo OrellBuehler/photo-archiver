@@ -112,6 +112,9 @@
     } else if (k === 'd') {
       e.preventDefault()
       store.editDate()
+    } else if (k === 'n') {
+      e.preventDefault()
+      store.editCaption()
     } else if (e.key === '.') {
       store.applyLast(store.selected.size <= 1)
     }

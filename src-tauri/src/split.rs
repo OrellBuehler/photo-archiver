@@ -120,7 +120,7 @@ fn make_cuts(scan: &RgbImage, wanted: &[Region]) -> Result<Vec<Cut>> {
 }
 
 /// Split a scan at the regions the user drew. Its photos take the scan's date,
-/// title and folder. A scan that was already filed or restored loses that copy:
+/// title, caption and folder. A scan that was already filed or restored loses that copy:
 /// the photos cut from it take its place.
 pub async fn split(state: &AppState, id: i64, wanted: Vec<Region>) -> Result<Vec<ImageRecord>> {
     if state.is_busy(id) {
@@ -424,9 +424,15 @@ mod tests {
             let scan_file = root.join("scans/SCAN_0001.jpg");
             let original = std::fs::read(&scan_file).unwrap();
             let date = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
-            db::update_image_meta(&state.db, 1, date, Some("Oma".into()))
-                .await
-                .unwrap();
+            db::update_image_meta(
+                &state.db,
+                1,
+                date,
+                Some("Oma".into()),
+                Some("Am See".into()),
+            )
+            .await
+            .unwrap();
             db::set_folder(&state.db, &[1], Some("Fest")).await.unwrap();
 
             // The editor starts from what detection sees.
@@ -473,10 +479,10 @@ mod tests {
                     w >= pw - 8 && w <= pw + 40 && h >= ph - 8 && h <= ph + 40,
                     "{i}: {w}x{h}"
                 );
-                // They take the scan's date, title and folder.
+                // They take the scan's date, title, caption and folder.
                 assert_eq!(
-                    (k.year, k.month, k.title.as_deref()),
-                    (Some(1978), Some(6), Some("Oma"))
+                    (k.year, k.month, k.title.as_deref(), k.caption.as_deref()),
+                    (Some(1978), Some(6), Some("Oma"), Some("Am See"))
                 );
                 assert_eq!(
                     (k.folder.as_deref(), k.status.as_str()),
@@ -565,10 +571,11 @@ mod tests {
                 kid,
                 PhotoDate::new(Some(1979), None, Precision::Circa),
                 None,
+                None,
             )
             .await
             .unwrap();
-            let moved = crate::pipeline::refile(&state, &get(&state, kid).await)
+            let moved = crate::pipeline::refile(&state, &get(&state, kid).await, false)
                 .await
                 .unwrap();
             assert_eq!(

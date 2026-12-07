@@ -23,10 +23,12 @@
       ],
     },
     {
-      title: 'Date',
+      title: 'Date and caption',
       items: [
         [['D'], 'Type the date'],
+        [['N'], 'Write the caption'],
         [['Enter'], 'Save and go to the next photo'],
+        [['Ctrl', 'Enter'], 'In a caption: save and go to the next photo'],
         [['.'], 'Same date as the last photo'],
         [['ca 1975'], 'Around a year: also c1975, ~1975, 1975?'],
         [['1970s'], 'A whole decade: also 197x'],

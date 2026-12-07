@@ -31,7 +31,12 @@
       return
     }
     items.push({ label: n > 1 ? `Restore ${n} photos…` : 'Restore…', icon: 'wand', hint: 'R', run: () => store.openInspector('restore') })
-    if (n === 1) items.push({ label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() })
+    if (n === 1) {
+      items.push(
+        { label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() },
+        { label: image.caption ? 'Edit caption' : 'Add a caption', icon: 'text', hint: 'N', run: () => store.editCaption() },
+      )
+    }
     if (last?.year != null || last?.folder) {
       const what = [last.year != null ? dateLabel(last) : null, last.folder].filter(Boolean).join(' · ')
       items.push({ label: `Same as last: ${what}`, icon: 'repeat', hint: '.', run: () => store.applyLast() })
@@ -339,6 +344,9 @@
               <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink' : 'text-ink-faint'}">
                 {image.title ?? image.scan_id ?? image.filename}
               </span>
+              {#if image.caption}
+                <span class="shrink-0 text-ink-faint" title={image.caption}><Icon name="text" size={12} /></span>
+              {/if}
               <span class="shrink-0 tabular-nums {date ? 'text-ink-dim' : 'text-warning/80'}">{date ?? 'no date'}</span>
             </span>
           </button>

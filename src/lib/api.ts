@@ -71,7 +71,8 @@ export const updateImage = (
   month: number | null,
   precision: Precision,
   title: string | null,
-) => invoke<Image>('update_image', { id, year, month, precision, title })
+  caption: string | null,
+) => invoke<Image>('update_image', { id, year, month, precision, title, caption })
 
 export const bulkUpdate = (
   ids: number[],
@@ -79,7 +80,8 @@ export const bulkUpdate = (
   month: number | null,
   precision: Precision,
   title: string | null,
-) => invoke<number>('bulk_update', { ids, year, month, precision, title })
+  caption: string | null,
+) => invoke<number>('bulk_update', { ids, year, month, precision, title, caption })
 
 export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids })
 
