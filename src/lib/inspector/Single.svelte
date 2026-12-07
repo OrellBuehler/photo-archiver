@@ -13,6 +13,7 @@
 
   const fromImage = () => ({
     title: image.title ?? '',
+    caption: image.caption ?? '',
     year: image.year?.toString() ?? '',
     precision: image.date_precision,
     month: image.month?.toString() ?? '',
@@ -23,7 +24,7 @@
   // What the form was last filled from, to tell typed edits from stale values.
   let base = fromImage()
   let saving = false
-  const inputs: Partial<Record<MetaField, HTMLInputElement>> = $state({})
+  const inputs: Partial<Record<MetaField, HTMLInputElement | HTMLTextAreaElement>> = $state({})
 
   // The typed year and the precision switch, read together.
   const read = $derived(readYear(form.year, form.precision))
@@ -31,6 +32,7 @@
   const monthLocked = $derived(form.precision !== 'exact')
   const parsed = (): Meta => ({
     title: form.title.trim() || null,
+    caption: form.caption.trim() || null,
     year: read?.year ?? null,
     month: form.month && !monthLocked ? Number(form.month) : null,
     date_precision: read?.precision ?? 'exact',
@@ -40,6 +42,7 @@
     const m = parsed()
     return (
       m.title !== image.title ||
+      m.caption !== image.caption ||
       m.year !== image.year ||
       m.month !== image.month ||
       m.date_precision !== image.date_precision ||
@@ -75,9 +78,21 @@
     if (!field) return
     untrack(() => {
       store.refocus = null
-      inputs[field]?.focus()
-      inputs[field]?.select()
+      const el = inputs[field]
+      el?.focus()
+      // A caption is edited, not replaced: the cursor goes to its end.
+      if (field === 'caption') el?.setSelectionRange(el.value.length, el.value.length)
+      else el?.select()
     })
+  })
+
+  // The caption field is as tall as its text, up to a limit.
+  $effect(() => {
+    void form.caption
+    const el = inputs.caption
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`
   })
 
   async function commit(advance: MetaField | null = null) {
@@ -119,6 +134,19 @@
       form = fromImage()
       store.refocus = 'year'
       store.applyLast(true)
+    }
+  }
+
+  // Enter is a line break here; Ctrl or Cmd with it saves and moves on.
+  function onCaptionKey(e: KeyboardEvent) {
+    if (e.isComposing) return
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault()
+      commit('caption')
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      form = fromImage()
+      ;(e.currentTarget as HTMLElement).blur()
     }
   }
 
@@ -235,6 +263,19 @@
         />
       </label>
       <label class="flex flex-col gap-1">
+        <span class="eyebrow">Caption</span>
+        <textarea
+          bind:this={inputs.caption}
+          class="input h-auto max-h-48 min-h-[3.25rem] resize-none py-1.5 leading-snug"
+          rows="2"
+          maxlength="2000"
+          bind:value={form.caption}
+          placeholder="Who is in it, where, what happened"
+          onchange={() => commit()}
+          onkeydown={onCaptionKey}
+        ></textarea>
+      </label>
+      <label class="flex flex-col gap-1">
         <span class="eyebrow">Folder</span>
         <input
           bind:this={inputs.folder}
@@ -259,6 +300,10 @@
       <p class="text-[11px] leading-snug text-ink-faint">
         <span class="kbd">Enter</span> saves and moves to the next photo. Not sure of the year? Type
         <span class="kbd">ca 1975</span> or <span class="kbd">1970s</span>.
+      </p>
+      <p class="-mt-1 text-[11px] leading-snug text-ink-faint">
+        The caption goes into the archive copy, where photo libraries show it.
+        <span class="kbd">Ctrl</span> <span class="kbd">Enter</span> saves it and moves on.
       </p>
     </section>
 

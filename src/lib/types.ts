@@ -12,6 +12,8 @@ export interface Image {
   month: number | null
   date_precision: Precision
   title: string | null
+  /// Free text about the photo, written into its copy in the archive.
+  caption: string | null
   status: string
   organized_path: string | null
   enhanced_path: string | null

@@ -6,14 +6,17 @@
   import Thumb from '../ui/Thumb.svelte'
   import PrecisionPick from './PrecisionPick.svelte'
 
-  const blank = () => ({ title: '', year: '', precision: 'exact' as Precision, month: '', folder: '' })
+  const blank = () => ({ title: '', caption: '', year: '', precision: 'exact' as Precision, month: '', folder: '' })
   let form = $state(blank())
+  let captionEl = $state<HTMLTextAreaElement>()
 
   const ids = $derived([...store.selected])
   const read = $derived(readYear(form.year, form.precision))
   const yearValid = $derived(read !== null)
   const monthLocked = $derived(form.precision !== 'exact')
-  const hasMeta = $derived(form.title.trim() !== '' || form.year.trim() !== '' || form.month !== '')
+  const hasMeta = $derived(
+    form.title.trim() !== '' || form.caption.trim() !== '' || form.year.trim() !== '' || form.month !== '',
+  )
   const canApply = $derived(yearValid && (hasMeta || form.folder.trim() !== ''))
   const last = $derived(store.lastMeta)
   const lastLabel = $derived(
@@ -29,11 +32,21 @@
         form.month && !monthLocked ? Number(form.month) : null,
         read?.precision ?? 'exact',
         form.title.trim() || null,
+        form.caption.trim() || null,
       )
     }
     if (folder) await store.setFolderTargets(folder)
     form = blank()
   }
+
+  // The caption field is as tall as its text, up to a limit.
+  $effect(() => {
+    void form.caption
+    const el = captionEl
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`
+  })
 </script>
 
 <div class="flex h-full flex-col overflow-y-auto">
@@ -62,7 +75,7 @@
 
   <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
     <div>
-      <h3 class="eyebrow">Date, title and folder</h3>
+      <h3 class="eyebrow">Date, title, caption and folder</h3>
       <p class="mt-0.5 text-[11px] text-ink-faint">Only what you fill in changes. Filed copies move along.</p>
     </div>
     <div class="grid grid-cols-[96px_1fr] gap-2">
@@ -92,6 +105,23 @@
       <p class="-mt-1 text-[11px] text-danger">A year looks like 1978, ca 1975 or 1970s.</p>
     {/if}
     <input class="input" bind:value={form.title} placeholder="Title" onkeydown={(e) => e.key === 'Enter' && apply()} />
+    <textarea
+      bind:this={captionEl}
+      class="input h-auto max-h-48 min-h-[3.25rem] resize-none py-1.5 leading-snug"
+      rows="2"
+      maxlength="2000"
+      bind:value={form.caption}
+      placeholder="Caption — the same for all {ids.length}"
+      onkeydown={(e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+          e.preventDefault()
+          apply()
+        }
+      }}
+    ></textarea>
+    {#if form.caption.trim() !== ''}
+      <p class="-mt-1 text-[11px] leading-snug text-ink-faint">Replaces the caption each of these photos has now.</p>
+    {/if}
     <input
       class="input"
       bind:value={form.folder}
