@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import { store, type Place } from '../store.svelte'
   import { nameKey } from '../people'
   import { placeKey } from '../places'
@@ -7,7 +8,7 @@
   import Spinner from '../ui/Spinner.svelte'
 
   const f = $derived(store.filters)
-  const grid = $derived(store.view !== 'duplicates')
+  const grid = $derived(store.view !== 'duplicates' && store.view !== 'faces')
 
   function folderName(p: string | null | undefined) {
     if (!p) return ''
@@ -88,6 +89,20 @@
   </button>
 {/snippet}
 
+{#snippet unnamedFaces()}
+  <button
+    type="button"
+    onclick={() => store.openFaces()}
+    aria-current={store.view === 'faces' ? 'page' : undefined}
+    class="group flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors {store.view === 'faces'
+      ? 'bg-brand-soft text-brand'
+      : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
+  >
+    <Icon name="scanFace" size={15} class={store.view === 'faces' ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
+    <span class="min-w-0 flex-1 truncate">Unnamed faces</span>
+  </button>
+{/snippet}
+
 {#snippet facet(
   title: string,
   find: string,
@@ -97,9 +112,11 @@
   view: { all: boolean; find: string },
   make: (value: string) => Place,
   icon: string,
+  lead?: Snippet,
 )}
   <section class="flex flex-col gap-px">
     <h3 class="eyebrow mb-1 px-2">{title}</h3>
+    {#if lead}{@render lead()}{/if}
     {#if view.all && list.length > SHOWN}
       <input
         class="input mb-1 h-7"
@@ -155,8 +172,8 @@
       {/each}
     </section>
 
-    {#if people.length}
-      {@render facet('People', 'Find a person', 'Nobody called that.', people, peopleShown, peopleView, (v) => ({ person: v }), 'user')}
+    {#if people.length || total > 0}
+      {@render facet('People', 'Find a person', 'Nobody called that.', people, peopleShown, peopleView, (v) => ({ person: v }), 'user', unnamedFaces)}
     {/if}
 
     {#if places.length}

@@ -6,6 +6,9 @@ import type {
   CropRect,
   Detection,
   DuplicateGroup,
+  FaceGroup,
+  FaceOverview,
+  FaceTodo,
   FilterCountItem,
   FilterCounts,
   Image,
@@ -14,12 +17,14 @@ import type {
   ImageTimeline,
   ModelEvent,
   ModelStatus,
+  PhotoFaces,
   PlaceInfo,
   PlaceSuggestion,
   ProgressEvent,
   Region,
   Rejoin,
   Renamed,
+  Suggestion,
   Task,
 } from './types'
 
@@ -135,3 +140,18 @@ export const revealImage = (id: number) => invoke<void>('reveal_image', { id })
 export function downloadModels(keys: string[] | null, onEvent: Channel<ModelEvent>) {
   return invoke<void>('download_models', { keys, onEvent })
 }
+
+export const faceOverview = () => invoke<FaceOverview>('face_overview')
+export const facesTodo = (ids: number[] | null) => invoke<FaceTodo>('faces_todo', { ids })
+export const forgetFaces = () => invoke<number>('forget_faces')
+export const suggestNames = (id: number) => invoke<Suggestion[]>('suggest_names', { id })
+export const nameFace = (id: number, faceId: number, name: string) =>
+  invoke<Image>('name_face', { id, faceId, name })
+export const unnameFace = (id: number, faceId: number) => invoke<void>('unname_face', { id, faceId })
+
+export const faceGroups = (ignored: boolean) => invoke<FaceGroup[]>('face_groups', { ignored })
+export const ignoreFaces = (faces: number[], ignored: boolean) => invoke<void>('ignore_faces', { faces, ignored })
+export function nameFaces(name: string, faces: number[], onEvent: Channel<ProgressEvent>) {
+  return invoke<Task>('name_faces', { name, faces, onEvent })
+}
+export const photoFaces = (id: number) => invoke<PhotoFaces>('photo_faces', { id })

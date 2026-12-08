@@ -65,10 +65,24 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   again), while a single photo you pick yourself is always colourized. It runs after the scan-line repair and
   before the faces.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
-- The AI models are downloaded once on first use (about 1 GB for all six) and run locally through ONNX Runtime.
+- The AI models are downloaded once on first use (about 1 GB for all seven) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
+- **The face recognition model has a stricter licence than the app.** *Find faces* uses the `w600k_mbf` ArcFace
+  network of [InsightFace](https://github.com/deepinsight/insightface)'s `buffalo_s` pack, downloaded from
+  [`immich-app/buffalo_s`](https://huggingface.co/immich-app/buffalo_s) on Hugging Face (a copy of InsightFace's
+  pack; its model card says `license: other`, `license_name: insightface` and links to InsightFace's licence
+  section). InsightFace releases its code under MIT but states: "The pretrained models provided with this
+  library are for non-commercial research only, whether downloaded automatically or manually." Its repository
+  says the same of the models trained on its data ("available for non-commercial research purposes only") and
+  its model zoo adds "ALL models are available for non-commercial research purposes only". That is narrower than
+  this app's own licence (below), which also allows personal use: whether finding the faces in a family archive
+  counts as "non-commercial research" is for InsightFace to say, and it names an address for licensing its
+  recognition models (recognition-oss-pack@insightface.ai). Use *Find faces* only if that suits you; nothing
+  else in the app needs the model. The SCRFD face detector it also downloads (the same one *Restore faces* uses)
+  is InsightFace's SCRFD in an ONNX conversion whose Hugging Face card says Apache-2.0; InsightFace's model zoo
+  statement above covers its models too, and no separate licence for the SCRFD weights was found.
 
 <img src="docs/assets/crop.webp" width="560" alt="Cropping and straightening by hand in the large view: a crop frame, a straighten slider, a level-a-line button and a shape menu">
 
@@ -136,7 +150,7 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 - **People:** <kbd>P</kbd> jumps to *People* under the caption. Type a name and press <kbd>Enter</kbd> or a
   comma; <kbd>Backspace</kbd> on an empty line takes the last one off, <kbd>↑</kbd> <kbd>↓</kbd> choose from the
   names you used before (the most photographed first) and <kbd>Esc</kbd> closes them. <kbd>Enter</kbd> on an
-  empty line moves to the next photo. Names are free text, with no face recognition. What you type is the same
+  empty line moves to the next photo. Names are free text (the app can suggest some, see below). What you type is the same
   person as an earlier entry when it differs only in case, spaces or the way an umlaut is encoded:
   `rosa bühler`, `Rosa  Bühler ` and `ROSA BÜHLER` are one person, shown as first typed; `Rosa Buehler` is
   another (`ß` counts as `ss`). A name cannot contain a comma or semicolon, and a photo holds at most 30. <kbd>,</kbd>
@@ -165,6 +179,53 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   off. *Rename everywhere* spells a place differently on every photo; a spelling another place already has
   merges the two, after asking. A place no photo is at any more is forgotten. Photos cut from a scan start with the scan's
   place; the back of a print has none. No map and no lookup of coordinates from a name.
+- **Faces (optional):** *Find faces* (in the restore panel, for the photos chosen there, or in *Settings → People and
+  faces*, for all) looks for the faces on the filed photos. Nothing about a photo changes. It is a batch like the
+  others: it only does the photos not looked at yet, can be stopped and carries on where it stopped. The first time
+  it downloads two small models, the SCRFD detector (4 MB) and an ArcFace recognition network (14 MB), which run
+  on this computer like the other models. Faces are found on the archive copy as it is now, so a big scan is
+  searched piece by piece and the small faces of a group are not missed. For every face the app keeps where it is
+  (as a fraction of the picture, so the size of the file does not matter), how sure the detector was, and 512
+  numbers that tell faces apart. A face smaller than 40 pixels, a turned-away one or one the detector doubted is
+  kept but never used to suggest a name. **Cropping, turning, undoing or starting a photo over moves its faces**:
+  the photo then counts as *edited since*, its boxes are never drawn or written anywhere, and the next *Find faces*
+  looks again and hands what was learnt about a face (a name linked to it) on to the same face. A step that moves
+  nothing, such as *Restore colour*, does not matter; *Invert negative* does, as faces found on a negative are
+  not those of the positive. **Everything stays on this computer**: faces and their numbers
+  live in the library's database next to the photos' records and are never sent anywhere. A small picture of each
+  face is kept there as well, to show the groups. Neither the numbers nor the pictures are ever written into a
+  photo; what is written, once a face has a name, is its box and the name (*Where the faces go*, below).
+  *Settings → People and faces → Forget all faces* deletes every face, number and picture and takes the boxes out
+  of the archive copies again; the names on photos stay. Removing a photo deletes its faces with it.
+- **Suggested names:** once faces have been found, the People field offers who a face on the photo looks like, as a
+  dashed pill with a face mark and a question mark (*Rosa Bühler ?*). It is never added on its own: click it or press
+  <kbd>Tab</kbd> to add the name (which also links the name to that face), <kbd>Esc</kbd> or its cross dismisses
+  it. The app learns only from faces it can be sure of: one you named (by accepting a suggestion, or by naming a group
+  of faces) and the only usable face of a photo that has exactly one name. A name is suggested when the face is
+  clearly more like one person's faces than like anyone else's; photos edited since their faces were found, faces
+  too small to go by and names the photo already has get no suggestion. Taking a person off a photo takes the link
+  to their face with it (the face stays), and renaming a person to a name that exists merges what is known about them.
+- **Unnamed faces:** *People → Unnamed faces* in the sidebar puts the faces nobody has named into groups that look
+  like one person each, the biggest first (*Who is this? · 41 photos*), then the faces that look like nobody else.
+  Type a name (known names are offered; a group that looks like someone named already offers that name as a dashed
+  *Rosa Bühler ?*, never on its own) and *Name 41 photos* puts the person on every photo of the group, links the name
+  to each face and writes it into the archive copies. It is a batch like the others: the status bar shows it and it
+  can be stopped; a name someone already has joins that person. Click a face that is not them first to leave it
+  out; it stays unnamed. *Not a person* sets a group aside (a statue, a pattern), and *Not a person · N* at the top
+  lists what was set aside, to bring it back. Left out are faces too small to go by, faces on photos edited since
+  their faces were found (look again with *Find faces*) and the only face of a photo that has exactly one name. The
+  grouping gives the same groups every time and prefers two groups for one person over one group with two people:
+  a person across decades is often two or three groups, and naming them the same joins them. Two faces of one photo
+  are never in a group together. Grouping 20,000 faces takes a few seconds.
+- **Naming a face in the large view:** on a photo that is filed, the face button in the toolbar (or <kbd>F</kbd>)
+  outlines the faces found on its archive copy, following the zoom and pan. Click one, type a name (or click the
+  one offered: a dashed *Rosa Bühler ?* when the face looks like someone named, or a name already on the photo that
+  no face is linked to) and <kbd>Enter</kbd>: the person is put on the photo, as in the People field, and linked to
+  that face, and the box moves on to the next unnamed one. Naming a face that has a name changes the link to the new
+  person; the old name stays on the photo until you take it off in the People field. *Remove the name* unlinks a
+  face and keeps the person on the photo, and *Not a person* sets it aside. Outlines are only drawn while they are in
+  the right place: a photo edited since its faces were found, or one never searched, shows a notice and *Look
+  again* or *Find faces* instead.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
@@ -253,7 +314,7 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   photo), `digiKam:TagsList` (what Immich imports as tags; it reads neither of the others) and the UTF-16 tag
   `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
   where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
-  nobody left, the app's own entries are removed. No face regions are written.
+  nobody left, the app's own entries are removed.
 - **Where the place goes.** A place with coordinates is written as EXIF GPS (`GPSLatitude` and `GPSLongitude`
   with their N/S and E/W references, exact to a millionth of a degree, `GPSMapDatum` WGS-84), which is where
   Immich and other libraries read a photo's position; with a town, region or country it also writes XMP
@@ -267,6 +328,23 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   scan does. A place with coordinates replaces it; a place without coordinates leaves it alone. Clearing the
   place removes only what the app wrote, so a replaced position does not come back. The scan itself is never
   changed, and the app does not read a scan's GPS into a named place.
+- **Where the faces go.** A face that has a name is also written into the archive copy as a face region, in the
+  XMP of the same file and, like the names, without touching the pixels: the Metadata Working Group's
+  `mwg-rs:Regions`, which digiKam, Immich, Lightroom and exiftool read. Each region has the name, the type
+  *Face*, the middle of its box and its size as fractions of the picture, and the size in pixels of the picture
+  they apply to; the picture is taken as it is shown, turned the way its EXIF says. Faces nobody named, faces set
+  aside, the numbers that tell faces apart and the small face pictures are never written. The regions are in the
+  coordinates of the archive copy as it is now and are kept true. Naming a face, renaming a person, taking a name
+  off, a new date, another archive format and a step that moves nothing (*Restore colour*) write them again.
+  **Cropping, turning or any step that moves the picture takes them out**, because the boxes would be in the wrong
+  place; *Find faces* then writes them again, on the new picture, for the faces that keep their name, and undoing
+  back to the picture the faces were found on brings them back. *Invert negative* counts as such a step although
+  it moves nothing: a face looked for on the film is not the face on the positive, so look for the faces after
+  inverting. They are only written into XMP this app wrote itself: a file with XMP from another program is left as
+  it is. *Forget all faces* takes them out of the files.
+- **A place and named faces on one photo** go into the same file together: the place's EXIF GPS and its location
+  properties, and the face regions in the same XMP packet as the names. Changing or clearing the place leaves the
+  regions where they are, and the regions going out (a crop, *Forget all faces*) leaves the place and its GPS.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
@@ -349,7 +427,7 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view (crop and split by hand), duplicates
+  lib/views/           grid, large view (crop and split by hand, face outlines), duplicates, unnamed faces
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
@@ -357,10 +435,15 @@ src-tauri/src/       Rust backend
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
   imaging/deep.rs      photos with 16 bits per channel: reading, writing, what is kept and what is reduced
   icc.rs               colour profiles: scans converted to sRGB, the sRGB profile every copy carries
+  exif.rs              writes the date, caption, names, place and face regions into the archive copy, in place
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
-  ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
+  ml.rs                ONNX models: orient, scan lines, faces, colours, upscale, face recognition
+  faces.rs             finds faces, lines them up for the network, stores them and knows when they are out of date
+  face_commands.rs     the commands behind the faces
+  matching.rs          who a face is: the names suggested from faces linked to a name
+  grouping.rs          groups the faces nobody has named by how alike they look, and names a group
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   negative.rs          turns film negatives into positives, tells colour negatives from other scans
   snapshots.rs         per-photo undo/redo stack

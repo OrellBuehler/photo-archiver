@@ -144,6 +144,30 @@ const MIGRATIONS: &[&str] = &[
        country TEXT)",
     "ALTER TABLE images ADD COLUMN place_id INTEGER REFERENCES places(id) ON DELETE SET NULL",
     "CREATE INDEX IF NOT EXISTS idx_images_place ON images(place_id)",
+    // The faces on photos (see `faces`). A box is in fractions of the archive copy, upright.
+    // `embedding` is what the recognition network says about the face: 512 f32, little-endian.
+    // `person_id` is the name the user, or a naming of a whole group, linked to the face.
+    "CREATE TABLE IF NOT EXISTS faces (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+       x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+       score REAL NOT NULL,
+       usable INTEGER NOT NULL DEFAULT 1,
+       embedding BLOB NOT NULL,
+       person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+       ignored INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_faces_image ON faces(image_id)",
+    "CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id)",
+    // That a photo was looked at for faces, and on which geometry of its archive copy.
+    "CREATE TABLE IF NOT EXISTS face_scans (
+       image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+       token TEXT NOT NULL,
+       width INTEGER NOT NULL,
+       height INTEGER NOT NULL)",
+    // A small picture of each face, to show it in lists.
+    "CREATE TABLE IF NOT EXISTS face_crops (
+       face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
+       jpeg BLOB NOT NULL)",
 ];
 
 /// True for a scan that was split: the photos cut from it stand in for it.

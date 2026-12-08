@@ -65,6 +65,10 @@ pub const SPLIT: &str = "split";
 /// archive format the setting asks for.
 pub const CONVERT: &str = "convert";
 
+/// A batch with this step looks for the faces on the photos instead of
+/// restoring them; nothing about the photos changes.
+pub const FIND_FACES: &str = "find_faces";
+
 /// Whether `step` is already part of what an image has been through. `applied`
 /// holds the labels of the history up to where the image is now.
 fn already_done(applied: &[String], step: &str) -> bool {
@@ -176,6 +180,10 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
     let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
         if retag {
+            let regions = crate::faces::regions_of(&state.db, img.id)
+                .await
+                .ok()
+                .flatten();
             let (path, source, date, caption, people, place) = (
                 output_dir.join(&old),
                 img.source_path.clone(),
@@ -185,13 +193,14 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
                 img.place(),
             );
             tauri::async_runtime::spawn_blocking(move || {
-                crate::exif::write_provenance(
+                crate::exif::write_provenance_with(
                     &path,
                     &source,
                     date,
                     caption.as_deref(),
                     &people,
                     place.as_ref(),
+                    regions.as_ref(),
                 )
             })
             .await?;
@@ -213,13 +222,18 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
         None => None,
     };
     db::set_image_paths(&state.db, img.id, &new, enhanced.as_deref()).await?;
-    crate::exif::write_provenance(
+    let regions = crate::faces::regions_of(&state.db, img.id)
+        .await
+        .ok()
+        .flatten();
+    crate::exif::write_provenance_with(
         &output_dir.join(&new),
         &img.source_path,
         img.date(),
         img.caption.as_deref(),
         &img.people,
         img.place().as_ref(),
+        regions.as_ref(),
     );
     backs::sync(state, img, &new, Some(&old)).await?;
     log::info!("refiled image {}: {old} -> {new}", img.id);
@@ -250,6 +264,8 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", img.id)));
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
     db::clear_image_files(&state.db, img.id).await?;
+    // The faces were found on the copy that is gone.
+    crate::faces::forget_photo(&mut *state.db.acquire().await?, img.id).await?;
     Ok(())
 }
 
@@ -292,6 +308,10 @@ async fn process_image(
     }
     // What the steps write into the file; a caption, a name or a place typed meanwhile is not in it.
     let (caption, people, place) = (img.caption.clone(), img.people.clone(), img.place());
+    let regions = crate::faces::regions_of(&state.db, img_id)
+        .await
+        .ok()
+        .flatten();
     let mut organized_rel = img
         .organized_path
         .clone()
@@ -365,17 +385,27 @@ async fn process_image(
                 img.people.clone(),
                 img.place(),
             );
+            // A step that moves the picture takes the faces from where they were.
+            let regions = if crate::faces::keeps_faces(step) {
+                crate::faces::regions_of(&state.db, img_id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let did = tauri::async_runtime::spawn_blocking(move || {
                 let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
                 // Writing the pixels again drops what was in the file's EXIF.
                 if did {
-                    crate::exif::write_provenance(
+                    crate::exif::write_provenance_with(
                         &abs,
                         &source,
                         date,
                         caption.as_deref(),
                         &people,
                         place.as_ref(),
+                        regions.as_ref(),
                     );
                 }
                 Ok::<_, anyhow::Error>(did)
@@ -414,7 +444,16 @@ async fn process_image(
         drop_enhanced(state, &img).await?;
     }
     let current = fetch().await?;
-    let retag = current.caption != caption || current.people != people || current.place() != place;
+    let mut retag =
+        current.caption != caption || current.people != people || current.place() != place;
+    // A face named meanwhile is not in the file either.
+    if !retag && regions.is_some() {
+        retag = crate::faces::regions_of(&state.db, img_id)
+            .await
+            .ok()
+            .flatten()
+            != regions;
+    }
     refile(state, &current, retag).await?;
     db::refresh_status(&state.db, img_id).await?;
     // Drop the cached thumbnail so it regenerates from the new best variant.
@@ -475,19 +514,24 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
         img.place(),
     );
     let (read, written) = (from.clone(), to);
+    let regions = crate::faces::regions_of(&state.db, img.id)
+        .await
+        .ok()
+        .flatten();
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
         let pixels = imaging::open_oriented_photo(&read, imaging::keeps_depth(format))?;
         if let Err(e) = imaging::save_photo(&pixels, &written) {
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
-        crate::exif::write_provenance(
+        crate::exif::write_provenance_with(
             &written,
             &source,
             date,
             caption.as_deref(),
             &people,
             place.as_ref(),
+            regions.as_ref(),
         );
         Ok::<_, anyhow::Error>(pixels.dimensions())
     })
@@ -524,6 +568,28 @@ async fn convert_photo(
     Ok(())
 }
 
+/// One photo of a face search. A photo that cannot be read is reported as a
+/// failure of the task only: nothing about the photo itself has gone wrong.
+async fn find_faces_in(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: FIND_FACES.to_string(),
+    });
+    crate::faces::scan_photo(state, img_id).await?;
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: FIND_FACES.to_string(),
+    });
+    Ok(())
+}
+
 const ML_STEPS: &[&str] = &[
     "auto_orient",
     "remove_lines",
@@ -538,7 +604,7 @@ fn worker_count(steps: &[String]) -> usize {
     // Splitting holds whole scans in memory, a few at a time.
     if steps
         .iter()
-        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT)
+        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT || s == FIND_FACES)
     {
         return 2;
     }
@@ -577,6 +643,7 @@ pub async fn run(
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let splitting = steps.iter().any(|s| s == SPLIT);
     let converting = steps.iter().any(|s| s == CONVERT);
+    let finding = steps.iter().any(|s| s == FIND_FACES);
     let ask = Ask {
         force,
         alone: total == 1,
@@ -601,6 +668,8 @@ pub async fn run(
                     split_scan(state, task_id, img_id, channel).await
                 } else if converting {
                     convert_photo(state, task_id, img_id, channel).await
+                } else if finding {
+                    find_faces_in(state, task_id, img_id, channel).await
                 } else {
                     process_image(state, task_id, img_id, steps, ask, output_dir, channel).await
                 };
@@ -616,10 +685,12 @@ pub async fn run(
                         log::error!("task {task_id} image {img_id} failed: {msg}");
                         db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg))
                             .await?;
-                        db::set_image_failed(&state.db, img_id, &msg).await?;
-                        let _ = std::fs::remove_file(
-                            state.thumbnails_dir().join(format!("{img_id}.jpg")),
-                        );
+                        if !finding {
+                            db::set_image_failed(&state.db, img_id, &msg).await?;
+                            let _ = std::fs::remove_file(
+                                state.thumbnails_dir().join(format!("{img_id}.jpg")),
+                            );
+                        }
                         let _ = channel.send(ProgressEvent::ImageFailed {
                             task_id,
                             image_id: img_id,
@@ -2600,6 +2671,769 @@ mod tests {
     }
 
     #[test]
+    fn a_face_search_that_fails_leaves_the_photo_as_it_was() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_faces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            restore(&state, &["organize"], false).await;
+            // A model file that is not one: loading it fails, with no download.
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            std::fs::write(state.models_dir().join("scrfd.onnx"), b"not a model").unwrap();
+            let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            run(
+                &state,
+                task,
+                vec![1],
+                vec![FIND_FACES.into()],
+                false,
+                &channel,
+            )
+            .await
+            .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (0, 1));
+            // The task failed for the photo; the photo itself is as good as before.
+            let photo = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(photo.status, "organized");
+            assert!(photo.error.is_none());
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap().new,
+                vec![1]
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    async fn find_faces_of_photo(state: &AppState) -> crate::models::TaskRecord {
+        let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        run(
+            state,
+            task,
+            vec![1],
+            vec![FIND_FACES.into()],
+            false,
+            &channel,
+        )
+        .await
+        .unwrap();
+        state.finish();
+        db::get_task(&state.db, task).await.unwrap().unwrap()
+    }
+
+    /// Three filed photos whose faces were looked at: the same person on each of
+    /// them, and a face that nobody is like on the third.
+    async fn three_photos_with_faces(state: &AppState) {
+        let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        run(
+            state,
+            task,
+            vec![1, 2, 3],
+            vec!["organize".into()],
+            false,
+            &channel,
+        )
+        .await
+        .unwrap();
+        state.finish();
+        let face = |x: f32, embedding: [f32; 4]| crate::faces::NewFace {
+            x,
+            y: 0.2,
+            w: 0.2,
+            h: 0.3,
+            score: 0.9,
+            usable: true,
+            embedding: embedding.to_vec(),
+            crop: None,
+        };
+        for (id, faces) in [
+            (1, vec![face(0.1, [1.0, 0.0, 0.0, 0.0])]),
+            (2, vec![face(0.1, [0.97, 0.24, 0.0, 0.0])]),
+            (
+                3,
+                vec![
+                    face(0.1, [0.97, 0.0, 0.24, 0.0]),
+                    face(0.6, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            ),
+        ] {
+            let token = crate::faces::token_of(&state.db, id).await.unwrap();
+            crate::faces::store(&state.db, id, &token, (240, 180), &faces)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn name_the_first_group(
+        state: &AppState,
+        name: &str,
+    ) -> (crate::models::TaskRecord, Vec<(i64, i64)>) {
+        let groups = crate::grouping::build(&state.db, false).await.unwrap();
+        let work = crate::grouping::naming_work(&state.db, &groups[0].faces)
+            .await
+            .unwrap();
+        let task = db::create_task(&state.db, "[\"name_faces\"]", work.len() as i64)
+            .await
+            .unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        crate::grouping::name_faces(state, task, name, &work, &channel)
+            .await
+            .unwrap();
+        state.finish();
+        (db::get_task(&state.db, task).await.unwrap().unwrap(), work)
+    }
+
+    #[test]
+    fn face_regions_follow_the_faces_into_the_filed_copy_in_every_format() {
+        use crate::exif::read_face_regions;
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_regions_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup(&root).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, None)
+                    .await
+                    .unwrap();
+                restore(&state, &["organize"], false).await;
+                let mut rel = get().await.organized_path.unwrap();
+                // Which names and where, left to right, as the file says.
+                let said = |rel: &str| {
+                    read_face_regions(&out.join(rel)).map(|r| {
+                        assert_eq!((r.width, r.height), (240, 180));
+                        r.faces
+                            .iter()
+                            .map(|f| (f.name.clone(), (f.x * 100.0).round() as i32))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                let tagged = |rel: &str| keywords(&out.join(rel));
+                let mark = |p: &str, x: i32| (p.to_string(), x);
+
+                let face = |x: f32, e: [f32; 4]| crate::faces::NewFace {
+                    x,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    score: 0.9,
+                    usable: true,
+                    embedding: e.to_vec(),
+                    crop: None,
+                };
+                let token = crate::faces::token_of(&state.db, 1).await.unwrap();
+                crate::faces::store(
+                    &state.db,
+                    1,
+                    &token,
+                    (240, 180),
+                    &[
+                        face(0.1, [1.0, 0.0, 0.0, 0.0]),
+                        face(0.6, [0.0, 1.0, 0.0, 0.0]),
+                    ],
+                )
+                .await
+                .unwrap();
+                let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM faces ORDER BY x")
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), None);
+
+                // Naming a face puts its region into the file.
+                crate::people::set(&state.db, 1, &["Anna".to_string(), "Hans".to_string()])
+                    .await
+                    .unwrap();
+                crate::faces::link(&state.db, 1, ids[0], "anna")
+                    .await
+                    .unwrap();
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10)]));
+                assert_eq!(tagged(&rel).as_deref(), Some("Anna;Hans"));
+                crate::faces::link(&state.db, 1, ids[1], "hans")
+                    .await
+                    .unwrap();
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+
+                // Taking a name off a face takes the region out, not the person.
+                crate::faces::unlink(&state.db, 1, ids[0]).await.unwrap();
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Hans", 60)]));
+                assert_eq!(tagged(&rel).as_deref(), Some("Anna;Hans"));
+                crate::faces::link(&state.db, 1, ids[0], "anna")
+                    .await
+                    .unwrap();
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+
+                // A step that moves nothing keeps the regions; one that moves the
+                // picture takes them out, and the faces are no longer given.
+                restore(&state, &["restore_color"], false).await;
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_some());
+                let hand = CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), None);
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert_eq!(tagged(&rel).as_deref(), Some("Anna;Hans"));
+                // Names changed on the cropped photo bring no region back.
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert_eq!(said(&rel), None);
+                // Undone, the picture and its faces are where they were, redone not.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), None);
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+
+                // Turned, they are not where they were either, and undone they are.
+                crate::commands::rotate_one(&state, 1, true).await.unwrap();
+                assert_eq!(said(&rel), None);
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_none());
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+
+                // A new date moves the file, and the regions go along.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                rel = refile(&state, &get().await, false).await.unwrap().unwrap();
+                assert!(rel.contains("1980"));
+                assert_eq!(said(&rel), Some(vec![mark("Anna", 10), mark("Hans", 60)]));
+
+                // Renaming a person is the new spelling in the region.
+                crate::people::rename(&state.db, "anna", "Anni", false)
+                    .await
+                    .unwrap();
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Anni", 10), mark("Hans", 60)]));
+
+                // Another archive format keeps them.
+                let other = if format == ArchiveFormat::Png {
+                    ArchiveFormat::Tiff
+                } else {
+                    ArchiveFormat::Png
+                };
+                assert!(convert(&state, &get().await, other).await.unwrap());
+                rel = get().await.organized_path.unwrap();
+                assert!(rel.ends_with(other.ext()));
+                assert_eq!(said(&rel), Some(vec![mark("Anni", 10), mark("Hans", 60)]));
+
+                // Taking a person off the photo takes their region with them.
+                crate::people::set(&state.db, 1, &["Hans".to_string()])
+                    .await
+                    .unwrap();
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Hans", 60)]));
+                assert_eq!(tagged(&rel).as_deref(), Some("Hans"));
+
+                // Starting over from the scan files it again, with no faces and so no
+                // regions, and the names it had.
+                restore(&state, &["organize"], true).await;
+                rel = get().await.organized_path.unwrap();
+                assert_eq!(said(&rel), None);
+                assert_eq!(tagged(&rel).as_deref(), Some("Hans"));
+                let faces_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM faces")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_left, 0);
+
+                // Forgetting every face takes the regions out of the files, and leaves
+                // the names.
+                let token = crate::faces::token_of(&state.db, 1).await.unwrap();
+                crate::faces::store(
+                    &state.db,
+                    1,
+                    &token,
+                    (240, 180),
+                    &[face(0.6, [0.0, 1.0, 0.0, 0.0])],
+                )
+                .await
+                .unwrap();
+                let id: i64 = sqlx::query_scalar("SELECT id FROM faces")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+                crate::faces::link(&state.db, 1, id, "hans").await.unwrap();
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert_eq!(said(&rel), Some(vec![mark("Hans", 60)]));
+                let named = crate::faces::named_photos(&state.db).await.unwrap();
+                assert_eq!(named, [1]);
+                crate::faces::forget_all(&state.db).await.unwrap();
+                crate::commands::retag_ids(&state, &named).await.unwrap();
+                assert_eq!(said(&rel), None);
+                assert_eq!(tagged(&rel).as_deref(), Some("Hans"));
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_place_and_named_faces_are_in_one_file_and_each_survives_the_other_changing() {
+        use crate::exif::read_face_regions;
+        use crate::places::Place;
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_placefaces_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                use crate::negative::testing::*;
+                let positive = photo("after-1.webp");
+                let negative = scan(&positive, &C41, Around::Holder, true);
+                let state = setup_with(&root, 1, &negative.img).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, None)
+                    .await
+                    .unwrap();
+                restore(&state, &["organize"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                let file = out.join(&rel);
+                let size = pixels(&state, &rel).dimensions();
+                let faces_in = || read_face_regions(&file).map(|r| r.faces.len());
+                let here = |lat: f64, lon: f64| near_gps(&file, lat, lon);
+
+                let face = |x: f32, e: [f32; 4]| crate::faces::NewFace {
+                    x,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    score: 0.9,
+                    usable: true,
+                    embedding: e.to_vec(),
+                    crop: None,
+                };
+                let token = crate::faces::token_of(&state.db, 1).await.unwrap();
+                crate::faces::store(
+                    &state.db,
+                    1,
+                    &token,
+                    size,
+                    &[
+                        face(0.1, [1.0, 0.0, 0.0, 0.0]),
+                        face(0.6, [0.0, 1.0, 0.0, 0.0]),
+                    ],
+                )
+                .await
+                .unwrap();
+                let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM faces ORDER BY x")
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+                crate::people::set(&state.db, 1, &["Anna".to_string(), "Hans".to_string()])
+                    .await
+                    .unwrap();
+                for (id, who) in ids.iter().zip(["anna", "hans"]) {
+                    crate::faces::link(&state.db, 1, *id, who).await.unwrap();
+                }
+
+                // The place goes in next to the faces, in the same file.
+                let bern = Place {
+                    city: Some("Bern".into()),
+                    country: Some("Switzerland".into()),
+                    lat: Some(46.948),
+                    lon: Some(7.4474),
+                    ..place_named("Bern")
+                };
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(46.948, 7.4474);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern"));
+                assert_eq!(keywords(&file).as_deref(), Some("Anna;Hans"));
+
+                // No place any more: the faces stay, nothing of the place does.
+                crate::commands::put_at(&state, &[1], None).await.unwrap();
+                assert_eq!(faces_in(), Some(2));
+                assert_eq!((gps_of(&file), location_of(&file)), (None, None));
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(46.948, 7.4474);
+
+                // A crop moves the faces away from their boxes; the place stays.
+                let hand = CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), None);
+                here(46.948, 7.4474);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern"));
+                // Moving the place on the cropped photo does not bring the boxes back.
+                let moved = Place {
+                    lat: Some(47.0),
+                    lon: Some(8.0),
+                    ..bern.clone()
+                };
+                crate::commands::put_at(&state, &[1], Some(&moved))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), None);
+                here(47.0, 8.0);
+                // Undone, both are there.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(47.0, 8.0);
+
+                // Turning a film negative into a positive counts as moving the faces:
+                // they are looked for again, and the place is not affected.
+                restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+                assert_eq!(faces_in(), None);
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_none());
+                here(47.0, 8.0);
+                assert_eq!(keywords(&file).as_deref(), Some("Anna;Hans"));
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(47.0, 8.0);
+
+                // A new date moves the file and a renamed place is spelt anew in it,
+                // faces and all.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let moved_rel = refile(&state, &get().await, false).await.unwrap().unwrap();
+                assert!(moved_rel.contains("1980"));
+                let file = out.join(&moved_rel);
+                let r = crate::places::rename(&state.db, "bern", "Bern, Schweiz", false)
+                    .await
+                    .unwrap();
+                assert!(!r.collides);
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(location_of(&file).as_deref(), Some("Bern, Schweiz"));
+                assert_eq!(read_face_regions(&file).map(|r| r.faces.len()), Some(2));
+
+                // Forgetting the faces takes the regions out and leaves the place.
+                let all = crate::faces::named_photos(&state.db).await.unwrap();
+                crate::faces::forget_all(&state.db).await.unwrap();
+                crate::commands::retag_ids(&state, &all).await.unwrap();
+                assert_eq!(read_face_regions(&file), None);
+                near_gps(&file, 47.0, 8.0);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern, Schweiz"));
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn near_gps(path: &Path, lat: f64, lon: f64) {
+        let (a, b) = gps_of(path).expect("a position");
+        assert!((a - lat).abs() < 1e-6 && (b - lon).abs() < 1e-6, "{a}, {b}");
+    }
+
+    #[test]
+    fn naming_a_group_puts_the_person_on_every_photo_and_into_its_file() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_naming_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            assert_eq!(
+                groups.iter().map(|g| g.faces.len()).collect::<Vec<_>>(),
+                [3, 1]
+            );
+
+            let (task, work) = name_the_first_group(&state, "Anna  Müller").await;
+            assert_eq!((task.completed_images, task.failed_images), (3, 0));
+            assert_eq!(work.len(), 3);
+            assert_eq!(task.status, "completed");
+            for id in 1..=3 {
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.people.0, ["Anna Müller"]);
+                let rel = img.organized_path.unwrap();
+                let file = state.output_dir().join(rel);
+                assert_eq!(keywords(&file).as_deref(), Some("Anna Müller"));
+                // The face is a region of the file, the stranger on photo 3 is none.
+                let regions = crate::exif::read_face_regions(&file).unwrap();
+                assert_eq!(
+                    regions
+                        .faces
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["Anna Müller"]
+                );
+            }
+            // Each of the three faces is linked, the stranger on photo 3 is not.
+            let linked: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM faces WHERE person_id IS NOT NULL")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            assert_eq!(linked, 3);
+            // What is left to name is that one face.
+            let left = crate::grouping::build(&state.db, false).await.unwrap();
+            assert_eq!(left.iter().map(|g| g.faces.len()).collect::<Vec<_>>(), [1]);
+
+            // Naming it with the same name, differently spelled, is the same person.
+            let rest = crate::grouping::naming_work(&state.db, &left[0].faces)
+                .await
+                .unwrap();
+            let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            crate::grouping::name_faces(&state, task, "anna müller", &rest, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let people: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM people")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(people, 1);
+            let img = db::get_image(&state.db, 3).await.unwrap().unwrap();
+            assert_eq!(img.people.0, ["Anna Müller"]);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_edited_since_its_faces_were_found_is_not_named_and_the_others_are() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_naming_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            let work = crate::grouping::naming_work(&state.db, &groups[0].faces)
+                .await
+                .unwrap();
+            // Photo 2 is cropped after the group was shown.
+            let hand = CropRect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.5,
+                h: 0.5,
+            };
+            crate::commands::crop_one(&state, 2, 0.0, hand)
+                .await
+                .unwrap();
+            let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            crate::grouping::name_faces(&state, task, "Anna", &work, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (2, 1));
+            let people = |id| {
+                let state = &state;
+                async move {
+                    db::get_image(&state.db, id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .people
+                        .0
+                }
+            };
+            assert_eq!(people(1).await, ["Anna"]);
+            assert!(people(2).await.is_empty());
+            assert_eq!(people(3).await, ["Anna"]);
+            // Looking at it again later puts it in the groups again.
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap().stale,
+                vec![2]
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_face_without_its_small_picture_has_it_cut_from_the_photo() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_facecrop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let face: i64 = sqlx::query_scalar("SELECT id FROM faces WHERE image_id = 1")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            let kept = |state: &AppState| {
+                let pool = state.db.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM face_crops WHERE face_id = ?",
+                    )
+                    .bind(face)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(kept(&state).await, 0);
+            let jpeg = crate::faces::crop_of(&state, face).await.unwrap();
+            let small = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((small.width(), small.height()), (112, 112));
+            assert_eq!(kept(&state).await, 1);
+            // The next time it is read back, not cut again.
+            assert_eq!(crate::faces::crop_of(&state, face).await.unwrap(), jpeg);
+            // The pictures go with the faces.
+            crate::faces::forget_all(&state.db).await.unwrap();
+            assert_eq!(kept(&state).await, 0);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn naming_can_be_stopped_and_names_nobody_after_that() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_naming_stop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            state.cancel.store(true, Ordering::SeqCst);
+            let (task, _) = name_the_first_group(&state, "Anna").await;
+            assert_eq!(task.status, "cancelled");
+            assert_eq!((task.completed_images, task.failed_images), (0, 0));
+            let named: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_people")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(named, 0);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR (may be empty) and PHOTO_ARCHIVER_FACE_PHOTOS (with twain_1871.jpg)"]
+    fn the_real_models_find_the_faces_of_a_filed_photo_and_notice_that_it_was_edited() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_realfaces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            std::fs::copy(
+                photos.join("twain_1871.jpg"),
+                state.source_dir().unwrap().join("SCAN_0001.jpg"),
+            )
+            .unwrap();
+            // The models are shared with the other tests: copy what is there in.
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                if models.join(f).exists() {
+                    std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+                }
+            }
+            restore(&state, &["organize"], false).await;
+            let t = find_faces_of_photo(&state).await;
+            assert_eq!((t.completed_images, t.failed_images), (1, 0));
+            let o = crate::faces::overview(&state.db).await.unwrap();
+            assert_eq!((o.photos, o.scanned, o.stale, o.faces), (1, 1, 0, 1));
+            // Nothing left to do: a second search finds nothing new to look at.
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap(),
+                Default::default()
+            );
+
+            // The face is named, then the photo is cropped: its box is stale, the
+            // name is not forgotten, and looking again hands it on to the same face.
+            crate::people::add(&state.db, &[1], &["Mark".to_string()])
+                .await
+                .unwrap();
+            sqlx::query("UPDATE faces SET person_id = (SELECT id FROM people)")
+                .execute(&state.db)
+                .await
+                .unwrap();
+            let first: i64 = sqlx::query_scalar("SELECT id FROM faces")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            restore(&state, &["crop"], false).await;
+            let todo = crate::faces::todo(&state.db, None).await.unwrap();
+            assert_eq!((todo.new.len(), todo.stale), (0, vec![1]));
+            find_faces_of_photo(&state).await;
+            let (id, person): (i64, Option<i64>) =
+                sqlx::query_as("SELECT id, person_id FROM faces")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            assert_eq!(id, first);
+            assert!(person.is_some());
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap(),
+                Default::default()
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn inverting_comes_first_among_the_steps_that_look_at_the_picture() {
         let at = |step: &str| STEP_ORDER.iter().position(|s| *s == step).unwrap();
         assert!(at("orient") < at(INVERT_NEGATIVE));
@@ -2679,6 +3513,245 @@ mod tests {
                 pixels(&state, &get().await.organized_path.unwrap()),
                 scanned
             );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR, PHOTO_ARCHIVER_FACE_PHOTOS (with lincoln_tad.jpg) and PHOTO_ARCHIVER_REGIONS_OUT (an empty folder for the files)"]
+    fn the_real_models_find_faces_that_are_written_as_regions_and_found_again_after_a_crop() {
+        use crate::exif::read_face_regions;
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_realregions_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            let out = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_REGIONS_OUT").unwrap());
+            std::fs::copy(
+                photos.join("lincoln_tad.jpg"),
+                state.source_dir().unwrap().join("SCAN_0001.jpg"),
+            )
+            .unwrap();
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+            }
+            crate::scan::scan_source(&state.db, state.source_dir().unwrap())
+                .await
+                .unwrap();
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let file = state.output_dir().join(&rel);
+            let export = |label: &str| {
+                std::fs::copy(&file, out.join(format!("{label}.jpg"))).unwrap();
+            };
+            let find = || async {
+                let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+                let channel = Channel::new(|_| Ok(()));
+                run(
+                    &state,
+                    task,
+                    vec![1],
+                    vec![FIND_FACES.into()],
+                    false,
+                    &channel,
+                )
+                .await
+                .unwrap();
+                state.finish();
+            };
+            find().await;
+            let faces: Vec<(i64, f32, f32, f32, f32)> =
+                sqlx::query_as("SELECT id, x, y, w, h FROM faces ORDER BY x")
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+            println!("faces found: {faces:?}");
+            assert_eq!(faces.len(), 2);
+            assert_eq!(read_face_regions(&file), None);
+            // The compressed picture, which the regions must leave as it is.
+            let scan_data = |file: &Path| {
+                let bytes = std::fs::read(file).unwrap();
+                let sos = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+                bytes[sos..].to_vec()
+            };
+            let before = scan_data(&file);
+
+            // Naming the faces writes them into the file.
+            for (face, name) in faces.iter().zip(["Abraham Lincoln", "Tad Lincoln"]) {
+                crate::people::add(&state.db, &[1], &[name.to_string()])
+                    .await
+                    .unwrap();
+                crate::faces::link(&state.db, 1, face.0, name)
+                    .await
+                    .unwrap();
+            }
+            crate::commands::retag_ids(&state, &[1]).await.unwrap();
+            let named = read_face_regions(&file).unwrap();
+            println!("regions: {named:?}");
+            assert_eq!(named.faces.len(), 2);
+            assert!(scan_data(&file) == before, "the picture was changed");
+            export("named");
+
+            // Cropped by hand, the faces are not where they were: no regions.
+            let hand = CropRect {
+                x: 0.15,
+                y: 0.2,
+                w: 0.8,
+                h: 0.6,
+            };
+            crate::commands::crop_one(&state, 1, 0.0, hand)
+                .await
+                .unwrap();
+            assert_eq!(read_face_regions(&file), None);
+            export("cropped");
+
+            // Looked for again, the same faces keep their names and are written as
+            // regions of the cropped picture.
+            find().await;
+            let after = read_face_regions(&file).unwrap();
+            println!("regions after the crop: {after:?}");
+            assert_eq!(after.faces.len(), 2);
+            assert_eq!(
+                after
+                    .faces
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Abraham Lincoln", "Tad Lincoln"]
+            );
+            assert_ne!((after.width, after.height), (named.width, named.height));
+            export("found_again");
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR and PHOTO_ARCHIVER_FACE_PHOTOS (with the portraits of twain and douglass)"]
+    fn the_real_models_group_portraits_of_two_people_and_each_is_named_at_once() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_realgroups_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 6).await;
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            let files = [
+                "twain_1871.jpg",
+                "douglass_1856.jpg",
+                "twain_1883.jpg",
+                "douglass_1879.jpg",
+                "twain_1890.jpg",
+                "douglass_met.jpg",
+            ];
+            for (i, f) in files.iter().enumerate() {
+                std::fs::copy(
+                    photos.join(f),
+                    state
+                        .source_dir()
+                        .unwrap()
+                        .join(format!("SCAN_{:04}.jpg", i + 1)),
+                )
+                .unwrap();
+            }
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                if models.join(f).exists() {
+                    std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+                }
+            }
+            // The scans were replaced after the library was made: scan again.
+            crate::scan::scan_source(&state.db, state.source_dir().unwrap())
+                .await
+                .unwrap();
+            let ids: Vec<i64> = (1..=6).collect();
+            let task = db::create_task(&state.db, "[]", 6).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            run(
+                &state,
+                task,
+                ids.clone(),
+                vec!["organize".into()],
+                false,
+                &channel,
+            )
+            .await
+            .unwrap();
+            state.finish();
+            let task = db::create_task(&state.db, "[]", 6).await.unwrap();
+            run(&state, task, ids, vec![FIND_FACES.into()], false, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let o = crate::faces::overview(&state.db).await.unwrap();
+            println!("{o:?}");
+            let t = std::time::Instant::now();
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            println!("{} groups in {:?}", groups.len(), t.elapsed());
+            for g in &groups {
+                let names: Vec<String> = sqlx::query_scalar(
+                    "SELECT i.filename FROM faces f JOIN images i ON i.id = f.image_id WHERE f.id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(serde_json::to_string(&g.faces).unwrap())
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+                println!("group of {}: {names:?}", g.faces.len());
+            }
+            assert_eq!(
+                groups.iter().map(|g| g.faces.len()).collect::<Vec<_>>(),
+                [3, 3]
+            );
+            // Each group is one of the two people, and naming it names all three photos.
+            for g in &groups {
+                let work = crate::grouping::naming_work(&state.db, &g.faces)
+                    .await
+                    .unwrap();
+                let mut odd = Vec::new();
+                for w in &work {
+                    let file: String =
+                        sqlx::query_scalar("SELECT filename FROM images WHERE id = ?")
+                            .bind(w.0)
+                            .fetch_one(&state.db)
+                            .await
+                            .unwrap();
+                    let n: u32 = file[5..9].parse().unwrap();
+                    odd.push(n % 2 == 1);
+                }
+                assert!(odd.iter().all(|o| *o == odd[0]), "{work:?}");
+                let odd = odd[0];
+                let name = if odd {
+                    "Mark Twain"
+                } else {
+                    "Frederick Douglass"
+                };
+                let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+                crate::grouping::name_faces(&state, task, name, &work, &channel)
+                    .await
+                    .unwrap();
+                state.finish();
+            }
+            assert!(crate::grouping::build(&state.db, false)
+                .await
+                .unwrap()
+                .is_empty());
+            let twain: Vec<i64> = sqlx::query_scalar(
+                "SELECT ip.image_id FROM image_people ip JOIN people p ON p.id = ip.person_id
+                 WHERE p.name = 'Mark Twain'",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+            assert_eq!(twain.len(), 3);
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
