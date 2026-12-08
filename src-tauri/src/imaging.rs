@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{
-    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage,
+    DynamicImage, ExtendedColorType, GrayImage, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader, Limits, Luma, Rgb, RgbImage,
 };
 use imageproc::distance_transform::Norm;
 use imageproc::geometric_transformations::{
@@ -16,6 +17,7 @@ use imageproc::region_labelling::{connected_components, Connectivity};
 use rayon::prelude::*;
 use tiff::encoder::colortype::RGB8;
 use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder};
+use tiff::tags::Tag;
 
 use crate::models::CropRect;
 
@@ -69,13 +71,26 @@ impl ArchiveFormat {
     }
 }
 
-/// Decode any photo we take in. A HEIC is told by its content, since an iPhone
-/// photo is sometimes renamed.
+/// Decode any photo we take in, in sRGB: a colour profile the file declares is
+/// converted from (see `icc`). A HEIC is told by its content, since an iPhone
+/// photo is sometimes renamed, and is converted by its own decoder.
 pub(crate) fn open_image(path: &Path) -> Result<DynamicImage> {
     if crate::heic::is_heif(path) {
         return Ok(DynamicImage::ImageRgb8(crate::heic::decode(path)?));
     }
-    Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let png = reader.format() == Some(ImageFormat::Png);
+    // What `ImageReader::decode` does, with the profile read on the way.
+    let mut decoder = reader.into_decoder()?;
+    let mut limits = Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let mut profile = decoder.icc_profile().ok().flatten();
+    if profile.is_none() && png {
+        profile = crate::icc::png_chunks_profile(path);
+    }
+    let img = DynamicImage::from_decoder(decoder)?;
+    Ok(crate::icc::to_srgb(img, profile.as_deref()))
 }
 
 pub(crate) fn open_rgb(path: &Path) -> Result<RgbImage> {
@@ -106,9 +121,12 @@ pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
         .into_dimensions()?)
 }
 
+/// The photo as a JPEG, with the sRGB profile its numbers are in.
 pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY).write_image(
+    let mut encoder = JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY);
+    encoder.set_icc_profile(crate::icc::srgb().to_vec())?;
+    encoder.write_image(
         img.as_raw(),
         img.width(),
         img.height(),
@@ -120,27 +138,33 @@ pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {
 /// Deflate with a predictor: the predictor is what lets it shrink a photograph.
 fn encode_tiff(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    TiffEncoder::new(&mut buf)?
+    let mut tiff = TiffEncoder::new(&mut buf)?
         .with_compression(Compression::Deflate(DeflateLevel::Balanced))
-        .with_predictor(Predictor::Horizontal)
-        .write_image::<RGB8>(img.width(), img.height(), img.as_raw())?;
+        .with_predictor(Predictor::Horizontal);
+    let mut image = tiff.new_image::<RGB8>(img.width(), img.height())?;
+    image
+        .encoder()
+        .write_tag(Tag::IccProfile, crate::icc::srgb())?;
+    image.write_data(img.as_raw())?;
     Ok(buf.into_inner())
 }
 
 fn encode_png(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive)
-        .write_image(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            ExtendedColorType::Rgb8,
-        )?;
+    let mut encoder =
+        PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive);
+    encoder.set_icc_profile(crate::icc::srgb().to_vec())?;
+    encoder.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        ExtendedColorType::Rgb8,
+    )?;
     Ok(buf)
 }
 
 /// Write the photo in the format its file name says: JPEG unless it ends in
-/// `.tif` or `.png`. All of it is 8-bit RGB.
+/// `.tif` or `.png`. All of it is 8-bit RGB, with an sRGB profile.
 pub(crate) fn save_rgb(img: &RgbImage, path: &Path) -> Result<()> {
     let bytes = match ArchiveFormat::of(path) {
         ArchiveFormat::Jpeg => encode_jpeg(img)?,

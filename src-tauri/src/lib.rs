@@ -7,6 +7,7 @@ mod exif;
 mod gazetteer;
 mod hash;
 mod heic;
+mod icc;
 mod imaging;
 mod ml;
 mod models;

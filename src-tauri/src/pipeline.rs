@@ -863,6 +863,63 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A scan in Adobe RGB, filed and turned upright by the first step: the copy
+    /// has the sRGB colours it stands for, the undo state before the step still
+    /// has the scan's own profile and opens as the same colours, and redoing the
+    /// step from it gives the same photo again.
+    #[test]
+    fn a_scan_in_adobe_rgb_comes_out_in_srgb() {
+        use crate::icc::testing::*;
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+        use moxcms::ColorProfile;
+
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_profile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let truth = tiles();
+            let adobe = ColorProfile::new_adobe_rgb();
+            let icc = adobe.encode().unwrap();
+            // The scanner says the photo lies on its side.
+            let scan = write_tagged(
+                &state.source_dir().unwrap(),
+                "SCAN_0001.jpg",
+                &in_profile(&image::imageops::rotate270(&truth), &adobe),
+                Some(&icc),
+            );
+            let mut md = Metadata::new();
+            md.set_tag(ExifTag::Orientation(vec![6]));
+            md.write_to_file(&scan).unwrap();
+
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path;
+            let filed = state.output_dir().join(rel.unwrap());
+            assert_eq!(profile_in(&filed), Some(icc.clone()), "filed as it is");
+
+            restore(&state, &["organize", "orient"], false).await;
+            assert_eq!(profile_in(&filed).as_deref(), Some(crate::icc::srgb()));
+            let upright = crate::imaging::open_rgb(&filed).unwrap();
+            assert!(
+                tile_error(&upright, &truth) <= 6,
+                "{}",
+                tile_error(&upright, &truth)
+            );
+
+            // One step back is the copy as it was filed, in the scan's own profile.
+            assert!(snapshots::restore_to(&state, 1, 0, &filed).await.unwrap());
+            assert_eq!(profile_in(&filed), Some(icc));
+            let before = crate::imaging::open_oriented(&filed).unwrap();
+            assert!(tile_error(&before, &truth) <= 6);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_crop_by_hand_counts_as_crop_and_straighten() {
         let done = |applied: &[&str], step| {

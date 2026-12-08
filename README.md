@@ -211,8 +211,17 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   from how they look now, removes the old file and keeps every step: older undo states stay as they were
   saved and are converted when you go back to them. It can be stopped, and converting to JPEG is the one way
   that loses quality. Your scans are never touched.
-- **Everything is 8-bit RGB**, in every format: a 16-bit scan is reduced to 8 bits when it is opened, and no
-  colour profile is embedded. TIFF and PNG hold exactly what the JPEG would, without the compression loss.
+- **Everything is 8-bit RGB**, in every format: a 16-bit scan is reduced to 8 bits when it is opened. TIFF and
+  PNG hold exactly what the JPEG would, without the compression loss.
+- **Colour profiles.** The app works in sRGB. A scan that says it is in another profile (Adobe RGB, ProPhoto,
+  Display P3, a scanner's own, a grey profile on a greyscale scan; in a JPEG, TIFF, PNG or WebP) is converted
+  to sRGB when it is opened, so its colours come out as they were meant to; so does a PNG that only gives a
+  gamma and primaries. A scan with no profile, or with an sRGB one, is read exactly as it is. A profile that is
+  damaged, or does not fit the picture, is ignored and the scan taken as sRGB. Every copy the app writes
+  (archive copies in all three formats, the cut-outs of a split scan, the upscale) carries an sRGB profile of
+  about 600 bytes, which stays in the file when the metadata is written again. A JPEG scan filed with no step
+  is copied as it is and so keeps its own profile; the first step that saves it again converts it. Thumbnails
+  carry none.
 - **The date, the source path and the caption** are written into all three (PNG EXIF in its standard `eXIf`
   chunk) and written again after every step, edit and undo. Other tags from the scan, such as the scanner
   model, stay only in a JPEG that was filed and left as it is.
@@ -327,6 +336,7 @@ src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
+  icc.rs               colour profiles: scans converted to sRGB, the sRGB profile every copy carries
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them

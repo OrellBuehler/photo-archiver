@@ -474,4 +474,80 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A scan with a profile of its own is copied as it is when it is filed as a
+    /// JPEG, so it keeps the profile; the other formats get it converted. The first
+    /// step that saves the JPEG again converts from the profile, once.
+    #[test]
+    fn a_scan_with_its_own_profile_is_converted_once() {
+        use crate::icc::testing::*;
+        use crate::imaging::crop_by_hand;
+        use crate::models::CropRect;
+        use moxcms::ColorProfile;
+
+        let dir = temp_dir("organize");
+        let adobe = ColorProfile::new_adobe_rgb();
+        let icc = adobe.encode().unwrap();
+        let truth = tiles();
+        let scan = write_tagged(
+            &dir,
+            "SCAN_0001.jpg",
+            &in_profile(&truth, &adobe),
+            Some(&icc),
+        );
+        let out = dir.join("archive");
+        let june = date(Some(1978), Some(6), Precision::Exact);
+        let file = |format| {
+            organize(
+                &scan,
+                "1978/SCAN_0001.jpg",
+                &out,
+                None,
+                june,
+                None,
+                &[],
+                None,
+                "a_1",
+                format,
+            )
+            .unwrap()
+        };
+
+        let filed = out.join(file(ArchiveFormat::Jpeg));
+        assert_eq!(profile_in(&filed), Some(icc.clone()), "copied as it is");
+        let whole = CropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        crop_by_hand(&filed, 0.0, whole).unwrap();
+        assert_eq!(profile_in(&filed).as_deref(), Some(crate::icc::srgb()));
+        let first = open_rgb(&filed).unwrap();
+        assert!(
+            tile_error(&first, &truth) <= 6,
+            "{}",
+            tile_error(&first, &truth)
+        );
+        crop_by_hand(&filed, 0.0, whole).unwrap();
+        let second = open_rgb(&filed).unwrap();
+        assert!(tile_error(&second, &first) <= 3, "converted a second time");
+
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let filed = out.join(file(format));
+            assert_eq!(profile_in(&filed).as_deref(), Some(crate::icc::srgb()));
+            let pixels = open_rgb(&filed).unwrap();
+            assert!(tile_error(&pixels, &truth) <= 6, "{format:?}");
+        }
+
+        // The back of a print is a scan too.
+        for name in ["b_back.png", "b_back.jpg"] {
+            let back = out.join(name);
+            file_back(&scan, "1978/SCAN_0001.jpg", &back, june, 1).unwrap();
+            assert_eq!(profile_in(&back).as_deref(), Some(crate::icc::srgb()));
+            let turned = image::imageops::rotate270(&open_rgb(&back).unwrap());
+            assert!(tile_error(&turned, &truth) <= 6, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
