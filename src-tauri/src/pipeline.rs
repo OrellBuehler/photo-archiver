@@ -476,8 +476,8 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     );
     let (read, written) = (from.clone(), to);
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
-        let pixels = imaging::open_oriented(&read)?;
-        if let Err(e) = imaging::save_rgb(&pixels, &written) {
+        let pixels = imaging::open_oriented_photo(&read, imaging::keeps_depth(format))?;
+        if let Err(e) = imaging::save_photo(&pixels, &written) {
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
@@ -698,12 +698,20 @@ mod tests {
 
     /// `scans` copies of `img` as the scans in the source folder.
     async fn setup_with(root: &Path, scans: usize, img: &RgbImage) -> AppState {
+        setup_from(root, |source| {
+            for n in 1..=scans {
+                crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
+            }
+        })
+        .await
+    }
+
+    /// The scans in the source folder are what `write` puts there.
+    async fn setup_from(root: &Path, write: impl FnOnce(&Path)) -> AppState {
         let (source, data) = (root.join("scans"), root.join("data"));
         std::fs::create_dir_all(&source).unwrap();
         std::fs::create_dir_all(data.join("thumbnails")).unwrap();
-        for n in 1..=scans {
-            crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
-        }
+        write(&source);
         let db = db::init_pool(&data).await.unwrap();
         crate::scan::scan_source(&db, source.clone()).await.unwrap();
         AppState {
@@ -915,6 +923,243 @@ mod tests {
             assert_eq!(profile_in(&filed), Some(icc));
             let before = crate::imaging::open_oriented(&filed).unwrap();
             assert!(tile_error(&before, &truth) <= 6);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A faded 16-bit scan of a print on white paper: narrow tones with detail
+    /// in the low bits, and two specks of dust.
+    fn deep_scan() -> crate::imaging::Rgb16Image {
+        let mut img = crate::imaging::Rgb16Image::from_fn(240, 180, |x, y| {
+            if (30..210).contains(&x) && (30..150).contains(&y) {
+                let t = (x - 30) as f64 / 179.0 + (y - 30) as f64 / 400.0;
+                let v = 22_000.0 + 9_000.0 * t + ((x * 7 + y * 3) % 40) as f64;
+                Rgb([(v + 300.0) as u16, v as u16, (v * 0.9) as u16])
+            } else {
+                Rgb([65_535; 3])
+            }
+        });
+        for (x, y) in [(90, 70), (150, 110)] {
+            for dx in 0..2 {
+                img.put_pixel(x + dx, y, Rgb([4_000; 3]));
+            }
+        }
+        img
+    }
+
+    fn depth(path: &Path) -> u8 {
+        crate::imaging::bits_per_channel(path).unwrap()
+    }
+
+    fn deep(path: &Path) -> crate::imaging::Rgb16Image {
+        match crate::imaging::open_photo(path).unwrap() {
+            crate::imaging::Photo::Sixteen(img) => img,
+            crate::imaging::Photo::Eight(_) => panic!("{path:?} has 8 bits"),
+        }
+    }
+
+    /// A 16-bit scan is filed, restored, undone, redone, started over, converted
+    /// between formats and refiled under another date, and never loses its bits
+    /// until a format with 8 asks for it.
+    #[test]
+    fn a_16_bit_scan_keeps_its_bits_through_every_step_and_every_change_of_file() {
+        use crate::imaging::{save_photo, Photo};
+        for (format, other) in [
+            (ArchiveFormat::Tiff, ArchiveFormat::Png),
+            (ArchiveFormat::Png, ArchiveFormat::Tiff),
+        ] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_deep_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let scan = deep_scan();
+                let state = setup_from(&root, |source| {
+                    save_photo(&Photo::Sixteen(scan.clone()), &source.join("SCAN_0001.tif"))
+                        .unwrap();
+                })
+                .await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+
+                // Filed as it is, in 16 bits.
+                restore(&state, &["organize"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                assert!(rel.ends_with(ext), "{rel}");
+                let filed = out.join(&rel);
+                assert_eq!(depth(&filed), 16);
+                assert!(deep(&filed) == scan, "filed pixel for pixel");
+                let first = deep(&filed);
+
+                // Every classic step of a restore.
+                restore(
+                    &state,
+                    &[
+                        "organize",
+                        "orient",
+                        "crop",
+                        "deskew",
+                        "restore_color",
+                        "remove_dust",
+                    ],
+                    false,
+                )
+                .await;
+                assert_eq!(depth(&filed), 16, "{ext}: after the steps");
+                let done = deep(&filed);
+                assert!(done.width() < 240 && done.height() < 180, "cropped");
+                let spread = |img: &crate::imaging::Rgb16Image| {
+                    let g: Vec<u16> = img.pixels().map(|p| p[1]).collect();
+                    g.iter().max().unwrap() - g.iter().min().unwrap()
+                };
+                assert!(
+                    spread(&done) > 2 * 9_000,
+                    "colour restored: {}",
+                    spread(&done)
+                );
+                let mut tones: Vec<u16> = done.pixels().map(|p| p[1]).collect();
+                tones.sort_unstable();
+                tones.dedup();
+                assert!(tones.len() > 1_000, "{} tones", tones.len());
+
+                // Every state in the history is a 16-bit file.
+                let last = db::max_snapshot_seq(&state.db, 1).await.unwrap();
+                assert!(last >= 3, "{last} steps");
+                for seq in 0..=last {
+                    let snapshot = out.join(snapshot_rel(&state, seq).await);
+                    assert_eq!(depth(&snapshot), 16, "state {seq}");
+                }
+                assert!(deep(&out.join(snapshot_rel(&state, 0).await)) == first);
+
+                // Undo, redo and a jump back keep the bits of the state they return to.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&filed), 16);
+                assert!(deep(&filed) == deep(&out.join(snapshot_rel(&state, last - 1).await)));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done);
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == first, "back to the filed copy");
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done);
+
+                // A crop by hand and a turn on top of it.
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.6,
+                    h: 0.6,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&filed), 16, "after a crop by hand");
+                crate::imaging::rotate(&filed, true).unwrap();
+                assert_eq!(depth(&filed), 16, "after a turn");
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done, "undone to before the crop by hand");
+
+                // A new date moves the file; the metadata goes with it, the bits stay.
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, Some("Am See".into()))
+                    .await
+                    .unwrap();
+                let moved = refile(&state, &get().await, true).await.unwrap().unwrap();
+                assert_eq!(moved, format!("organized/1978/1978-06_SCAN_0001_1.{ext}"));
+                let filed = out.join(&moved);
+                assert_eq!(depth(&filed), 16, "refiled");
+                assert!(deep(&filed) == done);
+                assert_eq!(
+                    text(&filed, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Am See")
+                );
+                assert_eq!(
+                    crate::icc::testing::profile_in(&filed).as_deref(),
+                    Some(crate::icc::srgb())
+                );
+
+                // The other format with 16 bits keeps them, and the old file goes.
+                convert(&state, &get().await, other).await.unwrap();
+                let now = out.join(get().await.organized_path.unwrap());
+                assert_eq!(ArchiveFormat::of(&now), other);
+                assert!(!filed.exists());
+                assert_eq!(depth(&now), 16, "converted to {}", other.ext());
+                assert!(deep(&now) == done);
+                assert_eq!(
+                    text(&now, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Am See")
+                );
+                // An undo from there is a state saved in the first format.
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&now), 16, "undone across the formats");
+                assert!(deep(&now) == first);
+
+                // A JPEG has 8: the copy is written again reduced, and no further.
+                convert(&state, &get().await, ArchiveFormat::Jpeg)
+                    .await
+                    .unwrap();
+                let jpg = out.join(get().await.organized_path.unwrap());
+                assert_eq!(depth(&jpg), 8);
+                assert!(!now.exists());
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&jpg), 8, "undone to a state of 16 bits, written as 8");
+                assert_eq!(
+                    pixels(&state, &get().await.organized_path.unwrap()).dimensions(),
+                    done.dimensions()
+                );
+
+                // Start over: the scan is filed again, in 16 bits.
+                set_format(&state, format);
+                let img = get().await;
+                reset_image(&state, &img).await.unwrap();
+                restore(&state, &["organize"], false).await;
+                let again = out.join(get().await.organized_path.unwrap());
+                assert_eq!(depth(&again), 16, "started over");
+                assert!(deep(&again) == scan);
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// With a JPEG archive a 16-bit scan is reduced when it is filed.
+    #[test]
+    fn a_16_bit_scan_is_filed_as_8_bits_in_a_jpeg_archive() {
+        use crate::imaging::{save_photo, Photo};
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_deep_jpg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let scan = deep_scan();
+            let state = setup_from(&root, |source| {
+                save_photo(&Photo::Sixteen(scan.clone()), &source.join("SCAN_0001.tif")).unwrap();
+            })
+            .await;
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let filed = state.output_dir().join(&rel);
+            assert!(rel.ends_with(".jpg"));
+            assert_eq!(depth(&filed), 8);
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

@@ -96,18 +96,16 @@ fn a_scanner_orientation_is_baked_into_a_16_bit_photo() {
     use little_exif::exif_tag::ExifTag;
     use little_exif::metadata::Metadata;
     let img = deepen(&scene(61, 43));
-    // A PNG carries the tag as a text chunk that scanners do not write; only
-    // a TIFF is tested.
-    for ext in ["tif"] {
-        let got = through16("orient", ext, &img, |p| {
-            let mut md = Metadata::new_from_path(p).unwrap();
-            md.set_tag(ExifTag::Orientation(vec![6]));
-            md.write_to_file(p).unwrap();
-            assert_eq!(crate::exif::read_orientation(p), Some(6), "{ext}: tag");
-            orient(p)
-        });
-        assert!(got == image::imageops::rotate90(&img), "{ext}");
-    }
+    // A PNG carries the tag as a text chunk that scanners do not write; only a
+    // TIFF is tested.
+    let got = through16("orient", "tif", &img, |p| {
+        let mut md = Metadata::new_from_path(p).unwrap();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(p).unwrap();
+        assert_eq!(crate::exif::read_orientation(p), Some(6), "tag");
+        orient(p)
+    });
+    assert!(got == image::imageops::rotate90(&img));
 }
 
 #[test]
@@ -469,4 +467,80 @@ fn a_scan_with_no_film_picture_is_refused_at_16_bits_too() {
         sixteen(open_photo(&path).unwrap()) == grey,
         "left as it was"
     );
+}
+
+#[test]
+fn the_photo_is_turned_in_place_by_quarters_keeping_its_depth() {
+    let img = deepen(&scene(61, 43));
+    for (quarters, want) in [
+        (1, image::imageops::rotate90(&img)),
+        (2, image::imageops::rotate180(&img)),
+        (3, image::imageops::rotate270(&img)),
+        (4, img.clone()),
+        (0, img.clone()),
+    ] {
+        let got = through16("turn", "tif", &img, |p| turn(p, quarters));
+        assert!(got == want, "{quarters} quarter turns");
+    }
+}
+
+/// What only looks at a photo sees the 8-bit photo it reduces to: its thumbnail,
+/// the preview, the hash that finds duplicates.
+#[test]
+fn a_16_bit_photo_is_looked_at_as_the_8_bit_photo_it_reduces_to() {
+    let deep = deepen(&scene(300, 220));
+    let eight = reduce(&deep);
+    let dir = temp("steps_looked_at");
+    let (tif, png, plain) = (
+        dir.join("deep.tif"),
+        dir.join("deep.png"),
+        dir.join("plain.png"),
+    );
+    save_photo(&Photo::Sixteen(deep.clone()), &tif).unwrap();
+    save_photo(&Photo::Sixteen(deep.clone()), &png).unwrap();
+    save_photo(&Photo::Eight(eight.clone()), &plain).unwrap();
+
+    // Duplicates are found: the same scan is the same hash, and a 16-bit scan and
+    // its 8-bit copy are a bit or two apart, far inside what counts as a duplicate.
+    let hash = |p: &Path| crate::hash::decode(&crate::hash::phash(p).unwrap()).unwrap();
+    assert_eq!(hash(&tif).dist(&hash(&png)), 0);
+    assert!(hash(&tif).dist(&hash(&plain)) <= 3);
+    assert!(hash(&png).dist(&hash(&plain)) <= 3);
+
+    // The thumbnail is a JPEG of the photo, as it would be of the 8-bit one.
+    for path in [&tif, &png] {
+        let thumb = crate::thumbnails::ensure_thumbnail(path, &dir.join("thumb.jpg"), 100).unwrap();
+        let _ = std::fs::remove_file(dir.join("thumb.jpg"));
+        let want =
+            crate::thumbnails::ensure_thumbnail(&plain, &dir.join("thumb8.jpg"), 100).unwrap();
+        let _ = std::fs::remove_file(dir.join("thumb8.jpg"));
+        let (got, want) = (
+            image::load_from_memory(&thumb).unwrap().into_rgb8(),
+            image::load_from_memory(&want).unwrap().into_rgb8(),
+        );
+        assert!(got.dimensions() == want.dimensions() && got.width() <= 100);
+        let mean = got
+            .as_raw()
+            .iter()
+            .zip(want.as_raw())
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .sum::<f64>()
+            / got.as_raw().len() as f64;
+        assert!(mean < 0.6, "the thumbnail is {mean} levels away on average");
+    }
+
+    // A TIFF is shown as a JPEG; a PNG, which a webview shows, as the file it is.
+    let shown = displayable(&tif).unwrap();
+    assert_eq!(&shown[..2], &[0xff, 0xd8]);
+    assert_eq!(
+        {
+            let shown = image::load_from_memory(&shown).unwrap();
+            (shown.width(), shown.height())
+        },
+        (300, 220)
+    );
+    assert_eq!(displayable(&png).unwrap(), std::fs::read(&png).unwrap());
+    assert_eq!(dimensions(&png).unwrap(), (300, 220));
+    assert_eq!(dimensions(&tif).unwrap(), (300, 220));
+    assert!(open_rgb(&tif).unwrap() == eight);
 }

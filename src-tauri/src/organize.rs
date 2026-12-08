@@ -5,7 +5,9 @@ use anyhow::Result;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::exif;
-use crate::imaging::{open_oriented, open_turned, save_rgb, ArchiveFormat};
+use crate::imaging::{
+    keeps_depth, open_oriented_photo, open_turned_photo, save_photo, ArchiveFormat,
+};
 use crate::places::Place;
 
 /// Photos are restored in parallel. Creating a folder for one while pruning the
@@ -75,7 +77,7 @@ pub fn organize(
     let decoded = if copy_as_is {
         None
     } else {
-        Some(open_oriented(source_abs)?)
+        Some(open_oriented_photo(source_abs, keeps_depth(format))?)
     };
     {
         let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,7 +85,7 @@ pub fn organize(
             std::fs::create_dir_all(parent)?;
         }
         match &decoded {
-            Some(img) => save_rgb(img, &dest)?,
+            Some(img) => save_photo(img, &dest)?,
             None => {
                 std::fs::copy(source_abs, &dest)?;
             }
@@ -127,7 +129,11 @@ pub fn file_back(
     let decoded = if copy_as_is {
         None
     } else {
-        Some(open_turned(source_abs, turn)?)
+        Some(open_turned_photo(
+            source_abs,
+            turn,
+            keeps_depth(ArchiveFormat::of(dest)),
+        )?)
     };
     {
         let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,7 +141,7 @@ pub fn file_back(
             std::fs::create_dir_all(parent)?;
         }
         match &decoded {
-            Some(img) => save_rgb(img, dest)?,
+            Some(img) => save_photo(img, dest)?,
             None => {
                 std::fs::copy(source_abs, dest)?;
             }
@@ -191,7 +197,7 @@ pub fn move_file(output_dir: &Path, from_rel: &str, to_rel: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imaging::open_rgb;
+    use crate::imaging::{open_rgb, save_rgb};
 
     fn date(year: Option<i64>, month: Option<i64>, precision: Precision) -> PhotoDate {
         PhotoDate::new(year, month, precision)
@@ -318,6 +324,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The back of a print scanned with 16 bits is filed with them, turned, in a
+    /// format that has them; a JPEG has 8.
+    #[test]
+    fn the_back_of_a_16_bit_print_keeps_its_bits_where_the_format_does() {
+        use crate::imaging::{bits_per_channel, open_photo, save_photo, Photo, Rgb16Image};
+        let dir = std::env::temp_dir().join(format!("pa_org_back16_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = Rgb16Image::from_fn(40, 30, |x, y| {
+            image::Rgb([
+                x as u16 * 1500 + 7,
+                y as u16 * 2000 + 3,
+                31_000 + (x + y) as u16,
+            ])
+        });
+        let june = date(Some(1978), Some(6), Precision::Exact);
+        let scan = dir.join("SCAN_0002.tif");
+        save_photo(&Photo::Sixteen(img.clone()), &scan).unwrap();
+        for (ext, deep) in [("tif", true), ("png", true), ("jpg", false)] {
+            let dest = dir.join(format!("back.{ext}"));
+            file_back(&scan, "1978/SCAN_0002.tif", &dest, june, 1).unwrap();
+            assert_eq!(bits_per_channel(&dest).unwrap(), if deep { 16 } else { 8 });
+            if let (true, Photo::Sixteen(got)) = (deep, open_photo(&dest).unwrap()) {
+                assert!(
+                    got == image::imageops::rotate90(&img),
+                    "{ext}: turned, to the bit"
+                );
+            }
+        }
+        // Filed as a photo in each format likewise.
+        for (format, bits) in [
+            (ArchiveFormat::Tiff, 16),
+            (ArchiveFormat::Png, 16),
+            (ArchiveFormat::Jpeg, 8),
+        ] {
+            let rel = organize(
+                &scan,
+                "SCAN_0002.tif",
+                &dir.join("archive"),
+                None,
+                june,
+                None,
+                &[],
+                None,
+                "SCAN_0002_2",
+                format,
+            )
+            .unwrap();
+            assert_eq!(
+                bits_per_channel(&dir.join("archive").join(rel)).unwrap(),
+                bits
+            );
         }
     }
 

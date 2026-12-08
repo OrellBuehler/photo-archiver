@@ -161,14 +161,6 @@ impl Photo {
         }
     }
 
-    /// Bits per channel.
-    pub(crate) fn bits(&self) -> u8 {
-        match self {
-            Photo::Eight(_) => 8,
-            Photo::Sixteen(_) => 16,
-        }
-    }
-
     /// The photo in grey, 8 bits.
     pub(crate) fn gray8(&self) -> GrayImage {
         match self {

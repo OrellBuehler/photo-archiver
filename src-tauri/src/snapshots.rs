@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::db;
-use crate::imaging::{open_oriented, save_rgb, ArchiveFormat};
+use crate::imaging::{keeps_depth, open_oriented_photo, save_photo, ArchiveFormat};
 use crate::state::AppState;
 
 fn snap_rel(image_id: i64, seq: i64, organized_abs: &Path) -> String {
@@ -128,8 +128,11 @@ pub async fn restore_to(
         std::fs::copy(&src, organized_abs)?;
     } else {
         let to = organized_abs.to_path_buf();
-        tauri::async_runtime::spawn_blocking(move || save_rgb(&open_oriented(&src)?, &to))
-            .await??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let deep = keeps_depth(ArchiveFormat::of(&to));
+            save_photo(&open_oriented_photo(&src, deep)?, &to)
+        })
+        .await??;
     }
     Ok(true)
 }

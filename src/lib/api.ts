@@ -57,6 +57,7 @@ export const manualCrop = (id: number, angle: number, rect: CropRect) =>
   invoke<Image>('manual_crop', { id, angle, rect })
 
 export const looksLikeNegative = (id: number) => invoke<boolean>('looks_like_negative', { id })
+export const archiveDepth = (id: number) => invoke<number | null>('archive_depth', { id })
 export const detectRegions = (id: number) => invoke<Detection>('detect_regions', { id })
 export const splitScan = (id: number, regions: Region[]) => invoke<Image[]>('split_scan', { id, regions })
 export const rejoinScan = (id: number, force: boolean) => invoke<Rejoin>('rejoin_scan', { id, force })

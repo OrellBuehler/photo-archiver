@@ -310,7 +310,7 @@ pub fn orient(path: &Path, model_dir: &Path) -> Result<bool> {
         }
     }
     if best.0 != 0 {
-        save_rgb(&rotate_k(&img, best.0), path)?;
+        crate::imaging::turn(path, best.0)?;
     }
     Ok(true)
 }

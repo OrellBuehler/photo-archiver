@@ -193,6 +193,18 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
     save_photo(&out, path)
 }
 
+/// Turn the photo `quarters` quarter turns clockwise, in place, keeping its depth.
+pub(crate) fn turn(path: &Path, quarters: usize) -> Result<()> {
+    let photo = open_photo(path)?;
+    let out = match quarters % 4 {
+        1 => on_photo!(photo, |img| image::imageops::rotate90(img)),
+        2 => on_photo!(photo, |img| image::imageops::rotate180(img)),
+        3 => on_photo!(photo, |img| image::imageops::rotate270(img)),
+        _ => return Ok(()),
+    };
+    save_photo(&out, path)
+}
+
 // ─── EXIF auto-orientation (bake rotation into pixels, drop the tag) ──────────
 
 pub fn orient(path: &Path) -> Result<()> {
