@@ -31,6 +31,9 @@
   } = $props()
 
   let wrap = $state<HTMLDivElement>()
+  let box = $state<HTMLDivElement>()
+  // Opens upwards when the list would not fit under the field.
+  let up = $state(false)
   let focused = $state(false)
   // Places are offered when the field is empty, once something is typed, or
   // when asked for with the arrow keys.
@@ -63,6 +66,16 @@
   }
 
   const options = $derived(focused && wanted ? suggestions : [])
+
+  $effect(() => {
+    if (!options.length) return
+    untrack(() => {
+      const r = box?.getBoundingClientRect()
+      if (!r) return
+      const below = window.innerHeight - 40 - r.bottom
+      up = below < 200 && r.top > below
+    })
+  })
   const named = $derived(draft.name.trim() !== '')
   const where = $derived(draft.picked && placeKey(draft.picked.name) === placeKey(draft.name) ? whereIs(draft.picked) : '')
   const here = $derived(!!saved && placeKey(saved.name) === placeKey(draft.name))
@@ -202,7 +215,7 @@
       Enter spells it this way on {plural(Math.max(shared, 1), 'photo')}. Esc leaves it as it is.
     </p>
   {:else}
-    <div class="relative">
+    <div class="relative" bind:this={box}>
       <input
         bind:this={input}
         bind:value={draft.name}
@@ -224,7 +237,7 @@
         <ul
           id="place-options"
           role="listbox"
-          class="absolute top-full right-0 left-0 z-20 mt-1 max-h-56 overflow-y-auto rounded-[6px] border border-line bg-surface-2 p-1 shadow-[var(--shadow-lg)]"
+          class="absolute right-0 left-0 z-20 max-h-56 overflow-y-auto rounded-[6px] border border-line bg-surface-2 p-1 shadow-[var(--shadow-lg)] {up ? 'bottom-full mb-1' : 'top-full mt-1'}"
           onmousedown={(e) => e.preventDefault()}
         >
           {#each options as s, i (i)}
