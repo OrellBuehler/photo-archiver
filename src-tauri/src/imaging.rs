@@ -263,11 +263,20 @@ pub fn crop(path: &Path) -> Result<()> {
     };
     let (minx, miny, maxx, maxy) = blob.bbox;
 
-    let m = 5i64;
-    let x0 = (minx as i64 - m).max(0) as u32;
-    let y0 = (miny as i64 - m).max(0) as u32;
-    let x1 = ((maxx as i64 + m).min(w as i64 - 1)) as u32;
-    let y1 = ((maxy as i64 + m).min(h as i64 - 1)) as u32;
+    // A little bed is kept around a print, so no edge of it is cut. A picture in a
+    // dark surround is trimmed from within instead (see `trim_surround`): what is
+    // left of the surround there would show as a black frame.
+    let (x0, y0, x1, y1) = if white_bg {
+        let m = 5i64;
+        (
+            (minx as i64 - m).max(0) as u32,
+            (miny as i64 - m).max(0) as u32,
+            ((maxx as i64 + m).min(w as i64 - 1)) as u32,
+            ((maxy as i64 + m).min(h as i64 - 1)) as u32,
+        )
+    } else {
+        trim_surround(&gray, bg, blob.bbox)
+    };
     let cw = x1 - x0 + 1;
     let ch = y1 - y0 + 1;
 
@@ -322,6 +331,118 @@ fn border_median_luma(gray: &GrayImage) -> u8 {
     }
     vals.sort_unstable();
     vals[vals.len() / 2]
+}
+
+/// How far in from the box of a picture in a dark surround its edges are looked
+/// for, as a share of the picture's short side.
+const SURROUND_REACH: f64 = 0.06;
+/// How much lighter than the pixel two further out the edge of a picture is at
+/// least. A picture that merely gets lighter inwards does not come near it.
+const SURROUND_RISE: f32 = 12.0;
+
+/// The box of a picture in a dark surround (the mount of a slide, the rebate of a
+/// film frame, the lid of a scanner), given the box `bbox` of what is lighter than
+/// the surround. That box lies on the first light that is clearly more than the
+/// surround, which leaves a rim where the edge is soft, and the wedges of the
+/// surround that the rounded corners of a slide's opening leave. So each side is
+/// moved in to where the picture has its light, and then the four sides together
+/// until each corner is picture. A side without such an edge, or corners that the
+/// reach does not clear, are left as the plain box with a little margin.
+fn trim_surround(gray: &GrayImage, bg: u8, bbox: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (minx, miny, maxx, maxy) = bbox;
+    let (w, h) = (maxx - minx + 1, maxy - miny + 1);
+    let (iw, ih) = gray.dimensions();
+    let m = 5i64;
+    let plain = (
+        (minx as i64 - m).max(0) as u32,
+        (miny as i64 - m).max(0) as u32,
+        ((maxx as i64 + m).min(iw as i64 - 1)) as u32,
+        ((maxy as i64 + m).min(ih as i64 - 1)) as u32,
+    );
+    let reach = ((w.min(h) as f64 * SURROUND_REACH) as u32).max(4);
+    if w < 8 * reach || h < 8 * reach {
+        return plain;
+    }
+    let at = |x: u32, y: u32| gray.get_pixel(x, y)[0] as f32;
+    // The mean light of a line, over the middle half of its picture side.
+    let (xs, ys) = ((minx + w / 4, maxx - w / 4), (miny + h / 4, maxy - h / 4));
+    let column = |x: u32| (ys.0..=ys.1).map(|y| at(x, y)).sum::<f32>() / (ys.1 - ys.0 + 1) as f32;
+    let row = |y: u32| (xs.0..=xs.1).map(|x| at(x, y)).sum::<f32>() / (xs.1 - xs.0 + 1) as f32;
+    // The box can lie inside the soft edge or exactly on a hard one, so the lines
+    // are read from a little outside of it.
+    const OUTSIDE: u32 = 4;
+    let span = 2 * reach + OUTSIDE;
+    let starts = [
+        minx.saturating_sub(OUTSIDE),
+        (maxx + OUTSIDE).min(iw - 1),
+        miny.saturating_sub(OUTSIDE),
+        (maxy + OUTSIDE).min(ih - 1),
+    ];
+    let profiles = [
+        (0..span).map(|i| column(starts[0] + i)).collect::<Vec<_>>(),
+        (0..span).map(|i| column(starts[1] - i)).collect(),
+        (0..span).map(|i| row(starts[2] + i)).collect(),
+        (0..span).map(|i| row(starts[3] - i)).collect(),
+    ];
+    let mut depth = [0u32; 4];
+    for (d, p) in depth.iter_mut().zip(&profiles) {
+        // The edge is where the light first rises; the picture has its light where
+        // the rise has died down. What the picture does further in is not looked at.
+        let rise: Vec<f32> = p.windows(3).map(|v| v[2] - v[0]).collect();
+        // The lines begin in the surround; a picture that touches the scan's edge
+        // has none to cut off.
+        let Some(first) = rise.iter().position(|&r| r >= SURROUND_RISE) else {
+            return plain;
+        };
+        if p[0] >= bg as f32 + 2.0 * SURROUND_RISE {
+            return plain;
+        }
+        let mut top = 0.0f32;
+        let ended = rise[first..].iter().position(|&r| {
+            top = top.max(r);
+            r < top * 0.5
+        });
+        match ended {
+            Some(n) if ((first + n) as u32) < reach + OUTSIDE => *d = (first + n) as u32 + 1,
+            _ => return plain,
+        }
+    }
+    let (l, r) = (starts[0] + depth[0], starts[1] - depth[1]);
+    let (t, b) = (starts[2] + depth[2], starts[3] - depth[3]);
+
+    // A corner is picture when it is about as light as the picture inside it. One
+    // that is as dark as the surround there is the picture's own dark corner.
+    let block = |cx: u32, cy: u32| {
+        let mut sum = 0.0;
+        for dy in 0..3 {
+            for dx in 0..3 {
+                sum += at(
+                    (cx + dx).saturating_sub(1).min(iw - 1),
+                    (cy + dy).saturating_sub(1).min(ih - 1),
+                );
+            }
+        }
+        sum / 9.0
+    };
+    let inset = 2 * reach;
+    let bg = bg as f32;
+    let corners = [
+        ((l, t), (l + inset, t + inset)),
+        ((r, t), (r - inset, t + inset)),
+        ((l, b), (l + inset, b - inset)),
+        ((r, b), (r - inset, b - inset)),
+    ];
+    let wedge_free = |s: u32| {
+        corners.iter().all(|&((cx, cy), (rx, ry))| {
+            let inside = block(rx, ry) - bg;
+            let step = |c: u32, to: u32| if to > c { c + s } else { c - s };
+            inside < 2.0 * SURROUND_RISE || block(step(cx, rx), step(cy, ry)) - bg >= 0.6 * inside
+        })
+    };
+    match (0..=reach).find(|&s| wedge_free(s)) {
+        Some(s) => (l + s, t + s, r - s, b - s),
+        None => plain,
+    }
 }
 
 /// A connected foreground region of a mask.
@@ -1469,6 +1590,152 @@ mod tests {
             out.get_pixel(20, 20)[0] > 150,
             "{:?}",
             out.get_pixel(20, 20)
+        );
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A picture of a landscape: a sky that is light at the horizon, hills, and
+    /// a dark foreground in the lower left.
+    fn landscape(w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| {
+            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            if v < 0.6 {
+                let t = v / 0.6;
+                Rgb([
+                    (110.0 + 110.0 * t) as u8,
+                    (150.0 + 70.0 * t) as u8,
+                    (215.0 + 10.0 * t) as u8,
+                ])
+            } else if u < 0.3 && v > 0.8 {
+                Rgb([22, 30, 20])
+            } else {
+                let t = (v - 0.6) / 0.4;
+                Rgb([
+                    (90.0 - 40.0 * t + 30.0 * u) as u8,
+                    (130.0 - 50.0 * t) as u8,
+                    (70.0 - 30.0 * t) as u8,
+                ])
+            }
+        })
+    }
+
+    /// A slide or film frame: `picture` in a dark surround of `w` × `h`, in an
+    /// opening with rounded corners of radius `radius` and an edge that is soft
+    /// by `soft` pixels.
+    fn mounted(
+        picture: &RgbImage,
+        w: u32,
+        h: u32,
+        radius: f32,
+        soft: f32,
+        surround: u8,
+    ) -> (RgbImage, (u32, u32)) {
+        let (pw, ph) = picture.dimensions();
+        let (ox, oy) = ((w - pw) / 2, (h - ph) / 2);
+        let out = RgbImage::from_fn(w, h, |x, y| {
+            // Distance inside the rounded rectangle of the opening: > 0 inside.
+            let (dx, dy) = (
+                (x as f32 + 0.5 - ox as f32).min((ox + pw) as f32 - x as f32 - 0.5),
+                (y as f32 + 0.5 - oy as f32).min((oy + ph) as f32 - y as f32 - 0.5),
+            );
+            let inside = if dx < radius && dy < radius {
+                radius - ((radius - dx).hypot(radius - dy))
+            } else {
+                dx.min(dy)
+            };
+            let k = (0.5 + inside / soft.max(0.01)).clamp(0.0, 1.0);
+            let px = if (ox..ox + pw).contains(&x) && (oy..oy + ph).contains(&y) {
+                *picture.get_pixel(x - ox, y - oy)
+            } else {
+                Rgb([surround; 3])
+            };
+            Rgb([0, 1, 2].map(|c| (surround as f32 * (1.0 - k) + px[c] as f32 * k) as u8))
+        });
+        (out, (ox, oy))
+    }
+
+    /// How far the four edge lines of `out` are from the same lines of `picture`,
+    /// whose pixel `(dx, dy)` is the top left of `out`, for the nearest `(dx, dy)`.
+    fn edge_error(out: &RgbImage, picture: &RgbImage) -> f32 {
+        let (w, h) = out.dimensions();
+        let (pw, ph) = picture.dimensions();
+        let (sx, sy) = (pw - w, ph - h);
+        let line = |dx: u32, dy: u32, points: &mut dyn Iterator<Item = (u32, u32)>| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for (x, y) in points {
+                for c in 0..3 {
+                    let d =
+                        out.get_pixel(x, y)[c] as f32 - picture.get_pixel(x + dx, y + dy)[c] as f32;
+                    sum += d.abs();
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let mut best = f32::MAX;
+        for dx in [sx / 2, sx.div_ceil(2)] {
+            for dy in [sy / 2, sy.div_ceil(2)] {
+                let worst = [
+                    line(dx, dy, &mut (0..w).map(|x| (x, 0))),
+                    line(dx, dy, &mut (0..w).map(|x| (x, h - 1))),
+                    line(dx, dy, &mut (0..h).map(|y| (0, y))),
+                    line(dx, dy, &mut (0..h).map(|y| (w - 1, y))),
+                ]
+                .into_iter()
+                .fold(0.0, f32::max);
+                best = best.min(worst);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn crop_leaves_only_the_picture_of_a_slide_in_its_mount() {
+        let dir = std::env::temp_dir().join("pa_imaging_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = landscape(440, 300);
+        for (name, radius, soft, surround) in [
+            ("square", 0.0, 0.01, 6u8),
+            ("round", 28.0, 0.01, 6),
+            ("soft", 0.0, 5.0, 6),
+            ("round and soft", 28.0, 5.0, 6),
+            ("round and soft in a grey mount", 28.0, 5.0, 40),
+        ] {
+            let (scan, _) = mounted(&picture, 640, 480, radius, soft, surround);
+            let p = dir.join("slide.png");
+            save_rgb(&scan, &p).unwrap();
+            crop(&p).unwrap();
+            let out = open_rgb(&p).unwrap();
+            let (w, h) = out.dimensions();
+            // A rounded opening costs a few pixels all round; nothing more.
+            assert!(
+                (416..=440).contains(&w) && (276..=300).contains(&h),
+                "{name}: {w}x{h}"
+            );
+            let error = edge_error(&out, &picture);
+            assert!(
+                error < 12.0,
+                "{name}: {w}x{h}, edges are {error} off the picture"
+            );
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    #[test]
+    fn crop_does_not_cut_into_a_picture_lying_against_the_scan_edge() {
+        let dir = std::env::temp_dir().join("pa_imaging_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Only its free sides are cut.
+        let picture = landscape(440, 300);
+        let mut scan = RgbImage::from_pixel(640, 480, Rgb([4, 4, 4]));
+        image::imageops::replace(&mut scan, &picture, 0, 0);
+        let p = dir.join("corner.png");
+        save_rgb(&scan, &p).unwrap();
+        crop(&p).unwrap();
+        let (w, h) = image::image_dimensions(&p).unwrap();
+        assert!(
+            (440..=448).contains(&w) && (300..=308).contains(&h),
+            "{w}x{h}"
         );
         std::fs::remove_file(&p).unwrap();
     }

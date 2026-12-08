@@ -9,6 +9,7 @@ mod heic;
 mod imaging;
 mod ml;
 mod models;
+mod negative;
 mod organize;
 mod people;
 mod pipeline;
@@ -131,6 +132,7 @@ pub fn run() {
             commands::image_stats,
             commands::list_image_ids,
             commands::get_thumbnail,
+            commands::looks_like_negative,
             commands::start_batch,
             commands::cancel_task,
             commands::list_tasks,
