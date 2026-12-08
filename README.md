@@ -184,7 +184,8 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   others: it only does the photos not looked at yet, can be stopped and carries on where it stopped. The first time
   it downloads two small models, the SCRFD detector (4 MB) and an ArcFace recognition network (14 MB), which run
   on this computer like the other models. Faces are found on the archive copy as it is now, so a big scan is
-  searched piece by piece and the small faces of a group are not missed. For every face the app keeps where it is
+  searched piece by piece and the small faces of a group are not missed. A copy with 16 bits per channel is
+  searched from an 8-bit version of it, which leaves the copy as it is. For every face the app keeps where it is
   (as a fraction of the picture, so the size of the file does not matter), how sure the detector was, and 512
   numbers that tell faces apart. A face smaller than 40 pixels, a turned-away one or one the detector doubted is
   kept but never used to suggest a name. **Cropping, turning, undoing or starting a photo over moves its faces**:
@@ -341,7 +342,8 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   back to the picture the faces were found on brings them back. *Invert negative* counts as such a step although
   it moves nothing: a face looked for on the film is not the face on the positive, so look for the faces after
   inverting. They are only written into XMP this app wrote itself: a file with XMP from another program is left as
-  it is. *Forget all faces* takes them out of the files.
+  it is. *Forget all faces* takes them out of the files. In a copy with 16 bits per channel, and in a JPEG that
+  carries a colour profile, writing or taking out the regions leaves the pixels, the depth and the profile alone.
 - **A place and named faces on one photo** go into the same file together: the place's EXIF GPS and its location
   properties, and the face regions in the same XMP packet as the names. Changing or clearing the place leaves the
   regions where they are, and the regions going out (a crop, *Forget all faces*) leaves the place and its GPS.
