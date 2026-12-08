@@ -1140,6 +1140,8 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 }
 
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod pins;
 
 #[cfg(test)]
