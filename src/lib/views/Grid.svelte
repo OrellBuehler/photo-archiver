@@ -36,6 +36,7 @@
         { label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() },
         { label: image.caption ? 'Edit caption' : 'Add a caption', icon: 'text', hint: 'N', run: () => store.editCaption() },
         { label: image.people.length ? 'Edit people' : 'Add people', icon: 'user', hint: 'P', run: () => store.editPeople() },
+        { label: image.place ? 'Edit place' : 'Add a place', icon: 'mapPin', hint: 'L', run: () => store.editPlace() },
       )
     }
     if (n === 1 && image.back_id != null) {
@@ -383,6 +384,9 @@
               </span>
               {#if image.people.length}
                 <span class="shrink-0 text-ink-faint" title={image.people.join(', ')}><Icon name="user" size={12} /></span>
+              {/if}
+              {#if image.place}
+                <span class="shrink-0 text-ink-faint" title={image.place}><Icon name="mapPin" size={12} /></span>
               {/if}
               {#if image.caption}
                 <span class="shrink-0 text-ink-faint" title={image.caption}><Icon name="text" size={12} /></span>

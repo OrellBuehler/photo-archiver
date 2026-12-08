@@ -34,6 +34,13 @@ export interface Image {
   parts: number
   /// Who is on the photo, in the order added.
   people: string[]
+  /// Where it was taken: the name of its place, and what is known of the place.
+  place: string | null
+  place_lat: number | null
+  place_lon: number | null
+  place_city: string | null
+  place_state: string | null
+  place_country: string | null
   /// The print this scan is the back of. A back is only reached from its print.
   back_of: number | null
   /// The scan that is the back of this print.
@@ -52,6 +59,8 @@ export interface ImageFilters {
   folder?: string | null
   /// Photos this person is on.
   person?: string | null
+  /// Photos taken at the place with this name.
+  place?: string | null
   search?: string | null
   sort?: string | null
   year_unknown: boolean
@@ -104,7 +113,25 @@ export interface Rejoin {
   edited: number
 }
 
-/// What renaming a person came to; see `renamePerson`.
+/// A place as the field holds it and the file keeps it: a name, and its
+/// position and the town it is in when they are known.
+export interface PlaceInfo {
+  name: string
+  lat: number | null
+  lon: number | null
+  city: string | null
+  state: string | null
+  country: string | null
+}
+
+/// What the place field offers: a place used before, with how many photos are
+/// there, or a town, with none.
+export interface PlaceSuggestion {
+  place: PlaceInfo
+  photos: number | null
+}
+
+/// What renaming a person or a place came to; see `renamePerson`.
 export interface Renamed {
   name: string
   /// Someone else already has that name, so nothing changed yet.
@@ -142,6 +169,8 @@ export interface FilterCounts {
   folders: FilterCountItem[]
   /// Everyone on a photo, the most photographed first.
   people: FilterCountItem[]
+  /// Every place a photo was taken at, the most photographed first.
+  places: FilterCountItem[]
   total: number
   /// Scans that were split into photos; they are not part of any other count.
   split_scans: number
@@ -249,7 +278,15 @@ export interface PipelineStep {
 // these are the optional clean-up steps on that copy, in run order.
 export const PIPELINE_STEPS: PipelineStep[] = [
   { key: 'orient', label: 'Auto-rotate', hint: 'Apply the rotation the scanner recorded', icon: 'rotateSquare' },
-  { key: 'crop', label: 'Crop borders', hint: 'Trim scan margins, level crooked prints', icon: 'crop' },
+  {
+    key: 'invert_negative',
+    label: 'Invert negative',
+    hint: 'Turn a film negative into a positive',
+    icon: 'contrast',
+    optIn: true,
+    note: 'For scans of film negatives only. Every photo it is ticked for is inverted, negative or not, so it is left out of the recipes. The orange of colour film is taken from the film around the picture, or from the picture itself.',
+  },
+  { key: 'crop', label: 'Crop borders', hint: 'Trim scan margins and mounts, level crooked prints', icon: 'crop' },
   { key: 'auto_orient', label: 'Smart orient', hint: 'Detect which way is up', icon: 'image', model: true, modelKey: 'resnet50' },
   { key: 'deskew', label: 'Straighten', hint: 'Level photos whose lines clearly lean', icon: 'scanLine' },
   { key: 'restore_color', label: 'Restore colour', hint: 'Fix fading and contrast', icon: 'palette' },

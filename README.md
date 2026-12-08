@@ -42,7 +42,8 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Step | What it does |
 | --- | --- |
 | Auto-rotate | Applies the rotation the scanner recorded in EXIF |
-| Crop borders | Trims the white or black scanner margin and turns a crooked print upright |
+| Invert negative | Turns a scan of a film negative into a positive; optional, never part of a recipe |
+| Crop borders | Trims the white or black scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright |
 | Straighten | Levels photos whose lines clearly lean |
 | Restore colour | Lifts fading and removes colour casts (CLAHE + white balance) |
 | Remove dust | Paints out specks and small scratches |
@@ -69,7 +70,31 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
 
+
 <img src="docs/assets/crop.webp" width="560" alt="Cropping and straightening by hand in the large view: a crop frame, a straighten slider, a level-a-line button and a shape menu">
+
+### Film negatives and slides
+
+Scan the film as it is, in colour and without the scanner's own inversion, and tick *Invert negative*.
+
+- It finds the colour of the film itself, the orange of a colour negative, from the clear border around the
+  picture or, when the scan has none, from the picture. It takes that out of each colour, turns the picture
+  over the way film responds to light (not as 255 minus the value), and sets the black and white points of each
+  colour, so the orange cast is gone and greys stay grey. Black-and-white film is turned over the same way and
+  stays neutral.
+- The holder, the border of the film and the light table around the picture come out black, so *Crop borders*
+  can cut them away. That is why the step runs before the crop, and right after *Auto-rotate*.
+- It is ticked by hand and is not part of any recipe, *Everything* included: every photo it is ticked for is
+  inverted, negative or not. When the one photo you have picked looks like a colour negative, the restore panel
+  says so and offers to tick the step. That is a guess from the colours only; black-and-white negatives are not
+  recognised, and nothing is skipped for you in a batch, so pick the negatives yourself.
+- *Crop borders* also trims a slide or a film frame lying in a dark mount: the black surround, the corners the
+  opening rounds off and a soft edge. Prints on a white scanner bed are cropped as before.
+- Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
+  piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
+- Not done: film-stock profiles, dust removal by infrared, and anything beyond 8 bits per colour, so very
+  dense parts of a thin or underexposed negative come out noisy and a little cyan. A scan with no film picture in
+  it fails with a message instead of coming out wrong.
 
 ### Several photos on one scan
 
@@ -119,6 +144,26 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   Select several photos to add names to all of them or to take one off. Click a name to spell it differently
   on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
   more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
+- **Places:** <kbd>L</kbd> jumps to *Place* under the people. Type where the photo was taken, as free text
+  (`Chalet Meier`, `Bei Oma`, `Interlaken`). The field offers the places you used before, the most
+  photographed first, and then towns from a list that comes with the app: about 238,000 towns of 500 people and
+  up from all over the world, with their region and country. Typing `zurich`, `Zürich` or `zuerich` finds the
+  same town, `Munich` finds `München`, and the town is filled in with its coordinates, region and country. The
+  list is part of the app: nothing is looked up online. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Enter</kbd> takes
+  the marked one, and <kbd>Enter</kbd> with nothing marked saves and moves to the next photo. A place does not
+  need coordinates; type or paste them in the second field if you know them: `46.6242, 8.0414`,
+  `46.6242 N 8.0414 E`, `46°37'27"N 8°02'29"E` or a Google Maps address with `@46.6242,8.0414`. They are
+  remembered with the place, so the next photo at `Chalet Meier` has them too. A place is the same as an
+  earlier one when it differs only in case or spaces (`oma's haus` and `Oma's  Haus`; `Zürich` and `Zurich`
+  are two), and all photos at a place share its position: typing another position for it moves it for all of
+  them, and emptying the position field takes it off all of them. <kbd>Shift</kbd>+<kbd>L</kbd> gives the
+  photo the place of the photo before this one (the button says whose it was); <kbd>.</kbd> and <kbd>,</kbd>
+  do not carry it. The sidebar lists the places with their photo counts, a click shows their photos, search
+  finds a place's name and its town, region and country, and tiles with a place carry a small pin. Select
+  several photos to put them all at one place (left empty, their places stay as they are) or to take the place
+  off. *Rename everywhere* spells a place differently on every photo; a spelling another place already has
+  merges the two, after asking. A place no photo is at any more is forgotten. Photos cut from a scan start with the scan's
+  place; the back of a print has none. No map and no lookup of coordinates from a name.
 - **Faces (optional):** *Find faces* (in the restore panel, for the photos chosen there, or in *Settings → People and
   faces*, for all) looks for the faces on the filed photos. Nothing about a photo changes. It is a batch like the
   others: it only does the photos not looked at yet, can be stopped and carries on where it stopped. The first time
@@ -228,6 +273,19 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
   where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
   nobody left, the app's own entries are removed.
+- **Where the place goes.** A place with coordinates is written as EXIF GPS (`GPSLatitude` and `GPSLongitude`
+  with their N/S and E/W references, exact to a millionth of a degree, `GPSMapDatum` WGS-84), which is where
+  Immich and other libraries read a photo's position; with a town, region or country it also writes XMP
+  `photoshop:City`, `photoshop:State` and `photoshop:Country`, and the name as `Iptc4xmpCore:Location`. A place
+  without coordinates writes only the XMP. It works in all three formats and is rewritten after every step,
+  edit and undo. Clearing the place, or its coordinates, removes what the app wrote. XMP that another program
+  put in a file is left alone, so the place is then only in the EXIF GPS (a place without coordinates is not in
+  that file at all).
+- **A scan's own GPS.** A JPEG scan that carries a position (a photo from a phone, say) keeps it in the
+  archive copy only while that copy is the file as it was scanned (no step yet), as every other tag of the
+  scan does. A place with coordinates replaces it; a place without coordinates leaves it alone. Clearing the
+  place removes only what the app wrote, so a replaced position does not come back. The scan itself is never
+  changed, and the app does not read a scan's GPS into a named place.
 - **Where the faces go.** A face that has a name is also written into the archive copy as a face region, in the
   XMP of the same file and, like the names, without touching the pixels: the Metadata Working Group's
   `mwg-rs:Regions`, which digiKam, Immich, Lightroom and exiftool read. Each region has the name, the type
@@ -281,6 +339,8 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | <kbd>N</kbd> | Write the caption of the focused photo; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves and moves on, <kbd>Esc</kbd> takes it back |
 | <kbd>P</kbd> | Type who is in the focused photo; <kbd>Enter</kbd> or <kbd>,</kbd> adds a name, <kbd>Backspace</kbd> takes the last one off |
 | <kbd>,</kbd> | The same people as the photo before this one (not in a text field, where it adds a name) |
+| <kbd>L</kbd> | Type where the focused photo was taken; <kbd>↑</kbd> <kbd>↓</kbd> choose a place or town, <kbd>Tab</kbd> goes on to the coordinates, <kbd>Enter</kbd> saves and moves on |
+| <kbd>Shift</kbd>+<kbd>L</kbd> | The same place as the photo before this one |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
@@ -326,7 +386,7 @@ src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
-  exif.rs              writes the date, caption, names and face regions into the archive copy, in place
+  exif.rs              writes the date, caption, names, place and face regions into the archive copy, in place
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
@@ -336,9 +396,13 @@ src-tauri/src/       Rust backend
   matching.rs          who a face is: the names suggested from faces linked to a name
   grouping.rs          groups the faces nobody has named by how alike they look, and names a group
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
+  negative.rs          turns film negatives into positives, tells colour negatives from other scans
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
+  places.rs            where photos were taken: places, coordinates, suggestions
+  gazetteer.rs         the offline town list behind the suggestions (data/gazetteer.z)
   db.rs                SQLite library (sqlx)
+src-tauri/data/      gazetteer.z (the town list) and build-gazetteer.py, which makes it
 docs/                the project website (GitHub Pages)
 ```
 
@@ -348,6 +412,11 @@ your photos (plus a hidden `.snapshots` folder for undo).
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md) — free for personal and other noncommercial use.
+
+The town list behind the place suggestions (`src-tauri/data/gazetteer.z`) is made from
+[GeoNames](https://www.geonames.org) data (towns of 500 people and up, with their names in other languages),
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was reduced for this app;
+`src-tauri/data/build-gazetteer.py` shows how.
 
 Sample photographs on this page and the website are in the public domain (Library of Congress, NASA,
 National Archives and others, via Wikimedia Commons). Titles and dates in the screenshots are made up.

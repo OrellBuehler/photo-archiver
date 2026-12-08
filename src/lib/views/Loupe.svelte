@@ -377,6 +377,17 @@
     </button>
   {/if}
 
+  {#if image?.place && !store.editing}
+    <button
+      class="flex w-full shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-left text-[13px] text-ink-dim hover:text-ink"
+      title="Edit the place (L)"
+      onclick={() => store.editPlace()}
+    >
+      <Icon name="mapPin" size={13} class="text-ink-faint" />
+      <span class="truncate">{image.place}</span>
+    </button>
+  {/if}
+
   {#if store.cropping && image}
     {#key image.id}<Crop {image} />{/key}
   {:else if store.splitting && image}

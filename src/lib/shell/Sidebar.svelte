@@ -1,7 +1,9 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import { store, type Place } from '../store.svelte'
   import { nameKey } from '../people'
-  import { MONTHS, STATUS } from '../types'
+  import { placeKey } from '../places'
+  import { MONTHS, STATUS, type FilterCountItem } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
 
@@ -18,6 +20,7 @@
     (f.status ?? null) === (p.status ?? null) &&
     (f.folder ?? null) === (p.folder ?? null) &&
     (f.person ?? null) === (p.person ?? null) &&
+    (f.place ?? null) === (p.place ?? null) &&
     (f.year ?? null) === (p.year ?? null) &&
     (f.decade ?? null) === (p.decade ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
@@ -26,18 +29,30 @@
     (f.parent ?? null) === (p.parent ?? null)
 
   const SHOWN = 8
-  let allPeople = $state(false)
-  let findPerson = $state('')
+  // A long list shows its first few entries and the one being looked at;
+  // "Show all" opens it up with a box to narrow it down.
+  const peopleView = $state({ all: false, find: '' })
+  const placesView = $state({ all: false, find: '' })
   const people = $derived(store.counts.people)
-  const peopleShown = $derived.by(() => {
-    if (!allPeople) {
-      const top = people.slice(0, SHOWN)
-      const now = people.find((p) => p.value === f.person)
+  const places = $derived(store.counts.places)
+
+  function shownOf(
+    list: FilterCountItem[],
+    view: { all: boolean; find: string },
+    current: string | null | undefined,
+    keyOf: (text: string) => string,
+  ) {
+    if (!view.all) {
+      const top = list.slice(0, SHOWN)
+      const now = list.find((p) => p.value === current)
       return now && !top.includes(now) ? [...top.slice(0, SHOWN - 1), now] : top
     }
-    const key = nameKey(findPerson)
-    return key ? people.filter((p) => nameKey(p.value).includes(key)) : people
-  })
+    const key = keyOf(view.find)
+    return key ? list.filter((p) => keyOf(p.value).includes(key)) : list
+  }
+
+  const peopleShown = $derived(shownOf(people, peopleView, f.person, nameKey))
+  const placesShown = $derived(shownOf(places, placesView, f.place, placeKey))
 
   const total = $derived(store.libraryTotal)
   const restored = $derived(store.statusCount('restored'))
@@ -74,6 +89,64 @@
   </button>
 {/snippet}
 
+{#snippet unnamedFaces()}
+  <button
+    type="button"
+    onclick={() => store.openFaces()}
+    aria-current={store.view === 'faces' ? 'page' : undefined}
+    class="group flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors {store.view === 'faces'
+      ? 'bg-brand-soft text-brand'
+      : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
+  >
+    <Icon name="scanFace" size={15} class={store.view === 'faces' ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
+    <span class="min-w-0 flex-1 truncate">Unnamed faces</span>
+  </button>
+{/snippet}
+
+{#snippet facet(
+  title: string,
+  find: string,
+  none: string,
+  list: FilterCountItem[],
+  shown: FilterCountItem[],
+  view: { all: boolean; find: string },
+  make: (value: string) => Place,
+  icon: string,
+  lead?: Snippet,
+)}
+  <section class="flex flex-col gap-px">
+    <h3 class="eyebrow mb-1 px-2">{title}</h3>
+    {#if lead}{@render lead()}{/if}
+    {#if view.all && list.length > SHOWN}
+      <input
+        class="input mb-1 h-7"
+        placeholder={find}
+        aria-label={find}
+        bind:value={view.find}
+        onkeydown={(e) => e.key === 'Escape' && (view.find = '')}
+      />
+    {/if}
+    {#each shown as p (p.value)}
+      {@render item(p.value, p.count, make(p.value), icon)}
+    {/each}
+    {#if view.all && view.find && shown.length === 0}
+      <p class="px-2 py-1 text-xs text-ink-faint">{none}</p>
+    {/if}
+    {#if list.length > SHOWN}
+      <button
+        type="button"
+        class="h-7 rounded-[5px] pl-2 text-left text-xs text-ink-faint transition-colors hover:bg-surface-2 hover:text-ink"
+        onclick={() => {
+          view.all = !view.all
+          view.find = ''
+        }}
+      >
+        {view.all ? 'Show fewer' : `Show all ${list.length}`}
+      </button>
+    {/if}
+  </section>
+{/snippet}
+
 <aside class="flex h-full w-[clamp(184px,17vw,224px)] shrink-0 flex-col border-r border-line bg-surface">
   <nav class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2 py-3">
     <section class="flex flex-col gap-px">
@@ -100,47 +173,11 @@
     </section>
 
     {#if people.length || total > 0}
-      <section class="flex flex-col gap-px">
-        <h3 class="eyebrow mb-1 px-2">People</h3>
-        <button
-          type="button"
-          onclick={() => store.openFaces()}
-          aria-current={store.view === 'faces' ? 'page' : undefined}
-          class="group flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors {store.view === 'faces'
-            ? 'bg-brand-soft text-brand'
-            : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
-        >
-          <Icon name="scanFace" size={15} class={store.view === 'faces' ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
-          <span class="min-w-0 flex-1 truncate">Unnamed faces</span>
-        </button>
-        {#if allPeople && people.length > SHOWN}
-          <input
-            class="input mb-1 h-7"
-            placeholder="Find a person"
-            aria-label="Find a person"
-            bind:value={findPerson}
-            onkeydown={(e) => e.key === 'Escape' && (findPerson = '')}
-          />
-        {/if}
-        {#each peopleShown as p (p.value)}
-          {@render item(p.value, p.count, { person: p.value }, 'user')}
-        {/each}
-        {#if allPeople && findPerson && peopleShown.length === 0}
-          <p class="px-2 py-1 text-xs text-ink-faint">Nobody called that.</p>
-        {/if}
-        {#if people.length > SHOWN}
-          <button
-            type="button"
-            class="h-7 rounded-[5px] pl-2 text-left text-xs text-ink-faint transition-colors hover:bg-surface-2 hover:text-ink"
-            onclick={() => {
-              allPeople = !allPeople
-              findPerson = ''
-            }}
-          >
-            {allPeople ? 'Show fewer' : `Show all ${people.length}`}
-          </button>
-        {/if}
-      </section>
+      {@render facet('People', 'Find a person', 'Nobody called that.', people, peopleShown, peopleView, (v) => ({ person: v }), 'user', unnamedFaces)}
+    {/if}
+
+    {#if places.length}
+      {@render facet('Places', 'Find a place', 'No place called that.', places, placesShown, placesView, (v) => ({ place: v }), 'mapPin')}
     {/if}
 
     {#if store.counts.years.some((y) => y.value !== 'unknown')}

@@ -18,6 +18,8 @@ import type {
   ModelEvent,
   ModelStatus,
   PhotoFaces,
+  PlaceInfo,
+  PlaceSuggestion,
   ProgressEvent,
   Region,
   Rejoin,
@@ -59,6 +61,7 @@ export const bulkRotate = (ids: number[], clockwise: boolean) =>
 export const manualCrop = (id: number, angle: number, rect: CropRect) =>
   invoke<Image>('manual_crop', { id, angle, rect })
 
+export const looksLikeNegative = (id: number) => invoke<boolean>('looks_like_negative', { id })
 export const detectRegions = (id: number) => invoke<Detection>('detect_regions', { id })
 export const splitScan = (id: number, regions: Region[]) => invoke<Image[]>('split_scan', { id, regions })
 export const rejoinScan = (id: number, force: boolean) => invoke<Rejoin>('rejoin_scan', { id, force })
@@ -87,6 +90,16 @@ export const removePeople = (ids: number[], names: string[]) => invoke<number>('
 export const peopleOn = (ids: number[]) => invoke<FilterCountItem[]>('people_on', { ids })
 export const renamePerson = (from: string, to: string, force: boolean) =>
   invoke<Renamed>('rename_person', { from, to, force })
+
+export const setPlace = (id: number, place: PlaceInfo | null) => invoke<Image>('set_place', { id, place })
+export const bulkSetPlace = (ids: number[], place: PlaceInfo | null) => invoke<number>('bulk_set_place', { ids, place })
+export const placesOn = (ids: number[]) => invoke<FilterCountItem[]>('places_on', { ids })
+export const suggestPlaces = (query: string) => invoke<PlaceSuggestion[]>('suggest_places', { query })
+export const parsePosition = (text: string) => invoke<[number, number] | null>('parse_position', { text })
+export const movePlace = (name: string, position: [number, number] | null) =>
+  invoke<number>('move_place', { name, position })
+export const renamePlace = (from: string, to: string, force: boolean) =>
+  invoke<Renamed>('rename_place', { from, to, force })
 
 export const bulkUpdate = (
   ids: number[],

@@ -11,7 +11,19 @@ use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
 use crate::{backs, db, imaging, organize, snapshots};
 
+/// Turns a film negative into a positive. Never part of a recipe: a print is
+/// not to be inverted by accident.
+pub const INVERT_NEGATIVE: &str = "invert_negative";
+
 /// Canonical execution order; requested steps run in this order regardless of input order.
+///
+/// `invert_negative` comes first among the steps that look at the picture. The
+/// crop assumes a margin that is white or black and a frame that is lighter than
+/// what is around it, which a negative is not: its film base is the lightest part
+/// of the scan. Turned into a positive first, the film border and the holder are
+/// black, and Crop borders trims it like the mount of a slide. The colour and
+/// dust steps and the models all expect a positive, and the base of the film,
+/// which is what the inversion measures the mask from, is still in the scan.
 ///
 /// `colorize` comes after everything that cleans the grey picture: its colours are
 /// guessed from lightness alone, so dust and scan lines would be painted too, and
@@ -21,6 +33,7 @@ use crate::{backs, db, imaging, organize, snapshots};
 pub const STEP_ORDER: &[&str] = &[
     "organize",
     "orient",
+    INVERT_NEGATIVE,
     "crop",
     "auto_orient",
     "deskew",
@@ -85,6 +98,7 @@ pub fn base_name(img: &ImageRecord) -> String {
 fn run_step_blocking(step: &str, path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
     match step {
         "orient" => imaging::orient(path).map(|_| true),
+        INVERT_NEGATIVE => crate::negative::invert(path).map(|_| true),
         "crop" => imaging::crop(path).map(|_| true),
         "deskew" => imaging::deskew(path).map(|_| true),
         "restore_color" => imaging::restore_color(path).map(|_| true),
@@ -103,7 +117,12 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let (date, caption, people) = (img.date(), img.caption.clone(), img.people.clone());
+    let (date, caption, people, place) = (
+        img.date(),
+        img.caption.clone(),
+        img.people.clone(),
+        img.place(),
+    );
     let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
@@ -114,6 +133,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
             date,
             caption.as_deref(),
             &people,
+            place.as_ref(),
             &bn,
             format,
         )
@@ -144,8 +164,8 @@ fn enhanced_rel(organized_rel: &str) -> String {
 /// Move an already-filed photo (and its upscaled copy) to where its current
 /// date and folder say it belongs, keeping every edit. Returns the organized
 /// path if the photo has a copy on disk. A file that stays where it is has its
-/// metadata written again in place when `retag` says the caption or the people
-/// changed; the pixels and the history are not touched.
+/// metadata written again in place when `retag` says the caption, the people or
+/// the place changed; the pixels and the history are not touched.
 pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<Option<String>> {
     let output_dir = state.output_dir();
     let Some(old) = img
@@ -164,12 +184,13 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
                 .await
                 .ok()
                 .flatten();
-            let (path, source, date, caption, people) = (
+            let (path, source, date, caption, people, place) = (
                 output_dir.join(&old),
                 img.source_path.clone(),
                 img.date(),
                 img.caption.clone(),
                 img.people.clone(),
+                img.place(),
             );
             tauri::async_runtime::spawn_blocking(move || {
                 crate::exif::write_provenance_with(
@@ -178,6 +199,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
                     date,
                     caption.as_deref(),
                     &people,
+                    place.as_ref(),
                     regions.as_ref(),
                 )
             })
@@ -210,6 +232,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
         img.date(),
         img.caption.as_deref(),
         &img.people,
+        img.place().as_ref(),
         regions.as_ref(),
     );
     backs::sync(state, img, &new, Some(&old)).await?;
@@ -283,8 +306,8 @@ async fn process_image(
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
-    // What the steps write into the file; a caption or a name typed meanwhile is not in it.
-    let (caption, people) = (img.caption.clone(), img.people.clone());
+    // What the steps write into the file; a caption, a name or a place typed meanwhile is not in it.
+    let (caption, people, place) = (img.caption.clone(), img.people.clone(), img.place());
     let regions = crate::faces::regions_of(&state.db, img_id)
         .await
         .ok()
@@ -355,11 +378,12 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
-            let (source, date, caption, people) = (
+            let (source, date, caption, people, place) = (
                 img.source_path.clone(),
                 img.date(),
                 img.caption.clone(),
                 img.people.clone(),
+                img.place(),
             );
             // A step that moves the picture takes the faces from where they were.
             let regions = if crate::faces::keeps_faces(step) {
@@ -380,6 +404,7 @@ async fn process_image(
                         date,
                         caption.as_deref(),
                         &people,
+                        place.as_ref(),
                         regions.as_ref(),
                     );
                 }
@@ -419,7 +444,8 @@ async fn process_image(
         drop_enhanced(state, &img).await?;
     }
     let current = fetch().await?;
-    let mut retag = current.caption != caption || current.people != people;
+    let mut retag =
+        current.caption != caption || current.people != people || current.place() != place;
     // A face named meanwhile is not in the file either.
     if !retag && regions.is_some() {
         retag = crate::faces::regions_of(&state.db, img_id)
@@ -480,11 +506,12 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     }
     let new = with_ext(&old, format.ext());
     let (from, to) = (output_dir.join(&old), output_dir.join(&new));
-    let (source, date, caption, people) = (
+    let (source, date, caption, people, place) = (
         img.source_path.clone(),
         img.date(),
         img.caption.clone(),
         img.people.clone(),
+        img.place(),
     );
     let (read, written) = (from.clone(), to);
     let regions = crate::faces::regions_of(&state.db, img.id)
@@ -503,6 +530,7 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
             date,
             caption.as_deref(),
             &people,
+            place.as_ref(),
             regions.as_ref(),
         );
         Ok::<_, anyhow::Error>(pixels.dimensions())
@@ -729,9 +757,6 @@ mod tests {
     }
 
     async fn setup_n(root: &Path, scans: usize) -> AppState {
-        let (source, data) = (root.join("scans"), root.join("data"));
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(data.join("thumbnails")).unwrap();
         // A photo on a white scanner bed, so cropping has something to do.
         let mut img = RgbImage::from_pixel(240, 180, Rgb([255, 255, 255]));
         for (x, y, p) in img.enumerate_pixels_mut() {
@@ -739,8 +764,16 @@ mod tests {
                 *p = Rgb([(x % 200) as u8, (y % 200) as u8, 90]);
             }
         }
+        setup_with(root, scans, &img).await
+    }
+
+    /// `scans` copies of `img` as the scans in the source folder.
+    async fn setup_with(root: &Path, scans: usize, img: &RgbImage) -> AppState {
+        let (source, data) = (root.join("scans"), root.join("data"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(data.join("thumbnails")).unwrap();
         for n in 1..=scans {
-            crate::imaging::save_rgb(&img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
+            crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
         }
         let db = db::init_pool(&data).await.unwrap();
         crate::scan::scan_source(&db, source.clone()).await.unwrap();
@@ -1799,6 +1832,225 @@ mod tests {
         }
     }
 
+    /// Where the GPS entries of a filed copy say it was taken.
+    fn gps_of(path: &Path) -> Option<(f64, f64)> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .ok()?;
+        let axis = |value: ::exif::Tag, reference: ::exif::Tag, negative: &[u8]| {
+            let ::exif::Value::Rational(v) = &exif.get_field(value, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            let degrees = v[0].to_f64() + v[1].to_f64() / 60.0 + v[2].to_f64() / 3600.0;
+            let ::exif::Value::Ascii(r) = &exif.get_field(reference, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            Some(if r[0] == negative { -degrees } else { degrees })
+        };
+        Some((
+            axis(::exif::Tag::GPSLatitude, ::exif::Tag::GPSLatitudeRef, b"S")?,
+            axis(
+                ::exif::Tag::GPSLongitude,
+                ::exif::Tag::GPSLongitudeRef,
+                b"W",
+            )?,
+        ))
+    }
+
+    /// The place an XMP packet in a filed copy names.
+    fn location_of(path: &Path) -> Option<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let (open, close) = (b"<Iptc4xmpCore:Location>", b"</Iptc4xmpCore:Location>");
+        let from = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+        let len = bytes[from..]
+            .windows(close.len())
+            .position(|w| w == close)?;
+        Some(String::from_utf8(bytes[from..from + len].to_vec()).unwrap())
+    }
+
+    #[test]
+    fn a_place_goes_into_the_filed_copy_and_follows_every_change() {
+        use crate::places::Place;
+        let near = |got: Option<(f64, f64)>, want: (f64, f64)| {
+            let (lat, lon) = got.expect("a position");
+            assert!(
+                (lat - want.0).abs() < 1e-6 && (lon - want.1).abs() < 1e-6,
+                "{lat}, {lon} is not {want:?}"
+            );
+        };
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_places_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup_n(&root, 2).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = |id: i64| {
+                    let state = &state;
+                    async move { db::get_image(&state.db, id).await.unwrap().unwrap() }
+                };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                for id in [1, 2] {
+                    db::update_image_meta(&state.db, id, june, None, None)
+                        .await
+                        .unwrap();
+                }
+                let restore_both = |steps: &[&str], force: bool| {
+                    let state = &state;
+                    let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+                    async move {
+                        let task = db::create_task(&state.db, "[]", 2).await.unwrap();
+                        db::add_task_items(&state.db, task, &[1, 2]).await.unwrap();
+                        let channel = Channel::new(|_| Ok(()));
+                        run(state, task, vec![1, 2], steps, force, &channel)
+                            .await
+                            .unwrap();
+                        state.finish();
+                    }
+                };
+                restore_both(&["organize", "crop"], false).await;
+                let (one, two) = (get(1).await, get(2).await);
+                let (rel1, rel2) = (one.organized_path.unwrap(), two.organized_path.unwrap());
+                let (file1, file2) = (out.join(&rel1), out.join(&rel2));
+                assert_eq!((gps_of(&file1), location_of(&file1)), (None, None));
+                let tip = pixels(&state, &rel1);
+
+                // One photo gets a place with a position; the filed copy says so.
+                let bern = Place {
+                    city: Some("Bern".into()),
+                    country: Some("Switzerland".into()),
+                    lat: Some(46.948),
+                    lon: Some(7.4474),
+                    ..place_named("Bern")
+                };
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (46.948, 7.4474));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+                assert_eq!(pixels(&state, &rel1), tip);
+                assert_eq!((gps_of(&file2), location_of(&file2)), (None, None));
+
+                // The other photo typed the name only: it is at that place, with its position.
+                crate::commands::put_at(&state, &[2], Some(&place_named("BERN")))
+                    .await
+                    .unwrap();
+                near(gps_of(&file2), (46.948, 7.4474));
+                assert_eq!(location_of(&file2).as_deref(), Some("Bern"));
+
+                // A new position for the place is a new position on both filed copies.
+                let moved = Place {
+                    lat: Some(-33.8688),
+                    lon: Some(-151.2093),
+                    ..bern.clone()
+                };
+                crate::commands::put_at(&state, &[1], Some(&moved))
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // Through another step, an undo and a redo, a crop by hand.
+                restore_both(&["organize", "crop", "restore_color"], false).await;
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+
+                // Starting over from the scan files it again with its place.
+                restore_both(&["organize"], true).await;
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // A new date moves the file, and the place goes along.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let moved_rel = refile(&state, &get(1).await, false).await.unwrap().unwrap();
+                assert!(
+                    moved_rel.starts_with("organized/1980/1980-ca_SCAN_")
+                        && moved_rel.ends_with(&format!("_1.{ext}")),
+                    "{moved_rel}"
+                );
+                assert!(!out.join(&rel1).exists());
+                let file1 = out.join(&moved_rel);
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+
+                // Renaming the place writes the new spelling into both files.
+                let r = crate::places::rename(&state.db, "bern", "Bern, Schweiz", false)
+                    .await
+                    .unwrap();
+                assert!(!r.collides);
+                for id in [1, 2] {
+                    refile(&state, &get(id).await, true).await.unwrap();
+                }
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern, Schweiz"));
+                assert_eq!(location_of(&file2).as_deref(), Some("Bern, Schweiz"));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // Writing the archive in another format keeps it.
+                let other = if format == ArchiveFormat::Png {
+                    ArchiveFormat::Tiff
+                } else {
+                    ArchiveFormat::Png
+                };
+                assert!(convert(&state, &get(1).await, other).await.unwrap());
+                let converted = out.join(get(1).await.organized_path.unwrap());
+                assert!(converted.to_string_lossy().ends_with(other.ext()));
+                near(gps_of(&converted), (-33.8688, -151.2093));
+                assert_eq!(location_of(&converted).as_deref(), Some("Bern, Schweiz"));
+
+                // No place any more: nothing of it is in the files.
+                crate::commands::put_at(&state, &[1, 2], None)
+                    .await
+                    .unwrap();
+                for file in [&converted, &file2] {
+                    assert_eq!((gps_of(file), location_of(file)), (None, None));
+                    let bytes = std::fs::read(file).unwrap();
+                    assert!(!bytes.windows(5).any(|w| w == b"Bern,"));
+                }
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn place_named(name: &str) -> crate::places::Place {
+        crate::places::Place {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn the_upscaled_copy_is_a_jpeg_whatever_the_archive_is() {
         for (organized, enhanced) in [
@@ -2705,6 +2957,91 @@ mod tests {
     }
 
     #[test]
+    fn inverting_comes_first_among_the_steps_that_look_at_the_picture() {
+        let at = |step: &str| STEP_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(at("orient") < at(INVERT_NEGATIVE));
+        for after in [
+            "crop",
+            "auto_orient",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "remove_lines",
+            COLORIZE,
+            "restore_faces",
+            "enhance",
+        ] {
+            assert!(at(INVERT_NEGATIVE) < at(after), "{after}");
+        }
+        // It is not a model: a batch of it runs on every core.
+        assert_eq!(
+            worker_count(&[INVERT_NEGATIVE.to_string()]),
+            worker_count(&["crop".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_negative_is_inverted_once_and_starting_over_brings_the_scan_back() {
+        use crate::negative::testing::*;
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_negative_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let positive = photo("after-1.webp");
+            let s = scan(&positive, &C41, Around::Holder, true);
+            let state = setup_with(&root, 1, &s.img).await;
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+
+            restore(&state, &["organize"], false).await;
+            let scanned = pixels(&state, &get().await.organized_path.unwrap());
+
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            let img = get().await;
+            assert_eq!(img.status, "restored");
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE]
+            );
+            let out = pixels(&state, &img.organized_path.clone().unwrap());
+            assert_eq!(out.dimensions(), scanned.dimensions());
+            // The frame is the photo again, and the film around it is black.
+            let d = compare(&frame_of(&out, &s), &positive);
+            assert!(
+                d.bytes < 14.0 && d.delta_e < 7.0,
+                "{} bytes, {} ΔE",
+                d.bytes,
+                d.delta_e
+            );
+            assert!(brightest(&out, (0, 0, s.film.0, s.img.height())) < 16);
+
+            // The same recipe again changes nothing and stores nothing.
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE]
+            );
+            assert_eq!(db::list_snapshots(&state.db, 1).await.unwrap().len(), 1);
+            assert_eq!(pixels(&state, &get().await.organized_path.unwrap()), out);
+
+            // Undo gives the scan back, and so does starting over.
+            let rel = get().await.organized_path.unwrap();
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, &rel), scanned);
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            restore(&state, &["organize"], true).await;
+            assert!(db::applied_steps(&state.db, 1).await.unwrap().is_empty());
+            assert_eq!(
+                pixels(&state, &get().await.organized_path.unwrap()),
+                scanned
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR, PHOTO_ARCHIVER_FACE_PHOTOS (with lincoln_tad.jpg) and PHOTO_ARCHIVER_REGIONS_OUT (an empty folder for the files)"]
     fn the_real_models_find_faces_that_are_written_as_regions_and_found_again_after_a_crop() {
         use crate::exif::read_face_regions;
@@ -2938,6 +3275,42 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(twain.len(), 3);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_recipe_with_inverting_cuts_a_negative_down_to_its_frame() {
+        use crate::negative::testing::*;
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_negative_crop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let positive = photo("after-2.webp");
+            let s = scan(&positive, &C41, Around::Holder, true);
+            let state = setup_with(&root, 1, &s.img).await;
+
+            // Ticked together with a recipe, as on a batch selection.
+            let steps = ["organize", INVERT_NEGATIVE, "crop", "restore_color"];
+            restore(&state, &steps, false).await;
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE, "crop", "restore_color"]
+            );
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            let out = pixels(&state, &img.organized_path.unwrap());
+            // The holder and the rebate are gone; the picture is what is left.
+            let (fw, fh) = (s.frame.2, s.frame.3);
+            let (w, h) = out.dimensions();
+            assert!(
+                (fw - 24..=fw).contains(&w) && (fh - 24..=fh).contains(&h),
+                "{w}x{h} of {fw}x{fh}"
+            );
+            let dark = |x: u32, y: u32| out.get_pixel(x, y).0.iter().all(|&v| v < 24);
+            let rim = (0..w).filter(|&x| dark(x, 0) || dark(x, h - 1)).count()
+                + (0..h).filter(|&y| dark(0, y) || dark(w - 1, y)).count();
+            assert!(rim < (w + h) as usize / 10, "{rim} dark pixels on the edge");
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

@@ -6,6 +6,7 @@ mod db;
 mod exif;
 mod face_commands;
 mod faces;
+mod gazetteer;
 mod grouping;
 mod hash;
 mod heic;
@@ -13,9 +14,11 @@ mod imaging;
 mod matching;
 mod ml;
 mod models;
+mod negative;
 mod organize;
 mod people;
 mod pipeline;
+mod places;
 mod regions;
 mod scan;
 mod snapshots;
@@ -133,6 +136,7 @@ pub fn run() {
             commands::image_stats,
             commands::list_image_ids,
             commands::get_thumbnail,
+            commands::looks_like_negative,
             commands::start_batch,
             commands::cancel_task,
             commands::list_tasks,
@@ -153,6 +157,13 @@ pub fn run() {
             commands::remove_people,
             commands::rename_person,
             commands::people_on,
+            commands::set_place,
+            commands::bulk_set_place,
+            commands::places_on,
+            commands::suggest_places,
+            commands::parse_position,
+            commands::move_place,
+            commands::rename_place,
             commands::set_folder,
             commands::undo_image,
             commands::clear_history,

@@ -7,6 +7,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::dates::{PhotoDate, Precision};
+use crate::gazetteer;
 use crate::imaging::ArchiveFormat;
 use crate::models::{
     AppSettings, CropRect, Detection, DuplicateGroup, FilterCountItem, FilterCounts, ImageFilters,
@@ -14,6 +15,7 @@ use crate::models::{
     Rejoin, TaskOut,
 };
 use crate::people::{self, People, Renamed};
+use crate::places::{self, Place, Suggestion};
 use crate::state::AppState;
 use crate::{backs, db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
 
@@ -123,10 +125,15 @@ pub async fn get_image(state: State<'_, AppState>, id: i64) -> CmdResult<Option<
 
 #[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
+    thumbnail_bytes(state.inner(), id).await.map(Response::new)
+}
+
+/// The JPEG thumbnail of a photo, made if it is not on disk yet.
+async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
     if let Ok(bytes) = std::fs::read(&dest) {
-        return Ok(Response::new(bytes));
+        return Ok(bytes);
     }
 
     let img = db::get_image(&state.db, id)
@@ -137,16 +144,15 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     let size = state.thumbnail_size();
     // The back of a print is only ever its scan, turned the way it was turned.
     if img.back_of.is_some() {
-        let src = split::scan_path(&state, &img).await.map_err(err)?;
+        let src = split::scan_path(state, &img).await.map_err(err)?;
         let turn = img.turn;
         let _slot = state.thumb_slots.acquire().await.map_err(err)?;
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
+        return tauri::async_runtime::spawn_blocking(move || {
             thumbnails::ensure_back_thumbnail(&src, &dest, size, turn)
         })
         .await
         .map_err(err)?
-        .map_err(err)?;
-        return Ok(Response::new(bytes));
+        .map_err(err);
     }
     // Prefer the most-processed variant so the grid reflects pipeline results.
     let src = if let Some(p) = &img.enhanced_path {
@@ -154,18 +160,29 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     } else if let Some(p) = &img.organized_path {
         output_dir.join(p)
     } else {
-        split::scan_path(&state, &img).await.map_err(err)?
+        split::scan_path(state, &img).await.map_err(err)?
     };
 
     let _slot = state.thumb_slots.acquire().await.map_err(err)?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        thumbnails::ensure_thumbnail(&src, &dest, size)
+    tauri::async_runtime::spawn_blocking(move || thumbnails::ensure_thumbnail(&src, &dest, size))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// Whether the photo as it is now looks like a colour negative: for a hint in the
+/// restore panel. It reads the thumbnail, so it is quick and sees what the grid
+/// shows (a negative that was turned into a positive is not one any more).
+#[tauri::command]
+pub async fn looks_like_negative(state: State<'_, AppState>, id: i64) -> CmdResult<bool> {
+    let bytes = thumbnail_bytes(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<bool> {
+        let img = image::load_from_memory(&bytes)?.into_rgb8();
+        Ok(crate::negative::looks_like_colour_negative(&img))
     })
     .await
     .map_err(err)?
-    .map_err(err)?;
-
-    Ok(Response::new(bytes))
+    .map_err(err)
 }
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
@@ -267,34 +284,34 @@ async fn after_edit(state: &AppState, img: &ImageRecord) -> CmdResult<()> {
     Ok(())
 }
 
-/// The caption and the people of a photo: what its filed copy's metadata says.
-pub(crate) type Tagged = (Option<String>, People);
+/// The caption, the people and the place of a photo: what its filed copy's
+/// metadata says.
+type Tagged = (Option<String>, People, Option<Place>);
 
 /// What these photos say now, to tell afterwards which of them changed.
-pub(crate) async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>> {
+async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>> {
     let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
     Ok(recs
         .into_iter()
-        .map(|r| (r.id, (r.caption, r.people)))
+        .map(|r| {
+            let place = r.place();
+            (r.id, (r.caption, r.people, place))
+        })
         .collect())
 }
 
 /// Move the filed copies of these photos to match their current date/folder, and
-/// write the metadata again in place for those whose caption or people are no
-/// longer what `before` says.
-pub(crate) async fn refile_ids(
-    state: &AppState,
-    ids: &[i64],
-    before: &HashMap<i64, Tagged>,
-) -> CmdResult<()> {
+/// write the metadata again in place for those whose caption, people or place are
+/// no longer what `before` says.
+async fn refile_ids(state: &AppState, ids: &[i64], before: &HashMap<i64, Tagged>) -> CmdResult<()> {
     for img in db::fetch_images(&state.db, ids).await.map_err(err)? {
         // The running task refiles its own photos when it is done with them.
         if state.is_busy(img.id) {
             continue;
         }
-        let retag = before
-            .get(&img.id)
-            .is_some_and(|(caption, people)| *caption != img.caption || *people != img.people);
+        let retag = before.get(&img.id).is_some_and(|(caption, people, place)| {
+            *caption != img.caption || *people != img.people || *place != img.place()
+        });
         if let Err(e) = pipeline::refile(state, &img, retag).await {
             log::warn!("refile: image {} failed: {e}", img.id);
         }
@@ -358,15 +375,23 @@ pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> Cm
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let abs2 = abs.clone();
-    let (source, date, caption, people) = (
+    let (source, date, caption, people, place) = (
         img.source_path.clone(),
         img.date(),
         img.caption.clone(),
         img.people.clone(),
+        img.place(),
     );
     tauri::async_runtime::spawn_blocking(move || {
         imaging::rotate(&abs, clockwise)?;
-        exif::write_provenance(&abs, &source, date, caption.as_deref(), &people);
+        exif::write_provenance(
+            &abs,
+            &source,
+            date,
+            caption.as_deref(),
+            &people,
+            place.as_ref(),
+        );
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -410,15 +435,23 @@ pub(crate) async fn crop_one(
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
-    let (source, date, caption, people) = (
+    let (source, date, caption, people, place) = (
         img.source_path.clone(),
         img.date(),
         img.caption.clone(),
         img.people.clone(),
+        img.place(),
     );
     tauri::async_runtime::spawn_blocking(move || {
         imaging::crop_by_hand(&target, angle, rect)?;
-        exif::write_provenance(&target, &source, date, caption.as_deref(), &people);
+        exif::write_provenance(
+            &target,
+            &source,
+            date,
+            caption.as_deref(),
+            &people,
+            place.as_ref(),
+        );
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -626,6 +659,119 @@ pub async fn rename_person(
     Ok(renamed)
 }
 
+/// Put each of the photos at `place`, or at none. Photos whose filed copies say
+/// something else now are written again, and so are the other photos at the place
+/// when what is known of it changed.
+pub(crate) async fn put_at(state: &AppState, ids: &[i64], place: Option<&Place>) -> CmdResult<()> {
+    let mut all = ids.to_vec();
+    if let Some(place) = place {
+        all.extend(
+            places::photos_at(&state.db, &place.name)
+                .await
+                .map_err(err)?,
+        );
+        all.sort_unstable();
+        all.dedup();
+    }
+    let before = tagged(state, &all).await?;
+    let changed = places::set(&state.db, ids, place).await.map_err(err)?;
+    refile_ids(state, &changed, &before).await
+}
+
+/// Make `place` where a photo was taken, or none.
+#[tauri::command]
+pub async fn set_place(
+    state: State<'_, AppState>,
+    id: i64,
+    place: Option<Place>,
+) -> CmdResult<ImageRecord> {
+    put_at(state.inner(), &[id], place.as_ref()).await?;
+    db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
+}
+
+/// Make `place` where each of the photos was taken, or none.
+#[tauri::command]
+pub async fn bulk_set_place(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    place: Option<Place>,
+) -> CmdResult<u64> {
+    put_at(state.inner(), &ids, place.as_ref()).await?;
+    Ok(ids.len() as u64)
+}
+
+/// Where these photos were taken, and at how many of them.
+#[tauri::command]
+pub async fn places_on(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> CmdResult<Vec<FilterCountItem>> {
+    places::on_photos(&state.db, &ids).await.map_err(err)
+}
+
+/// What to offer for what is typed in the place field: places used before, then
+/// towns. The field asking with nothing typed is the first sign that the list of
+/// towns is needed: it is unpacked meanwhile, not at the first letter.
+#[tauri::command]
+pub async fn suggest_places(
+    state: State<'_, AppState>,
+    query: String,
+) -> CmdResult<Vec<Suggestion>> {
+    if query.trim().is_empty() {
+        tauri::async_runtime::spawn_blocking(gazetteer::warm_up);
+    }
+    places::suggest(&state.db, &query, 10).await.map_err(err)
+}
+
+/// A position as typed or pasted, as latitude and longitude, or none if it
+/// is not one.
+#[tauri::command]
+pub fn parse_position(text: String) -> Option<(f64, f64)> {
+    places::parse_coordinates(&text)
+}
+
+/// Give a place another position, or none, on every photo there.
+#[tauri::command]
+pub async fn move_place(
+    state: State<'_, AppState>,
+    name: String,
+    position: Option<(f64, f64)>,
+) -> CmdResult<u64> {
+    let ids = places::photos_at(&state.db, &name).await.map_err(err)?;
+    let before = tagged(state.inner(), &ids).await?;
+    let moved = places::move_to(&state.db, &name, position)
+        .await
+        .map_err(err)?;
+    refile_ids(state.inner(), &moved, &before).await?;
+    Ok(moved.len() as u64)
+}
+
+/// Spell a place's name differently on every photo. A name another place has
+/// already merges the two, but only once asked again with `force`.
+#[tauri::command]
+pub async fn rename_place(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    force: bool,
+) -> CmdResult<Renamed> {
+    let mut ids = places::photos_at(&state.db, &from).await.map_err(err)?;
+    ids.extend(places::photos_at(&state.db, &to).await.map_err(err)?);
+    ids.sort_unstable();
+    ids.dedup();
+    let before = tagged(state.inner(), &ids).await?;
+    let renamed = places::rename(&state.db, &from, &to, force)
+        .await
+        .map_err(err)?;
+    if !renamed.collides {
+        refile_ids(state.inner(), &ids, &before).await?;
+    }
+    Ok(renamed)
+}
+
 /// Remove photos from the library, with the files made from them. A scan that was
 /// split goes with its photos, never on its own. The back of a print that goes
 /// is a photo of its own again, or goes with it when `with_backs` says so.
@@ -780,6 +926,7 @@ pub(crate) async fn go_to_snapshot(
             img.date(),
             img.caption.as_deref(),
             &img.people,
+            img.place().as_ref(),
             regions.as_ref(),
         );
         if let Ok((w, h)) = image::image_dimensions(&abs) {
