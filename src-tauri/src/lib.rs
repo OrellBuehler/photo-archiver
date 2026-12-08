@@ -4,6 +4,7 @@ mod commands;
 mod dates;
 mod db;
 mod exif;
+mod gazetteer;
 mod hash;
 mod heic;
 mod imaging;
@@ -12,6 +13,7 @@ mod models;
 mod organize;
 mod people;
 mod pipeline;
+mod places;
 mod regions;
 mod scan;
 mod snapshots;
@@ -149,6 +151,13 @@ pub fn run() {
             commands::remove_people,
             commands::rename_person,
             commands::people_on,
+            commands::set_place,
+            commands::bulk_set_place,
+            commands::places_on,
+            commands::suggest_places,
+            commands::parse_position,
+            commands::move_place,
+            commands::rename_place,
             commands::set_folder,
             commands::undo_image,
             commands::clear_history,

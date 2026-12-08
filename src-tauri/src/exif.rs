@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 
 use crate::dates::PhotoDate;
 use crate::imaging::ArchiveFormat;
+use crate::places::Place;
 
 /// Read the EXIF orientation tag (1..8) if present. A HEIC has none to apply: its
 /// decoder already turns the photo the way the file says.
@@ -68,8 +69,12 @@ fn xmp_list(property: &str, kind: &str, items: impl IntoIterator<Item = String>)
 ///  - `Iptc4xmpExt:PersonInImage`, the property made for the people in a photo,
 ///  - `digiKam:TagsList`, the tags Immich imports (it does not read `dc:subject`).
 ///
+/// The place goes in as `Iptc4xmpCore:Location`, the place named, and
+/// `photoshop:City`, `photoshop:State` and `photoshop:Country`, which photo
+/// libraries show as where a photo was taken, for what is known of them.
+///
 /// A tag list is a path, so a `/` in a name must not be one there.
-fn xmp_packet(caption: Option<&str>, people: &[String]) -> Vec<u8> {
+fn xmp_packet(caption: Option<&str>, people: &[String], place: Option<&Place>) -> Vec<u8> {
     let mut namespaces = String::from(" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
     let mut props = String::new();
     if let Some(caption) = caption {
@@ -88,6 +93,24 @@ fn xmp_packet(caption: Option<&str>, people: &[String]) -> Vec<u8> {
             "digiKam:TagsList",
             "Seq",
             names().map(|n| n.replace('/', "\u{2215}")),
+        ));
+    }
+    if let Some(place) = place {
+        namespaces.push_str(" xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"");
+        namespaces.push_str(" xmlns:Iptc4xmpCore=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\"");
+        let known = [
+            ("photoshop:City", &place.city),
+            ("photoshop:State", &place.state),
+            ("photoshop:Country", &place.country),
+        ];
+        for (property, text) in known {
+            if let Some(text) = text {
+                props.push_str(&format!("<{property}>{}</{property}>\n", escape_xml(text)));
+            }
+        }
+        props.push_str(&format!(
+            "<Iptc4xmpCore:Location>{}</Iptc4xmpCore:Location>\n",
+            escape_xml(&place.name)
         ));
     }
     format!(
@@ -315,6 +338,70 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
 }
 
+/// What marks the GPS entries as this app's, as the name of the method that
+/// found the position (`GPSProcessingMethod`, a text with its character set in
+/// front): only entries that say so are ever taken out again, and a scan's own
+/// are left alone.
+const GPS_METHOD: &[u8] = b"ASCII\0\0\0Photo Archiver";
+
+/// A coordinate in the three rationals EXIF holds one in, degrees, minutes and
+/// seconds, exact to a millionth of a degree.
+fn degrees_minutes_seconds(value: f64) -> Vec<little_exif::rational::uR64> {
+    use little_exif::rational::uR64;
+    let micro = (value.abs() * 1e6).round() as u64;
+    let minutes = (micro % 1_000_000) * 60;
+    let seconds = (minutes % 1_000_000) * 60;
+    vec![
+        uR64 {
+            nominator: (micro / 1_000_000) as u32,
+            denominator: 1,
+        },
+        uR64 {
+            nominator: (minutes / 1_000_000) as u32,
+            denominator: 1,
+        },
+        uR64 {
+            nominator: seconds as u32,
+            denominator: 1_000_000,
+        },
+    ]
+}
+
+/// Take every entry out of the GPS directory.
+fn clear_gps(md: &mut little_exif::metadata::Metadata) {
+    use little_exif::ifd::ExifTagGroup;
+    let tags: Vec<u16> = md
+        .get_ifd(ExifTagGroup::GPS, 0)
+        .map(|ifd| ifd.get_tags().iter().map(|t| t.as_u16()).collect())
+        .unwrap_or_default();
+    for tag in tags {
+        md.remove_tag_by_hex_group(tag, ExifTagGroup::GPS);
+    }
+}
+
+/// The metadata without a GPS directory that has nothing left in it. (little_exif
+/// has no way to drop one, and an empty one would stay in the file.)
+fn without_empty_gps(md: little_exif::metadata::Metadata) -> little_exif::metadata::Metadata {
+    use little_exif::ifd::ExifTagGroup;
+    if !md
+        .get_ifd(ExifTagGroup::GPS, 0)
+        .is_some_and(|ifd| ifd.get_tags().is_empty())
+    {
+        return md;
+    }
+    let mut out = little_exif::metadata::Metadata::new();
+    for ifd in md.get_ifds() {
+        if ifd.get_ifd_type() == ExifTagGroup::GPS {
+            continue;
+        }
+        let into = out.get_ifd_mut(ifd.get_ifd_type(), ifd.get_generic_ifd_nr());
+        for tag in ifd.get_tags() {
+            into.set_tag(tag.clone());
+        }
+    }
+    out
+}
+
 /// Best-effort: write provenance (source path), a synthetic capture date and the
 /// caption while preserving any EXIF already present on the file.
 ///
@@ -334,12 +421,19 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// The people go into the same XMP packet (see `xmp_packet`) and, `;` between
 /// them, into `XPKeywords`, which Windows shows as the photo's tags. Without
 /// people this app's own `XPKeywords` and keywords are taken out again.
+///
+/// The place goes into the XMP packet too, and when its position is known into
+/// the EXIF GPS entries (latitude and longitude, WGS-84), marked as this app's
+/// by `GPS_METHOD`. They replace the GPS entries a scan had: a photo has one
+/// position. Without a place, or without a position, the scan's are kept; this
+/// app's own are taken out again, and the scan's are not put back.
 pub fn write_provenance(
     path: &Path,
     source: &str,
     date: PhotoDate,
     caption: Option<&str>,
     people: &[String],
+    place: Option<&Place>,
 ) {
     use little_exif::exif_tag::ExifTag;
     use little_exif::ifd::ExifTagGroup;
@@ -365,7 +459,8 @@ pub fn write_provenance(
                 .starts_with(b"Photo Archiver")
         });
     md.set_tag(ExifTag::UnknownSTRING(note.clone(), DOCUMENT_NAME, group));
-    let xmp = (caption.is_some() || !people.is_empty()).then(|| xmp_packet(caption, people));
+    let xmp = (caption.is_some() || !people.is_empty() || place.is_some())
+        .then(|| xmp_packet(caption, people, place));
     if people.is_empty() {
         if ours {
             md.remove_tag(unknown_bytes(XP_KEYWORDS));
@@ -394,6 +489,34 @@ pub fn write_provenance(
         }
     }
     md.set_tag(ExifTag::Software("Photo Archiver".to_string()));
+    let gps_ours = md
+        .get_tag_by_hex(0x001b, Some(ExifTagGroup::GPS))
+        .next()
+        .is_some_and(|t| {
+            t.value_as_u8_vec(&md.get_endian())
+                .ends_with(b"Photo Archiver")
+        });
+    match place.and_then(Place::position) {
+        Some((lat, lon)) => {
+            clear_gps(&mut md);
+            md.set_tag(ExifTag::GPSVersionID(vec![2, 3, 0, 0]));
+            md.set_tag(ExifTag::GPSLatitudeRef(
+                if lat < 0.0 { "S" } else { "N" }.into(),
+            ));
+            md.set_tag(ExifTag::GPSLatitude(degrees_minutes_seconds(lat)));
+            md.set_tag(ExifTag::GPSLongitudeRef(
+                if lon < 0.0 { "W" } else { "E" }.into(),
+            ));
+            md.set_tag(ExifTag::GPSLongitude(degrees_minutes_seconds(lon)));
+            md.set_tag(ExifTag::GPSMapDatum("WGS-84".into()));
+            md.set_tag(ExifTag::GPSProcessingMethod(GPS_METHOD.to_vec()));
+        }
+        None if gps_ours => {
+            clear_gps(&mut md);
+            md = without_empty_gps(md);
+        }
+        None => {}
+    }
     if let Some(y) = date.year {
         let m = date.month.unwrap_or(1);
         md.set_tag(ExifTag::DateTimeOriginal(format!(
@@ -569,6 +692,7 @@ mod tests {
             date(Some(1978), Some(6), Precision::Exact),
             None,
             &[],
+            None,
         );
         assert_eq!(
             read(),
@@ -581,6 +705,7 @@ mod tests {
             date(Some(1975), None, Precision::Circa),
             None,
             &[],
+            None,
         );
         assert_eq!(
             read(),
@@ -596,6 +721,7 @@ mod tests {
             date(Some(1975), None, Precision::Decade),
             None,
             &[],
+            None,
         );
         assert_eq!(
             read(),
@@ -612,6 +738,7 @@ mod tests {
             date(Some(1975), None, Precision::Exact),
             None,
             &[],
+            None,
         );
         assert_eq!(
             read(),
@@ -648,6 +775,7 @@ mod tests {
                 PhotoDate::new(Some(1978), Some(6), Precision::Exact),
                 None,
                 &[],
+                None,
             );
             assert_eq!(
                 text(&path, ::exif::Tag::DateTimeOriginal),
@@ -668,6 +796,7 @@ mod tests {
                 PhotoDate::new(Some(1975), None, Precision::Circa),
                 None,
                 &[],
+                None,
             );
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
@@ -791,7 +920,7 @@ mod tests {
         for format in ALL {
             let path = filed(&dir, format);
             let before = crate::imaging::open_rgb(&path).unwrap();
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[], None);
 
             // What libraries show as the description is the caption, line break and umlauts included.
             assert_eq!(
@@ -846,10 +975,10 @@ mod tests {
         let stamp = |s: &str| Some(s.to_string());
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[], None);
             let with = pixel_bytes(&path);
             // A caption of blanks is none.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(" \n "), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(" \n "), &[], None);
 
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
@@ -869,8 +998,8 @@ mod tests {
             assert_eq!(pixel_bytes(&path), with, "{format:?}");
 
             // Set again, changed, and gone again: always one description, one packet.
-            write_provenance(&path, "1978/a.jpg", circa(), Some("Erste"), &[]);
-            write_provenance(&path, "1978/a.jpg", circa(), Some("Zweite ö"), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Erste"), &[], None);
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Zweite ö"), &[], None);
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
                 stamp("Zweite ö"),
@@ -894,7 +1023,7 @@ mod tests {
             let pixels = pixel_bytes(&path);
             let decoded = crate::imaging::open_rgb(&path).unwrap();
             for caption in [Some("Oma"), Some(CAPTION), None, Some("Opa")] {
-                write_provenance(&path, "1978/a.jpg", circa(), caption, &[]);
+                write_provenance(&path, "1978/a.jpg", circa(), caption, &[], None);
                 assert_eq!(pixel_bytes(&path), pixels, "{format:?} {caption:?}");
                 assert_eq!(
                     crate::imaging::open_rgb(&path).unwrap(),
@@ -912,7 +1041,7 @@ mod tests {
         let dir = scratch("exif_order");
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[], None);
             let mut bytes = std::fs::read(&path).unwrap();
             let tiff: Vec<u8> = match format {
                 ArchiveFormat::Tiff => bytes,
@@ -947,7 +1076,7 @@ mod tests {
         let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
             match format {
                 ArchiveFormat::Jpeg => {
                     let mut jpg = std::fs::read(&path).unwrap();
@@ -983,14 +1112,14 @@ mod tests {
             assert_eq!(xmp_of(&path), [foreign], "{format:?} before");
 
             // The caption still goes to EXIF; theirs stays, and this app adds no second packet.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[], None);
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
                 Some(CAPTION.to_string()),
                 "{format:?}"
             );
             assert_eq!(xmp_of(&path), [foreign], "{format:?} with a caption");
-            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
             assert_eq!(xmp_of(&path), [foreign], "{format:?} cleared");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1008,7 +1137,7 @@ mod tests {
         ));
         md.write_to_file(&path).unwrap();
         // A file this app has not written: no caption, nothing taken away.
-        write_provenance(&path, "a.jpg", circa(), None, &[]);
+        write_provenance(&path, "a.jpg", circa(), None, &[], None);
         assert_eq!(
             windows_text(&raw(&path, XP_COMMENT).unwrap()),
             "Kommentar von Hand"
@@ -1028,7 +1157,7 @@ mod tests {
         for format in ALL {
             let path = filed(&dir, format);
             let bare = pixel_bytes(&path);
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who, None);
 
             // Windows shows these as the tags, `;` between them.
             assert_eq!(
@@ -1087,7 +1216,7 @@ mod tests {
             assert_eq!(pixel_bytes(&path), bare, "{format:?}");
 
             // One name less: the file says so, and the caption stays.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who[..1]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who[..1], None);
             assert_eq!(
                 windows_text(&raw(&path, XP_KEYWORDS).unwrap()),
                 "Rosa Bühler",
@@ -1098,7 +1227,7 @@ mod tests {
             assert!(xmp_of(&path)[0].contains("<dc:description>"), "{format:?}");
 
             // People without a caption: a packet of their own, the note as the description.
-            write_provenance(&path, "1978/a.jpg", circa(), None, &who[..2]);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &who[..2], None);
             assert!(!xmp_of(&path)[0].contains("<dc:description>"), "{format:?}");
             assert!(xmp_of(&path)[0].contains("Maler"), "{format:?}");
             assert_eq!(
@@ -1108,13 +1237,13 @@ mod tests {
             );
 
             // None left: nothing of them is in the file.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[], None);
             assert_eq!(raw(&path, XP_KEYWORDS), None, "{format:?}");
             assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
             for gone in ["subject", "PersonInImage", "TagsList"] {
                 assert!(!xmp_of(&path)[0].contains(gone), "{format:?} {gone}");
             }
-            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
             assert!(xmp_of(&path).is_empty(), "{format:?}");
             let bytes = std::fs::read(&path).unwrap();
             assert!(!bytes.windows(5).any(|w| w == b"Maler"), "{format:?}");
@@ -1135,9 +1264,26 @@ mod tests {
             .collect();
         let caption = "&".repeat(crate::db::MAX_CAPTION);
         let path = filed(&dir, ArchiveFormat::Jpeg);
-        write_provenance(&path, "1978/a.jpg", circa(), Some(&caption), &who);
+        let part = "&".repeat(80);
+        let place = Place {
+            name: "&".repeat(crate::places::MAX_NAME),
+            lat: Some(46.0),
+            lon: Some(7.0),
+            city: Some(part.clone()),
+            state: Some(part.clone()),
+            country: Some(part),
+        };
+        write_provenance(
+            &path,
+            "1978/a.jpg",
+            circa(),
+            Some(&caption),
+            &who,
+            Some(&place),
+        );
         assert_eq!(xmp_of(&path).len(), 1);
         assert!(xmp_of(&path)[0].len() < 0xffff - 40);
+        assert!(xmp_of(&path)[0].contains("Iptc4xmpCore:Location"));
         assert_eq!(
             windows_text(&raw(&path, XP_KEYWORDS).unwrap())
                 .split(';')
@@ -1162,11 +1308,424 @@ mod tests {
         jpg.splice(at..at, segment);
         std::fs::write(&path, jpg).unwrap();
 
-        write_provenance(&path, "1978/a.jpg", circa(), None, &names(&["Rosa"]));
+        write_provenance(&path, "1978/a.jpg", circa(), None, &names(&["Rosa"]), None);
         assert_eq!(xmp_of(&path), [foreign]);
-        write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+        write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
         assert_eq!(xmp_of(&path), [foreign]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn at(name: &str, lat: f64, lon: f64) -> Place {
+        Place {
+            name: name.into(),
+            lat: Some(lat),
+            lon: Some(lon),
+            ..Default::default()
+        }
+    }
+
+    /// Read the exif of a file the way the other programs would.
+    fn read_exif(path: &Path) -> ::exif::Exif {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .unwrap()
+    }
+
+    /// Where the GPS entries of a file say it was taken, as signed degrees.
+    fn gps(path: &Path) -> Option<(f64, f64)> {
+        let exif = read_exif(path);
+        let axis = |value: ::exif::Tag, reference: ::exif::Tag, negative: &str| {
+            let ::exif::Value::Rational(v) = &exif.get_field(value, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            assert_eq!(v.len(), 3);
+            let degrees = v[0].to_f64() + v[1].to_f64() / 60.0 + v[2].to_f64() / 3600.0;
+            let ::exif::Value::Ascii(r) = &exif.get_field(reference, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            Some(if r[0] == negative.as_bytes() {
+                -degrees
+            } else {
+                degrees
+            })
+        };
+        Some((
+            axis(::exif::Tag::GPSLatitude, ::exif::Tag::GPSLatitudeRef, "S")?,
+            axis(::exif::Tag::GPSLongitude, ::exif::Tag::GPSLongitudeRef, "W")?,
+        ))
+    }
+
+    fn has(path: &Path, tag: ::exif::Tag) -> bool {
+        read_exif(path)
+            .get_field(tag, ::exif::In::PRIMARY)
+            .is_some()
+    }
+
+    /// The tags of IFD0 of a file, whose pointer to the GPS directory is among them
+    /// when there is one.
+    fn ifd0_tags(path: &Path) -> Vec<u16> {
+        let mut bytes = std::fs::read(path).unwrap();
+        let tiff: Vec<u8> = match ArchiveFormat::of(path) {
+            ArchiveFormat::Tiff => bytes,
+            ArchiveFormat::Jpeg => {
+                let at = bytes.windows(6).position(|w| w == b"Exif\0\0").unwrap() + 6;
+                bytes.split_off(at)
+            }
+            ArchiveFormat::Png => {
+                let at = bytes.windows(4).position(|w| w == b"eXIf").unwrap() + 4;
+                bytes.split_off(at)
+            }
+        };
+        let at = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes([tiff[at], tiff[at + 1]]) as usize;
+        (0..count)
+            .map(|n| u16::from_le_bytes([tiff[at + 2 + n * 12], tiff[at + 3 + n * 12]]))
+            .collect()
+    }
+
+    const GPS_INFO: u16 = 0x8825;
+
+    fn near(got: Option<(f64, f64)>, want: (f64, f64), what: &str) {
+        let (lat, lon) = got.unwrap_or_else(|| panic!("no position: {what}"));
+        assert!(
+            (lat - want.0).abs() < 1e-6 && (lon - want.1).abs() < 1e-6,
+            "{what}: {lat}, {lon} is not {want:?}"
+        );
+    }
+
+    #[test]
+    fn a_place_goes_into_gps_and_xmp_of_every_format_and_comes_out_again() {
+        let dir = scratch("exif_place");
+        let stamp = |s: &str| Some(s.to_string());
+        let cases = [
+            ("Bern", 46.948, 7.4474, "N", "E"),
+            ("Sydney", -33.8688, 151.2093, "S", "E"),
+            ("New York", 40.7128, -74.006, "N", "W"),
+            ("Buenos Aires", -34.6037, -58.3816, "S", "W"),
+            ("Null Island", 0.0, 0.0, "N", "E"),
+            ("Fidschi", -17.713371, 179.999999, "S", "E"),
+            ("Alert", 82.5018, -62.3481, "N", "W"),
+            ("Pol", -90.0, -180.0, "S", "W"),
+        ];
+        for format in ALL {
+            let path = filed(&dir, format);
+            let bare = pixel_bytes(&path);
+            for (name, lat, lon, lat_ref, lon_ref) in cases {
+                let place = Place {
+                    city: Some(name.into()),
+                    state: Some("Kanton <Bern>".into()),
+                    country: Some("Land & Leute".into()),
+                    ..at(name, lat, lon)
+                };
+                let what = format!("{format:?} {name}");
+                write_provenance(
+                    &path,
+                    "1978/a.jpg",
+                    circa(),
+                    Some(CAPTION),
+                    &[],
+                    Some(&place),
+                );
+                near(gps(&path), (lat, lon), &what);
+                assert_eq!(
+                    text(&path, ::exif::Tag::GPSLatitudeRef),
+                    stamp(lat_ref),
+                    "{what}"
+                );
+                assert_eq!(
+                    text(&path, ::exif::Tag::GPSLongitudeRef),
+                    stamp(lon_ref),
+                    "{what}"
+                );
+                assert_eq!(
+                    text(&path, ::exif::Tag::GPSMapDatum),
+                    stamp("WGS-84"),
+                    "{what}"
+                );
+                let version = match read_exif(&path)
+                    .get_field(::exif::Tag::GPSVersionID, ::exif::In::PRIMARY)
+                    .map(|f| &f.value)
+                {
+                    Some(::exif::Value::Byte(v)) => v.clone(),
+                    other => panic!("{what}: {other:?}"),
+                };
+                assert_eq!(version, [2, 3, 0, 0], "{what}");
+                assert!(ifd0_tags(&path).contains(&GPS_INFO), "{what}");
+
+                let xmp = xmp_of(&path);
+                assert_eq!(xmp.len(), 1, "{what}");
+                for expected in [
+                    format!("<photoshop:City>{name}</photoshop:City>"),
+                    "<photoshop:State>Kanton &lt;Bern&gt;</photoshop:State>".to_string(),
+                    "<photoshop:Country>Land &amp; Leute</photoshop:Country>".to_string(),
+                    format!("<Iptc4xmpCore:Location>{name}</Iptc4xmpCore:Location>"),
+                    "xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"".to_string(),
+                    "xmlns:Iptc4xmpCore=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\""
+                        .to_string(),
+                    "<dc:description>".to_string(),
+                ] {
+                    assert!(xmp[0].contains(&expected), "{what}: {expected}");
+                }
+                assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{what}");
+                assert_eq!(
+                    text(&path, ::exif::Tag::ImageDescription),
+                    stamp(CAPTION),
+                    "{what}"
+                );
+                assert_eq!(pixel_bytes(&path), bare, "{what} pixels");
+            }
+
+            // A name without a position: where it was is in the XMP, and no GPS is left.
+            let home = Place {
+                name: "Müller & Söhne <Haus>".into(),
+                ..Default::default()
+            };
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], Some(&home));
+            assert_eq!(gps(&path), None, "{format:?} name only");
+            assert!(!has(&path, ::exif::Tag::GPSVersionID), "{format:?}");
+            assert!(
+                !ifd0_tags(&path).contains(&GPS_INFO),
+                "{format:?} no empty GPS directory"
+            );
+            let xmp = xmp_of(&path);
+            assert_eq!(xmp.len(), 1, "{format:?}");
+            assert!(
+                xmp[0].contains(
+                    "<Iptc4xmpCore:Location>Müller &amp; Söhne &lt;Haus&gt;</Iptc4xmpCore:Location>"
+                ),
+                "{format:?}"
+            );
+            for gone in ["City", "State", "Country", "description"] {
+                assert!(!xmp[0].contains(gone), "{format:?} {gone}");
+            }
+
+            // Back with a position, then none: nothing of the place is left in the file.
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                None,
+                &[],
+                Some(&at("Bern", 46.9, 7.4)),
+            );
+            near(gps(&path), (46.9, 7.4), &format!("{format:?} again"));
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
+            assert_eq!(gps(&path), None, "{format:?} cleared");
+            assert!(!ifd0_tags(&path).contains(&GPS_INFO), "{format:?} cleared");
+            assert!(xmp_of(&path).is_empty(), "{format:?} cleared");
+            let bytes = std::fs::read(&path).unwrap();
+            for gone in [
+                &b"Iptc4xmpCore"[..],
+                b"photoshop",
+                "Söhne".as_bytes(),
+                b"WGS-84",
+            ] {
+                assert!(
+                    !bytes.windows(gone.len()).any(|w| w == gone),
+                    "{format:?} {}",
+                    String::from_utf8_lossy(gone)
+                );
+            }
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{format:?}");
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Source: 1978/a.jpg; date: circa 1975"),
+                "{format:?}"
+            );
+            assert_eq!(pixel_bytes(&path), bare, "{format:?} pixels at the end");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_the_same_place_again_changes_nothing() {
+        let dir = scratch("exif_place_twice");
+        let place = Place {
+            city: Some("Bern".into()),
+            country: Some("Schweiz".into()),
+            ..at("Bern", 46.948, 7.4474)
+        };
+        for format in ALL {
+            let path = filed(&dir, format);
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some(CAPTION),
+                &[],
+                Some(&place),
+            );
+            let once = std::fs::read(&path).unwrap();
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some(CAPTION),
+                &[],
+                Some(&place),
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), once, "{format:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_gps_of_a_scan_is_kept_until_a_position_replaces_it() {
+        use little_exif::rational::uR64;
+        let dir = scratch("exif_place_scan");
+        let stamp = |s: &str| Some(s.to_string());
+        for format in ALL {
+            let path = filed(&dir, format);
+            let mut md = Metadata::new_from_path(&path).unwrap();
+            md.set_tag(ExifTag::GPSVersionID(vec![2, 2, 0, 0]));
+            md.set_tag(ExifTag::GPSLatitudeRef("N".into()));
+            md.set_tag(ExifTag::GPSLatitude(degrees_minutes_seconds(47.5)));
+            md.set_tag(ExifTag::GPSLongitudeRef("E".into()));
+            md.set_tag(ExifTag::GPSLongitude(degrees_minutes_seconds(9.25)));
+            md.set_tag(ExifTag::GPSAltitudeRef(vec![0]));
+            md.set_tag(ExifTag::GPSAltitude(vec![uR64 {
+                nominator: 1200,
+                denominator: 1,
+            }]));
+            md.write_to_file(&path).unwrap();
+            let what = format!("{format:?}");
+
+            // Filed with no place: the scan's position stays, however often it is written.
+            for _ in 0..2 {
+                write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
+                near(gps(&path), (47.5, 9.25), &what);
+                assert!(has(&path, ::exif::Tag::GPSAltitude), "{what}");
+            }
+            // A place without a position does not touch it either.
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                None,
+                &[],
+                Some(&at_name("Thun")),
+            );
+            near(gps(&path), (47.5, 9.25), &what);
+            assert!(
+                xmp_of(&path)[0].contains("<Iptc4xmpCore:Location>Thun<"),
+                "{what}"
+            );
+
+            // A position is the photo's one: the scan's is replaced, with its altitude.
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                None,
+                &[],
+                Some(&at("Thun", 46.758, 7.628)),
+            );
+            near(gps(&path), (46.758, 7.628), &what);
+            assert!(!has(&path, ::exif::Tag::GPSAltitude), "{what}");
+            assert!(!has(&path, ::exif::Tag::GPSAltitudeRef), "{what}");
+            // A place without a position afterwards takes this app's own out.
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                None,
+                &[],
+                Some(&at_name("Thun")),
+            );
+            assert_eq!(gps(&path), None, "{what}");
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{what}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn at_name(name: &str) -> Place {
+        Place {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn add_foreign_xmp(path: &Path, foreign: &str) {
+        match ArchiveFormat::of(path) {
+            ArchiveFormat::Jpeg => {
+                let mut jpg = std::fs::read(path).unwrap();
+                let at = scan_jpeg(&jpg).unwrap().insert_at;
+                let mut segment = vec![0xff, 0xe1];
+                let len = XMP_JPEG_HEADER.len() + foreign.len() + 2;
+                segment.extend_from_slice(&(len as u16).to_be_bytes());
+                segment.extend_from_slice(XMP_JPEG_HEADER);
+                segment.extend_from_slice(foreign.as_bytes());
+                jpg.splice(at..at, segment);
+                std::fs::write(path, jpg).unwrap();
+            }
+            ArchiveFormat::Png => {
+                let png = std::fs::read(path).unwrap();
+                let mut data = XMP_PNG_KEYWORD.to_vec();
+                data.extend_from_slice(&[0, 0, 0, 0]);
+                data.extend_from_slice(foreign.as_bytes());
+                let mut out = png[..33].to_vec();
+                push_png_chunk(&mut out, b"iTXt", &data);
+                out.extend_from_slice(&png[33..]);
+                std::fs::write(path, out).unwrap();
+            }
+            ArchiveFormat::Tiff => {
+                let mut md = Metadata::new_from_path(path).unwrap();
+                md.set_tag(ExifTag::UnknownINT8U(
+                    foreign.as_bytes().to_vec(),
+                    XMP_TIFF_TAG,
+                    little_exif::ifd::ExifTagGroup::GENERIC,
+                ));
+                md.write_to_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_leaves_xmp_from_another_program_alone_and_goes_to_exif() {
+        let dir = scratch("exif_place_foreign");
+        let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        for format in ALL {
+            let path = filed(&dir, format);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
+            add_foreign_xmp(&path, foreign);
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} before");
+
+            let place = Place {
+                city: Some("Bern".into()),
+                ..at("Bern", 46.948, 7.4474)
+            };
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], Some(&place));
+            near(gps(&path), (46.948, 7.4474), &format!("{format:?}"));
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} with a place");
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
+            assert_eq!(gps(&path), None, "{format:?} cleared");
+            assert_eq!(xmp_of(&path), [foreign], "{format:?} cleared");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_coordinate_is_exact_to_a_millionth_of_a_degree() {
+        let value = |v: f64| -> f64 {
+            let parts = degrees_minutes_seconds(v);
+            f64::from(parts[0].clone())
+                + f64::from(parts[1].clone()) / 60.0
+                + f64::from(parts[2].clone()) / 3600.0
+        };
+        for v in [
+            0.0, 46.6242, 8.041389, 179.999999, 0.000001, 12.5, 89.999999, 7.0,
+        ] {
+            assert!((value(v) - v).abs() < 1e-9, "{v}");
+            assert!((value(-v) - v).abs() < 1e-9, "-{v}");
+        }
+        let parts = degrees_minutes_seconds(46.6242);
+        assert_eq!(
+            (parts[0].nominator, parts[1].nominator, parts[2].nominator),
+            (46, 37, 27_120_000)
+        );
     }
 
     #[test]
@@ -1174,6 +1733,7 @@ mod tests {
         let packet = String::from_utf8(xmp_packet(
             Some("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf"),
             &[],
+            None,
         ))
         .unwrap();
         assert!(

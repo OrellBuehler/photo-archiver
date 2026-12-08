@@ -6,6 +6,7 @@ use anyhow::Result;
 use crate::dates::{PhotoDate, Precision};
 use crate::exif;
 use crate::imaging::{open_oriented, open_turned, save_rgb, ArchiveFormat};
+use crate::places::Place;
 
 /// Photos are restored in parallel. Creating a folder for one while pruning the
 /// emptied folder of another must not interleave, so both take this lock.
@@ -57,6 +58,7 @@ pub fn organize(
     date: PhotoDate,
     caption: Option<&str>,
     people: &[String],
+    place: Option<&Place>,
     base_name: &str,
     format: ArchiveFormat,
 ) -> Result<String> {
@@ -88,7 +90,7 @@ pub fn organize(
         }
     }
 
-    exif::write_provenance(&dest, source_rel, date, caption, people);
+    exif::write_provenance(&dest, source_rel, date, caption, people, place);
     Ok(rel)
 }
 
@@ -104,8 +106,8 @@ pub fn back_rel(front_rel: &str) -> String {
 
 /// Write the copy of a print's back to `dest`, in the format its name says, turned
 /// `turn` quarter turns clockwise. It carries the print's date, so a library puts
-/// the two side by side, and where it came from; the caption and the people are
-/// the print's. A JPEG scan that needs no turning is copied as it is.
+/// the two side by side, and where it came from; the caption, the people and the
+/// place are the print's. A JPEG scan that needs no turning is copied as it is.
 pub fn file_back(
     source_abs: &Path,
     source_rel: &str,
@@ -139,7 +141,7 @@ pub fn file_back(
             }
         }
     }
-    exif::write_provenance(dest, source_rel, date, None, &[]);
+    exif::write_provenance(dest, source_rel, date, None, &[], None);
     Ok(())
 }
 
@@ -414,6 +416,7 @@ mod tests {
             june,
             None,
             &[],
+            None,
             "a_1",
             ArchiveFormat::Jpeg,
         )
@@ -434,6 +437,7 @@ mod tests {
                 june,
                 None,
                 &[],
+                None,
                 "a_1",
                 format,
             )

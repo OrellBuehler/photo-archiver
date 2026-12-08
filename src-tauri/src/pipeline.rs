@@ -99,7 +99,12 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let (date, caption, people) = (img.date(), img.caption.clone(), img.people.clone());
+    let (date, caption, people, place) = (
+        img.date(),
+        img.caption.clone(),
+        img.people.clone(),
+        img.place(),
+    );
     let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
@@ -110,6 +115,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
             date,
             caption.as_deref(),
             &people,
+            place.as_ref(),
             &bn,
             format,
         )
@@ -140,8 +146,8 @@ fn enhanced_rel(organized_rel: &str) -> String {
 /// Move an already-filed photo (and its upscaled copy) to where its current
 /// date and folder say it belongs, keeping every edit. Returns the organized
 /// path if the photo has a copy on disk. A file that stays where it is has its
-/// metadata written again in place when `retag` says the caption or the people
-/// changed; the pixels and the history are not touched.
+/// metadata written again in place when `retag` says the caption, the people or
+/// the place changed; the pixels and the history are not touched.
 pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<Option<String>> {
     let output_dir = state.output_dir();
     let Some(old) = img
@@ -156,15 +162,23 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
     let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
         if retag {
-            let (path, source, date, caption, people) = (
+            let (path, source, date, caption, people, place) = (
                 output_dir.join(&old),
                 img.source_path.clone(),
                 img.date(),
                 img.caption.clone(),
                 img.people.clone(),
+                img.place(),
             );
             tauri::async_runtime::spawn_blocking(move || {
-                crate::exif::write_provenance(&path, &source, date, caption.as_deref(), &people)
+                crate::exif::write_provenance(
+                    &path,
+                    &source,
+                    date,
+                    caption.as_deref(),
+                    &people,
+                    place.as_ref(),
+                )
             })
             .await?;
         }
@@ -191,6 +205,7 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
         img.date(),
         img.caption.as_deref(),
         &img.people,
+        img.place().as_ref(),
     );
     backs::sync(state, img, &new, Some(&old)).await?;
     log::info!("refiled image {}: {old} -> {new}", img.id);
@@ -261,8 +276,8 @@ async fn process_image(
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
-    // What the steps write into the file; a caption or a name typed meanwhile is not in it.
-    let (caption, people) = (img.caption.clone(), img.people.clone());
+    // What the steps write into the file; a caption, a name or a place typed meanwhile is not in it.
+    let (caption, people, place) = (img.caption.clone(), img.people.clone(), img.place());
     let mut organized_rel = img
         .organized_path
         .clone()
@@ -329,17 +344,25 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
-            let (source, date, caption, people) = (
+            let (source, date, caption, people, place) = (
                 img.source_path.clone(),
                 img.date(),
                 img.caption.clone(),
                 img.people.clone(),
+                img.place(),
             );
             let did = tauri::async_runtime::spawn_blocking(move || {
                 let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
                 // Writing the pixels again drops what was in the file's EXIF.
                 if did {
-                    crate::exif::write_provenance(&abs, &source, date, caption.as_deref(), &people);
+                    crate::exif::write_provenance(
+                        &abs,
+                        &source,
+                        date,
+                        caption.as_deref(),
+                        &people,
+                        place.as_ref(),
+                    );
                 }
                 Ok::<_, anyhow::Error>(did)
             })
@@ -377,7 +400,7 @@ async fn process_image(
         drop_enhanced(state, &img).await?;
     }
     let current = fetch().await?;
-    let retag = current.caption != caption || current.people != people;
+    let retag = current.caption != caption || current.people != people || current.place() != place;
     refile(state, &current, retag).await?;
     db::refresh_status(&state.db, img_id).await?;
     // Drop the cached thumbnail so it regenerates from the new best variant.
@@ -430,11 +453,12 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     }
     let new = with_ext(&old, format.ext());
     let (from, to) = (output_dir.join(&old), output_dir.join(&new));
-    let (source, date, caption, people) = (
+    let (source, date, caption, people, place) = (
         img.source_path.clone(),
         img.date(),
         img.caption.clone(),
         img.people.clone(),
+        img.place(),
     );
     let (read, written) = (from.clone(), to);
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
@@ -443,7 +467,14 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
-        crate::exif::write_provenance(&written, &source, date, caption.as_deref(), &people);
+        crate::exif::write_provenance(
+            &written,
+            &source,
+            date,
+            caption.as_deref(),
+            &people,
+            place.as_ref(),
+        );
         Ok::<_, anyhow::Error>(pixels.dimensions())
     })
     .await??;
@@ -1708,6 +1739,225 @@ mod tests {
                 state.db.close().await;
             });
             std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Where the GPS entries of a filed copy say it was taken.
+    fn gps_of(path: &Path) -> Option<(f64, f64)> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .ok()?;
+        let axis = |value: ::exif::Tag, reference: ::exif::Tag, negative: &[u8]| {
+            let ::exif::Value::Rational(v) = &exif.get_field(value, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            let degrees = v[0].to_f64() + v[1].to_f64() / 60.0 + v[2].to_f64() / 3600.0;
+            let ::exif::Value::Ascii(r) = &exif.get_field(reference, ::exif::In::PRIMARY)?.value
+            else {
+                return None;
+            };
+            Some(if r[0] == negative { -degrees } else { degrees })
+        };
+        Some((
+            axis(::exif::Tag::GPSLatitude, ::exif::Tag::GPSLatitudeRef, b"S")?,
+            axis(
+                ::exif::Tag::GPSLongitude,
+                ::exif::Tag::GPSLongitudeRef,
+                b"W",
+            )?,
+        ))
+    }
+
+    /// The place an XMP packet in a filed copy names.
+    fn location_of(path: &Path) -> Option<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let (open, close) = (b"<Iptc4xmpCore:Location>", b"</Iptc4xmpCore:Location>");
+        let from = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+        let len = bytes[from..]
+            .windows(close.len())
+            .position(|w| w == close)?;
+        Some(String::from_utf8(bytes[from..from + len].to_vec()).unwrap())
+    }
+
+    #[test]
+    fn a_place_goes_into_the_filed_copy_and_follows_every_change() {
+        use crate::places::Place;
+        let near = |got: Option<(f64, f64)>, want: (f64, f64)| {
+            let (lat, lon) = got.expect("a position");
+            assert!(
+                (lat - want.0).abs() < 1e-6 && (lon - want.1).abs() < 1e-6,
+                "{lat}, {lon} is not {want:?}"
+            );
+        };
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_places_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup_n(&root, 2).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = |id: i64| {
+                    let state = &state;
+                    async move { db::get_image(&state.db, id).await.unwrap().unwrap() }
+                };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                for id in [1, 2] {
+                    db::update_image_meta(&state.db, id, june, None, None)
+                        .await
+                        .unwrap();
+                }
+                let restore_both = |steps: &[&str], force: bool| {
+                    let state = &state;
+                    let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+                    async move {
+                        let task = db::create_task(&state.db, "[]", 2).await.unwrap();
+                        db::add_task_items(&state.db, task, &[1, 2]).await.unwrap();
+                        let channel = Channel::new(|_| Ok(()));
+                        run(state, task, vec![1, 2], steps, force, &channel)
+                            .await
+                            .unwrap();
+                        state.finish();
+                    }
+                };
+                restore_both(&["organize", "crop"], false).await;
+                let (one, two) = (get(1).await, get(2).await);
+                let (rel1, rel2) = (one.organized_path.unwrap(), two.organized_path.unwrap());
+                let (file1, file2) = (out.join(&rel1), out.join(&rel2));
+                assert_eq!((gps_of(&file1), location_of(&file1)), (None, None));
+                let tip = pixels(&state, &rel1);
+
+                // One photo gets a place with a position; the filed copy says so.
+                let bern = Place {
+                    city: Some("Bern".into()),
+                    country: Some("Switzerland".into()),
+                    lat: Some(46.948),
+                    lon: Some(7.4474),
+                    ..place_named("Bern")
+                };
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (46.948, 7.4474));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+                assert_eq!(pixels(&state, &rel1), tip);
+                assert_eq!((gps_of(&file2), location_of(&file2)), (None, None));
+
+                // The other photo typed the name only: it is at that place, with its position.
+                crate::commands::put_at(&state, &[2], Some(&place_named("BERN")))
+                    .await
+                    .unwrap();
+                near(gps_of(&file2), (46.948, 7.4474));
+                assert_eq!(location_of(&file2).as_deref(), Some("Bern"));
+
+                // A new position for the place is a new position on both filed copies.
+                let moved = Place {
+                    lat: Some(-33.8688),
+                    lon: Some(-151.2093),
+                    ..bern.clone()
+                };
+                crate::commands::put_at(&state, &[1], Some(&moved))
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // Through another step, an undo and a redo, a crop by hand.
+                restore_both(&["organize", "crop", "restore_color"], false).await;
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+
+                // Starting over from the scan files it again with its place.
+                restore_both(&["organize"], true).await;
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // A new date moves the file, and the place goes along.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let moved_rel = refile(&state, &get(1).await, false).await.unwrap().unwrap();
+                assert!(
+                    moved_rel.starts_with("organized/1980/1980-ca_SCAN_")
+                        && moved_rel.ends_with(&format!("_1.{ext}")),
+                    "{moved_rel}"
+                );
+                assert!(!out.join(&rel1).exists());
+                let file1 = out.join(&moved_rel);
+                near(gps_of(&file1), (-33.8688, -151.2093));
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern"));
+
+                // Renaming the place writes the new spelling into both files.
+                let r = crate::places::rename(&state.db, "bern", "Bern, Schweiz", false)
+                    .await
+                    .unwrap();
+                assert!(!r.collides);
+                for id in [1, 2] {
+                    refile(&state, &get(id).await, true).await.unwrap();
+                }
+                assert_eq!(location_of(&file1).as_deref(), Some("Bern, Schweiz"));
+                assert_eq!(location_of(&file2).as_deref(), Some("Bern, Schweiz"));
+                near(gps_of(&file2), (-33.8688, -151.2093));
+
+                // Writing the archive in another format keeps it.
+                let other = if format == ArchiveFormat::Png {
+                    ArchiveFormat::Tiff
+                } else {
+                    ArchiveFormat::Png
+                };
+                assert!(convert(&state, &get(1).await, other).await.unwrap());
+                let converted = out.join(get(1).await.organized_path.unwrap());
+                assert!(converted.to_string_lossy().ends_with(other.ext()));
+                near(gps_of(&converted), (-33.8688, -151.2093));
+                assert_eq!(location_of(&converted).as_deref(), Some("Bern, Schweiz"));
+
+                // No place any more: nothing of it is in the files.
+                crate::commands::put_at(&state, &[1, 2], None)
+                    .await
+                    .unwrap();
+                for file in [&converted, &file2] {
+                    assert_eq!((gps_of(file), location_of(file)), (None, None));
+                    let bytes = std::fs::read(file).unwrap();
+                    assert!(!bytes.windows(5).any(|w| w == b"Bern,"));
+                }
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn place_named(name: &str) -> crate::places::Place {
+        crate::places::Place {
+            name: name.into(),
+            ..Default::default()
         }
     }
 
