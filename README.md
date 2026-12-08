@@ -119,6 +119,26 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   Select several photos to add names to all of them or to take one off. Click a name to spell it differently
   on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
   more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
+- **Places:** <kbd>L</kbd> jumps to *Place* under the people. Type where the photo was taken, as free text
+  (`Chalet Meier`, `Bei Oma`, `Interlaken`). The field offers the places you used before, the most
+  photographed first, and then towns from a list that comes with the app: about 238,000 towns of 500 people and
+  up from all over the world, with their region and country. Typing `zurich`, `Zürich` or `zuerich` finds the
+  same town, `Munich` finds `München`, and the town is filled in with its coordinates, region and country. The
+  list is part of the app: nothing is looked up online. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Enter</kbd> takes
+  the marked one, and <kbd>Enter</kbd> with nothing marked saves and moves to the next photo. A place does not
+  need coordinates; type or paste them in the second field if you know them: `46.6242, 8.0414`,
+  `46.6242 N 8.0414 E`, `46°37'27"N 8°02'29"E` or a Google Maps address with `@46.6242,8.0414`. They are
+  remembered with the place, so the next photo at `Chalet Meier` has them too. A place is the same as an
+  earlier one when it differs only in case or spaces (`oma's haus` and `Oma's  Haus`; `Zürich` and `Zurich`
+  are two), and all photos at a place share its position: typing another position for it moves it for all of
+  them, and emptying the position field takes it off all of them. <kbd>Shift</kbd>+<kbd>L</kbd> gives the
+  photo the place of the photo before this one (the button says whose it was); <kbd>.</kbd> and <kbd>,</kbd>
+  do not carry it. The sidebar lists the places with their photo counts, a click shows their photos, search
+  finds a place's name and its town, region and country, and tiles with a place carry a small pin. Select several photos to
+  put them all at one place (left empty, their places stay as they are) or to take the place off. *Rename
+  everywhere* spells a place differently on every photo; a spelling another place already has merges the two,
+  after asking. A place no photo is at any more is forgotten. Photos cut from a scan start with the scan's
+  place; the back of a print has none. No map and no lookup of coordinates from a name.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
@@ -182,6 +202,19 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
   where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
   nobody left, the app's own entries are removed. No face regions are written.
+- **Where the place goes.** A place with coordinates is written as EXIF GPS (`GPSLatitude` and `GPSLongitude`
+  with their N/S and E/W references, exact to a millionth of a degree, `GPSMapDatum` WGS-84), which is where
+  Immich and other libraries read a photo's position; with a town, region or country it also writes XMP
+  `photoshop:City`, `photoshop:State` and `photoshop:Country`, and the name as `Iptc4xmpCore:Location`. A place
+  without coordinates writes only the XMP. It works in all three formats and is rewritten after every step,
+  edit and undo. Clearing the place, or its coordinates, removes what the app wrote. XMP that another program
+  put in a file is left alone, so the place is then only in the EXIF GPS (a place without coordinates is not in
+  that file at all).
+- **A scan's own GPS.** A JPEG scan that carries a position (a photo from a phone, say) keeps it in the
+  archive copy only while that copy is the file as it was scanned (no step yet), as every other tag of the
+  scan does. A place with coordinates replaces it; a place without coordinates leaves it alone. Clearing the
+  place removes only what the app wrote, so a replaced position does not come back. The scan itself is never
+  changed, and the app does not read a scan's GPS into a named place.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
@@ -223,6 +256,8 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | <kbd>N</kbd> | Write the caption of the focused photo; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves and moves on, <kbd>Esc</kbd> takes it back |
 | <kbd>P</kbd> | Type who is in the focused photo; <kbd>Enter</kbd> or <kbd>,</kbd> adds a name, <kbd>Backspace</kbd> takes the last one off |
 | <kbd>,</kbd> | The same people as the photo before this one (not in a text field, where it adds a name) |
+| <kbd>L</kbd> | Type where the focused photo was taken; <kbd>↑</kbd> <kbd>↓</kbd> choose a place or town, <kbd>Tab</kbd> goes on to the coordinates, <kbd>Enter</kbd> saves and moves on |
+| <kbd>Shift</kbd>+<kbd>L</kbd> | The same place as the photo before this one |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
@@ -275,7 +310,10 @@ src-tauri/src/       Rust backend
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
+  places.rs            where photos were taken: places, coordinates, suggestions
+  gazetteer.rs         the offline town list behind the suggestions (data/gazetteer.z)
   db.rs                SQLite library (sqlx)
+src-tauri/data/      gazetteer.z (the town list) and build-gazetteer.py, which makes it
 docs/                the project website (GitHub Pages)
 ```
 
@@ -285,6 +323,11 @@ your photos (plus a hidden `.snapshots` folder for undo).
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md) — free for personal and other noncommercial use.
+
+The town list behind the place suggestions (`src-tauri/data/gazetteer.z`) is made from
+[GeoNames](https://www.geonames.org) data (towns of 500 people and up, with their names in other languages),
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was reduced for this app;
+`src-tauri/data/build-gazetteer.py` shows how.
 
 Sample photographs on this page and the website are in the public domain (Library of Congress, NASA,
 National Archives and others, via Wikimedia Commons). Titles and dates in the screenshots are made up.
