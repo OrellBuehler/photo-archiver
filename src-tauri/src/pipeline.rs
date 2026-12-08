@@ -614,6 +614,8 @@ pub async fn run(
         "completed"
     };
     log::info!("task {task_id} {status}: {completed} done, {failed} failed");
+    // Photos finishing at the same moment can store their counts out of order.
+    db::update_task_counts(&state.db, task_id, completed, failed).await?;
     db::set_task_status(&state.db, task_id, status, None).await?;
     let _ = channel.send(ProgressEvent::TaskCompleted {
         task_id,
