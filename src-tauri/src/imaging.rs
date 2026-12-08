@@ -21,6 +21,12 @@ use tiff::tags::Tag;
 
 use crate::models::CropRect;
 
+mod deep;
+pub(crate) use deep::{
+    bits_per_channel, keeps_depth, on_photo, open_photo, open_photo_as, save_photo, Buf, Channel,
+    Photo, Rgb16Image,
+};
+
 const JPEG_QUALITY: u8 = 97;
 
 /// What the archive's copies are written as. Every file says which it is by its
