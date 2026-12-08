@@ -104,6 +104,14 @@
     }
   }
 
+  async function findFaces() {
+    try {
+      await store.findFaces(useView ? await listImageIds(store.filters) : store.targetIds)
+    } catch (e) {
+      store.fail(e)
+    }
+  }
+
   async function downloadAndRun() {
     if (!pending) return
     if (await store.downloadModelFiles(missing.map((m) => m.key))) await start(pending)
@@ -238,6 +246,16 @@
       </button>
       <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">
         Looks through the photos chosen above and cuts each scan that clearly shows two or more prints into separate photos. Other scans are left alone, and a split can be undone.
+      </p>
+    </section>
+
+    <section class="border-t border-line px-3 py-4">
+      <h3 class="eyebrow mb-2">Faces</h3>
+      <button class="btn-sm w-full justify-center" disabled={store.busy || count === 0} onclick={findFaces}>
+        <Icon name="scanFace" size={14} />Find faces
+      </button>
+      <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">
+        Looks for the faces on the photos chosen above, so the app can suggest who is on a photo and group faces you have not named. Only photos not looked at yet, or edited since, are done. Nothing leaves this computer, and the photos are not changed.
       </p>
     </section>
 

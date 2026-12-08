@@ -4,6 +4,8 @@ mod commands;
 mod dates;
 mod db;
 mod exif;
+mod face_commands;
+mod faces;
 mod hash;
 mod heic;
 mod imaging;
@@ -168,6 +170,9 @@ pub fn run() {
             commands::open_output_dir,
             commands::reveal_image,
             commands::download_models,
+            face_commands::face_overview,
+            face_commands::faces_todo,
+            face_commands::forget_faces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

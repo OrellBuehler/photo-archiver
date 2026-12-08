@@ -21,6 +21,7 @@ use ort::inputs;
 use ort::session::Session;
 use ort::value::Tensor;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 
 use crate::colorize;
@@ -84,8 +85,26 @@ pub const DEOLDIFY: Model = Model {
     approx_mb: 255,
 };
 
+// Face recognition: InsightFace's MobileFaceNet-style ArcFace network from the
+// "buffalo_s" pack (`w600k_mbf`), as Immich publishes it, pinned to one revision of
+// the repository. Its weights are "for non-commercial research only" (InsightFace's
+// licence; the code around them is MIT). The download is checked against
+// `ARCFACE_SHA256`.
+pub const ARCFACE: Model = Model {
+    key: "arcface",
+    file: "arcface.onnx",
+    url: "https://huggingface.co/immich-app/buffalo_s/resolve/0ff1751885575e62e084dff70549ce24a11fa5dc/recognition/model.onnx",
+    label: "Face recognition (ArcFace)",
+    approx_mb: 14,
+};
+
+pub(crate) const ARCFACE_SHA256: &str =
+    "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f";
+
 /// Every model the pipeline can download, in UI display order.
-pub const MODELS: &[&Model] = &[&RESNET, &LAMA, &SCRFD, &GFPGAN, &DEOLDIFY, &ESRGAN];
+pub const MODELS: &[&Model] = &[
+    &RESNET, &LAMA, &SCRFD, &GFPGAN, &DEOLDIFY, &ESRGAN, &ARCFACE,
+];
 
 static SESSIONS: OnceLock<Mutex<HashMap<&'static str, Session>>> = OnceLock::new();
 // Serialises downloads so two callers never race on the same `.part` file.
@@ -140,6 +159,7 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
     let mut file = std::fs::File::create(&tmp)?;
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
+    let mut sum = Sha256::new();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -153,6 +173,7 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
+        sum.update(&buf[..n]);
         downloaded += n as u64;
         progress(downloaded, total);
     }
@@ -170,8 +191,23 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
             ));
         }
     }
+    if let Some(want) = expected_sha256(model) {
+        let got = format!("{:x}", sum.finalize());
+        if got != want {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow!(
+                "the download of {} is not the file expected (checksum {got})",
+                model.file
+            ));
+        }
+    }
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+/// The SHA-256 a model's file must have, for the models that are pinned to one.
+fn expected_sha256(model: &Model) -> Option<&'static str> {
+    (model.key == ARCFACE.key).then_some(ARCFACE_SHA256)
 }
 
 /// Run `f` with a (lazily created, cached) session for `model`.
@@ -487,13 +523,15 @@ pub fn enhance(src: &Path, dest: &Path, model_dir: &Path) -> Result<()> {
 
 // ─── Face restoration (SCRFD detect → GFPGAN restore) ──────────────────────────
 
-/// A detected face box in original-image pixel coordinates.
+/// A detected face box in original-image pixel coordinates, with the five
+/// landmarks (eyes, nose, mouth corners) when the model exports them.
 struct Face {
     x1: f32,
     y1: f32,
     x2: f32,
     y2: f32,
     score: f32,
+    kps: Option<[[f32; 2]; 5]>,
 }
 
 fn iou(a: &Face, b: &Face) -> f32 {
@@ -532,13 +570,16 @@ fn nms(mut faces: Vec<Face>, iou_thresh: f32) -> Vec<Face> {
 
 /// Detect faces with SCRFD. Letterboxes the image into 640×640 (top-left
 /// aligned), decodes the per-stride score/bbox heads, runs NMS, and maps boxes
-/// back to original coordinates. Reads only the score+bbox outputs so it works
-/// with both the keypoint (9-output) and plain (6-output) SCRFD exports.
+/// back to original coordinates. Works with both the keypoint (9-output) and
+/// plain (6-output) SCRFD exports; only the first has landmarks.
 fn detect_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<Face>> {
+    detect_faces_above(img, model_dir, 0.5)
+}
+
+fn detect_faces_above(img: &RgbImage, model_dir: &Path, score_thresh: f32) -> Result<Vec<Face>> {
     const INPUT: u32 = 640;
     const STRIDES: [usize; 3] = [8, 16, 32];
     const NUM_ANCHORS: usize = 2;
-    const SCORE_THRESH: f32 = 0.5;
 
     let (w, h) = img.dimensions();
     let scale = INPUT as f32 / w.max(h).max(1) as f32;
@@ -563,10 +604,15 @@ fn detect_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<Face>> {
         for (si, &stride) in STRIDES.iter().enumerate() {
             let (_, scores) = out[si].try_extract_tensor::<f32>()?;
             let (_, bboxes) = out[STRIDES.len() + si].try_extract_tensor::<f32>()?;
+            let kps = if out.len() >= 3 * STRIDES.len() {
+                Some(out[2 * STRIDES.len() + si].try_extract_tensor::<f32>()?.1)
+            } else {
+                None
+            };
             let grid = INPUT as usize / stride;
             for i in 0..scores.len() {
                 let sc = scores[i];
-                if sc < SCORE_THRESH {
+                if sc < score_thresh {
                     continue;
                 }
                 let cell = i / NUM_ANCHORS;
@@ -576,12 +622,23 @@ fn detect_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<Face>> {
                 let t = bboxes[i * 4 + 1] * stride as f32;
                 let r = bboxes[i * 4 + 2] * stride as f32;
                 let b = bboxes[i * 4 + 3] * stride as f32;
+                let kps = kps.map(|k| {
+                    let mut points = [[0f32; 2]; 5];
+                    for (j, p) in points.iter_mut().enumerate() {
+                        *p = [
+                            cx + k[i * 10 + 2 * j] * stride as f32,
+                            cy + k[i * 10 + 2 * j + 1] * stride as f32,
+                        ];
+                    }
+                    points
+                });
                 faces.push(Face {
                     x1: cx - l,
                     y1: cy - t,
                     x2: cx + r,
                     y2: cy + b,
                     score: sc,
+                    kps,
                 });
             }
         }
@@ -595,6 +652,10 @@ fn detect_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<Face>> {
         f.y1 *= inv;
         f.x2 *= inv;
         f.y2 *= inv;
+        for p in f.kps.iter_mut().flatten() {
+            p[0] *= inv;
+            p[1] *= inv;
+        }
     }
     Ok(faces)
 }
@@ -719,10 +780,148 @@ pub fn colorize(path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
     Ok(true)
 }
 
+// ─── Face recognition (SCRFD landmarks → aligned crop → ArcFace) ───────────────
+
+/// A face found for recognition, in pixels of the picture it was found on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundFace {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub score: f32,
+    /// Left eye, right eye, nose, left and right corner of the mouth, as the
+    /// face sees them (the left eye is on the image's left).
+    pub landmarks: [[f32; 2]; 5],
+}
+
+/// The side of a tile, in picture pixels, that a large picture is searched in
+/// besides being searched whole. The detector looks at 640 pixels at a time, so
+/// the faces of a group on a big scan would be too small for it otherwise.
+const FACE_TILE: u32 = 1280;
+
+/// Where tiles of `side` start along a length of `len` so that they cover all of
+/// it and overlap by at least a quarter.
+fn tile_starts(len: u32, side: u32) -> Vec<u32> {
+    if len <= side {
+        return vec![0];
+    }
+    let n = (len - side).div_ceil(side * 3 / 4) + 1;
+    (0..n)
+        .map(|i| ((len - side) as u64 * i as u64 / (n - 1) as u64) as u32)
+        .collect()
+}
+
+/// The faces of a picture, best first. Only faces the detector gave landmarks for
+/// are kept: without them a face cannot be lined up for recognition. A big picture
+/// is searched whole and then tile by tile; a face cut by the edge of a tile is
+/// left to the tile that sees it entirely.
+pub fn find_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<FoundFace>> {
+    let (w, h) = img.dimensions();
+    if w < 16 || h < 16 {
+        return Ok(Vec::new());
+    }
+    let mut faces = detect_faces_above(img, model_dir, FACE_MIN_SCORE)?;
+    if w.max(h) >= FACE_TILE * 5 / 4 {
+        let margin = (FACE_TILE / 32) as f32;
+        for y0 in tile_starts(h, FACE_TILE) {
+            for x0 in tile_starts(w, FACE_TILE) {
+                let (tw, th) = ((w - x0).min(FACE_TILE), (h - y0).min(FACE_TILE));
+                let tile = image::imageops::crop_imm(img, x0, y0, tw, th).to_image();
+                for mut f in detect_faces_above(&tile, model_dir, FACE_MIN_SCORE)? {
+                    let cut = (x0 > 0 && f.x1 < margin)
+                        || (y0 > 0 && f.y1 < margin)
+                        || (x0 + tw < w && f.x2 > tw as f32 - margin)
+                        || (y0 + th < h && f.y2 > th as f32 - margin);
+                    if cut {
+                        continue;
+                    }
+                    let (dx, dy) = (x0 as f32, y0 as f32);
+                    f.x1 += dx;
+                    f.x2 += dx;
+                    f.y1 += dy;
+                    f.y2 += dy;
+                    for p in f.kps.iter_mut().flatten() {
+                        p[0] += dx;
+                        p[1] += dy;
+                    }
+                    faces.push(f);
+                }
+            }
+        }
+        faces = nms(faces, 0.4);
+    }
+    let mut found: Vec<FoundFace> = faces
+        .into_iter()
+        .filter_map(|f| {
+            Some(FoundFace {
+                x1: f.x1,
+                y1: f.y1,
+                x2: f.x2,
+                y2: f.y2,
+                score: f.score,
+                landmarks: f.kps?,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    Ok(found)
+}
+
+/// How sure the detector must be for a face to be kept at all.
+pub const FACE_MIN_SCORE: f32 = 0.5;
+
+/// The side of the aligned face crop ArcFace is given.
+pub const FACE_SIZE: u32 = 112;
+
+/// What the network says about an aligned face crop (`FACE_SIZE` square): a list
+/// of numbers, scaled to length 1, that lie close together for one person.
+pub fn embed_face(face: &RgbImage, model_dir: &Path) -> Result<Vec<f32>> {
+    if face.dimensions() != (FACE_SIZE, FACE_SIZE) {
+        return Err(anyhow!(
+            "a face crop must be {FACE_SIZE}×{FACE_SIZE} pixels"
+        ));
+    }
+    let hw = (FACE_SIZE * FACE_SIZE) as usize;
+    let mut data = vec![0f32; 3 * hw];
+    for (i, p) in face.pixels().enumerate() {
+        for c in 0..3 {
+            data[c * hw + i] = (p[c] as f32 - 127.5) / 127.5;
+        }
+    }
+    let mut out = with_session(&ARCFACE, model_dir, |s| {
+        let t = Tensor::from_array((vec![1i64, 3, FACE_SIZE as i64, FACE_SIZE as i64], data))?;
+        let outputs = s.run(inputs![t])?;
+        let (_, vals) = outputs[0].try_extract_tensor::<f32>()?;
+        Ok(vals.to_vec())
+    })?;
+    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !(norm.is_finite() && norm > 0.0) {
+        return Err(anyhow!("the recognition model returned no usable result"));
+    }
+    out.iter_mut().for_each(|v| *v /= norm);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::imaging::{rgb_to_lab, srgb_lut};
+
+    #[test]
+    fn tiles_cover_a_long_side_with_a_quarter_overlap() {
+        assert_eq!(tile_starts(900, 1280), vec![0]);
+        assert_eq!(tile_starts(1280, 1280), vec![0]);
+        assert_eq!(tile_starts(3200, 1280), vec![0, 960, 1920]);
+        for len in [1281, 1600, 2000, 3001, 6000, 9999] {
+            let starts = tile_starts(len, 1280);
+            assert_eq!(starts[0], 0);
+            assert_eq!(starts[starts.len() - 1] + 1280, len, "{len}");
+            for pair in starts.windows(2) {
+                assert!(pair[1] - pair[0] <= 960, "{len}: {starts:?}");
+            }
+        }
+    }
 
     /// The tests that run a real model are ignored, so that CI does not download
     /// it. To run them: `PHOTO_ARCHIVER_MODEL_DIR=<a folder that holds

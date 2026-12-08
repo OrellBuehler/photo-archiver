@@ -6,6 +6,8 @@ import type {
   CropRect,
   Detection,
   DuplicateGroup,
+  FaceOverview,
+  FaceTodo,
   FilterCountItem,
   FilterCounts,
   Image,
@@ -121,3 +123,7 @@ export const revealImage = (id: number) => invoke<void>('reveal_image', { id })
 export function downloadModels(keys: string[] | null, onEvent: Channel<ModelEvent>) {
   return invoke<void>('download_models', { keys, onEvent })
 }
+
+export const faceOverview = () => invoke<FaceOverview>('face_overview')
+export const facesTodo = (ids: number[] | null) => invoke<FaceTodo>('faces_todo', { ids })
+export const forgetFaces = () => invoke<number>('forget_faces')

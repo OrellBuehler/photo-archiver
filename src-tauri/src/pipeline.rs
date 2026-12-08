@@ -52,6 +52,10 @@ pub const SPLIT: &str = "split";
 /// archive format the setting asks for.
 pub const CONVERT: &str = "convert";
 
+/// A batch with this step looks for the faces on the photos instead of
+/// restoring them; nothing about the photos changes.
+pub const FIND_FACES: &str = "find_faces";
+
 /// Whether `step` is already part of what an image has been through. `applied`
 /// holds the labels of the history up to where the image is now.
 fn already_done(applied: &[String], step: &str) -> bool {
@@ -221,6 +225,8 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", img.id)));
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
     db::clear_image_files(&state.db, img.id).await?;
+    // The faces were found on the copy that is gone.
+    crate::faces::forget_photo(&mut *state.db.acquire().await?, img.id).await?;
     Ok(())
 }
 
@@ -479,6 +485,28 @@ async fn convert_photo(
     Ok(())
 }
 
+/// One photo of a face search. A photo that cannot be read is reported as a
+/// failure of the task only: nothing about the photo itself has gone wrong.
+async fn find_faces_in(
+    state: &AppState,
+    task_id: i64,
+    img_id: i64,
+    channel: &Channel<ProgressEvent>,
+) -> Result<()> {
+    let _ = channel.send(ProgressEvent::StepStarted {
+        task_id,
+        image_id: img_id,
+        step: FIND_FACES.to_string(),
+    });
+    crate::faces::scan_photo(state, img_id).await?;
+    let _ = channel.send(ProgressEvent::StepCompleted {
+        task_id,
+        image_id: img_id,
+        step: FIND_FACES.to_string(),
+    });
+    Ok(())
+}
+
 const ML_STEPS: &[&str] = &[
     "auto_orient",
     "remove_lines",
@@ -493,7 +521,7 @@ fn worker_count(steps: &[String]) -> usize {
     // Splitting holds whole scans in memory, a few at a time.
     if steps
         .iter()
-        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT)
+        .any(|s| ML_STEPS.contains(&s.as_str()) || s == SPLIT || s == FIND_FACES)
     {
         return 2;
     }
@@ -532,6 +560,7 @@ pub async fn run(
     let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let splitting = steps.iter().any(|s| s == SPLIT);
     let converting = steps.iter().any(|s| s == CONVERT);
+    let finding = steps.iter().any(|s| s == FIND_FACES);
     let ask = Ask {
         force,
         alone: total == 1,
@@ -556,6 +585,8 @@ pub async fn run(
                     split_scan(state, task_id, img_id, channel).await
                 } else if converting {
                     convert_photo(state, task_id, img_id, channel).await
+                } else if finding {
+                    find_faces_in(state, task_id, img_id, channel).await
                 } else {
                     process_image(state, task_id, img_id, steps, ask, output_dir, channel).await
                 };
@@ -571,10 +602,12 @@ pub async fn run(
                         log::error!("task {task_id} image {img_id} failed: {msg}");
                         db::set_task_item(&state.db, task_id, img_id, "failed", None, Some(&msg))
                             .await?;
-                        db::set_image_failed(&state.db, img_id, &msg).await?;
-                        let _ = std::fs::remove_file(
-                            state.thumbnails_dir().join(format!("{img_id}.jpg")),
-                        );
+                        if !finding {
+                            db::set_image_failed(&state.db, img_id, &msg).await?;
+                            let _ = std::fs::remove_file(
+                                state.thumbnails_dir().join(format!("{img_id}.jpg")),
+                            );
+                        }
                         let _ = channel.send(ProgressEvent::ImageFailed {
                             task_id,
                             image_id: img_id,
@@ -2023,6 +2056,127 @@ mod tests {
             assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
             assert_eq!(std::fs::read(&abs).unwrap(), b"not a picture");
             assert!(!abs.with_extension("png").exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_face_search_that_fails_leaves_the_photo_as_it_was() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_faces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            restore(&state, &["organize"], false).await;
+            // A model file that is not one: loading it fails, with no download.
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            std::fs::write(state.models_dir().join("scrfd.onnx"), b"not a model").unwrap();
+            let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            run(
+                &state,
+                task,
+                vec![1],
+                vec![FIND_FACES.into()],
+                false,
+                &channel,
+            )
+            .await
+            .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (0, 1));
+            // The task failed for the photo; the photo itself is as good as before.
+            let photo = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(photo.status, "organized");
+            assert!(photo.error.is_none());
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap().new,
+                vec![1]
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    async fn find_faces_of_photo(state: &AppState) -> crate::models::TaskRecord {
+        let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        run(
+            state,
+            task,
+            vec![1],
+            vec![FIND_FACES.into()],
+            false,
+            &channel,
+        )
+        .await
+        .unwrap();
+        state.finish();
+        db::get_task(&state.db, task).await.unwrap().unwrap()
+    }
+
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR (may be empty) and PHOTO_ARCHIVER_FACE_PHOTOS (with twain_1871.jpg)"]
+    fn the_real_models_find_the_faces_of_a_filed_photo_and_notice_that_it_was_edited() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_realfaces_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            std::fs::copy(
+                photos.join("twain_1871.jpg"),
+                state.source_dir().unwrap().join("SCAN_0001.jpg"),
+            )
+            .unwrap();
+            // The models are shared with the other tests: copy what is there in.
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                if models.join(f).exists() {
+                    std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+                }
+            }
+            restore(&state, &["organize"], false).await;
+            let t = find_faces_of_photo(&state).await;
+            assert_eq!((t.completed_images, t.failed_images), (1, 0));
+            let o = crate::faces::overview(&state.db).await.unwrap();
+            assert_eq!((o.photos, o.scanned, o.stale, o.faces), (1, 1, 0, 1));
+            // Nothing left to do: a second search finds nothing new to look at.
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap(),
+                Default::default()
+            );
+
+            // The face is named, then the photo is cropped: its box is stale, the
+            // name is not forgotten, and looking again hands it on to the same face.
+            crate::people::add(&state.db, &[1], &["Mark".to_string()])
+                .await
+                .unwrap();
+            sqlx::query("UPDATE faces SET person_id = (SELECT id FROM people)")
+                .execute(&state.db)
+                .await
+                .unwrap();
+            let first: i64 = sqlx::query_scalar("SELECT id FROM faces")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            restore(&state, &["crop"], false).await;
+            let todo = crate::faces::todo(&state.db, None).await.unwrap();
+            assert_eq!((todo.new.len(), todo.stale), (0, vec![1]));
+            find_faces_of_photo(&state).await;
+            let (id, person): (i64, Option<i64>) =
+                sqlx::query_as("SELECT id, person_id FROM faces")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            assert_eq!(id, first);
+            assert!(person.is_some());
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap(),
+                Default::default()
+            );
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

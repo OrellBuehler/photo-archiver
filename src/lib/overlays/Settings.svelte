@@ -15,6 +15,7 @@
 
   load()
   store.refreshConvertible()
+  store.refreshFaces()
 
   async function load() {
     try {
@@ -175,7 +176,46 @@
     <p class="mt-2 text-[11px] leading-relaxed text-ink-faint">
       Models run on this computer and download the first time a step needs them.
       {#if dir}Stored in <code class="font-mono select-text">{dir}</code>.{/if}
+      Face recognition uses InsightFace’s ArcFace network (the buffalo_s pack): its weights are licensed for non-commercial research use only, as is this app.
     </p>
+
+    <h3 class="eyebrow mt-5">People and faces</h3>
+    <div class="mt-2 rounded-[8px] border border-line bg-base px-3 py-2.5">
+      <div class="flex items-center gap-3">
+        <div class="min-w-0 flex-1">
+          <p class="text-xs text-ink">
+            {#if !store.faces || store.faces.scanned + store.faces.stale === 0}
+              No faces looked for yet
+            {:else}
+              {plural(store.faces.faces, 'face')} on {plural(store.faces.scanned + store.faces.stale, 'photo')}
+            {/if}
+          </p>
+          <p class="text-[11px] text-ink-faint">
+            {#if store.faces && store.faces.photos > 0}
+              {store.faces.scanned} of {plural(store.faces.photos, 'filed photo')} looked at{#if store.faces.stale}, {store.faces.stale} edited since{/if}
+              {#if store.faces.named} · {store.faces.named} named{/if}
+            {:else}
+              Faces are looked for on filed photos.
+            {/if}
+          </p>
+        </div>
+        <button
+          class="btn-sm shrink-0"
+          disabled={store.busy || !store.faces || store.faces.scanned >= store.faces.photos}
+          onclick={() => store.findFaces()}
+        >
+          <Icon name="scanFace" size={13} />Find faces
+        </button>
+      </div>
+      <div class="mt-2.5 flex items-center gap-3 border-t border-line/70 pt-2.5">
+        <p class="min-w-0 flex-1 text-[11px] leading-snug text-ink-dim">
+          Everything stays on this computer. The numbers that tell faces apart are kept in the library only; they are never sent anywhere or written into a photo.
+        </p>
+        <button class="btn-danger shrink-0" disabled={store.busy || !store.faces?.faces} onclick={() => store.forgetAllFaces()}>
+          <Icon name="trash" size={12} />Forget all faces
+        </button>
+      </div>
+    </div>
 
     <h3 class="eyebrow mt-5">Updates</h3>
     <div class="mt-2 rounded-[8px] border border-line bg-base px-3 py-2.5">

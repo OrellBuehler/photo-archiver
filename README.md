@@ -64,7 +64,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   again), while a single photo you pick yourself is always colourized. It runs after the scan-line repair and
   before the faces.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
-- The AI models are downloaded once on first use (about 1 GB for all six) and run locally through ONNX Runtime.
+- The AI models are downloaded once on first use (about 1 GB for all seven) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
@@ -119,6 +119,21 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   Select several photos to add names to all of them or to take one off. Click a name to spell it differently
   on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
   more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
+- **Faces (optional):** *Find faces* (in the restore panel, for the photos chosen there, or in *Settings → People and
+  faces*, for all) looks for the faces on the filed photos. Nothing about a photo changes. It is a batch like the
+  others: it only does the photos not looked at yet, can be stopped and carries on where it stopped. The first time
+  it downloads two small models, the SCRFD detector (4 MB) and an ArcFace recognition network (14 MB), which run
+  on this computer like the other models. Faces are found on the archive copy as it is now, so a big scan is
+  searched piece by piece and the small faces of a group are not missed. For every face the app keeps where it is
+  (as a fraction of the picture, so the size of the file does not matter), how sure the detector was, and 512
+  numbers that tell faces apart. A face smaller than 40 pixels, a turned-away one or one the detector doubted is
+  kept but never used to suggest a name. **Cropping, turning, undoing or starting a photo over moves its faces**:
+  the photo then counts as *edited since*, its boxes are never drawn or written anywhere, and the next *Find faces*
+  looks again and hands what was learnt about a face (a name linked to it) on to the same face. A step that moves
+  nothing, such as *Restore colour*, does not matter. **Everything stays on this computer**: faces and their numbers
+  live in the library's database next to the photos' records, are never sent anywhere and are never written into
+  a photo. *Settings → People and faces → Forget all faces* deletes every face and every number; the names on
+  photos stay. Removing a photo deletes its faces with it.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
@@ -271,7 +286,9 @@ src-tauri/src/       Rust backend
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
-  ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
+  ml.rs                ONNX models: orient, scan lines, faces, colours, upscale, face recognition
+  faces.rs             finds faces, lines them up for the network, stores them and knows when they are out of date
+  face_commands.rs     the commands behind the faces
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves

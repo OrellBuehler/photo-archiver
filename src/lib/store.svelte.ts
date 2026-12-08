@@ -5,10 +5,14 @@ import {
   bulkUpdate,
   cancelTask,
   downloadModels,
+  faceOverview,
+  facesTodo,
+  forgetFaces,
   getSettings,
   imageStats,
   listImageIds,
   listImages,
+  listModels,
   listTasks,
   openOutputDir,
   pickOutputFolder,
@@ -44,6 +48,8 @@ import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
   CONVERT_STEP,
+  FACE_MODELS,
+  FIND_FACES_STEP,
   MONTHS,
   SPLIT_STEP,
   STATUS,
@@ -51,6 +57,7 @@ import {
   type AppSettings,
   type ArchiveFormat,
   type CropRect,
+  type FaceOverview,
   type FilterCounts,
   type Image,
   type ImageFilters,
@@ -217,6 +224,9 @@ class AppStore {
 
   modelProgress = $state<Record<string, ModelDownload>>({})
   downloadingModels = $state(false)
+
+  /// What the faces on the filed photos come to; null until asked for.
+  faces = $state<FaceOverview | null>(null)
 
   toasts = $state<Toast[]>([])
   confirmRequest = $state<ConfirmRequest | null>(null)
@@ -1350,6 +1360,78 @@ class AppStore {
       else this.toast(done, 'success')
     })
     await this.refreshConvertible()
+  }
+
+  async refreshFaces() {
+    try {
+      this.faces = await faceOverview()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Make sure the models `keys` name are on this computer, asking first when one
+  /// has to be downloaded, since `why` is a reason to. Returns whether they are.
+  private async ensureModels(keys: string[], why: string): Promise<boolean> {
+    const missing = (await listModels()).filter((m) => keys.includes(m.key) && !m.downloaded)
+    if (missing.length === 0) return true
+    const ok = await this.confirm({
+      title: `Download ${plural(missing.length, 'model')}?`,
+      message: `${why} It needs ${missing.map((m) => `${m.label} (about ${m.approx_mb} MB)`).join(' and ')}, downloaded once and run on this computer; no photo leaves it.`,
+      confirmLabel: 'Download and continue',
+      danger: false,
+    })
+    return ok === true && (await this.downloadModelFiles(missing.map((m) => m.key)))
+  }
+
+  /// Look for the faces on the filed photos among `only` (all of them when left
+  /// out) that were not looked at yet or were edited since. Nothing about the
+  /// photos changes, and it can be stopped and continued later.
+  async findFaces(only?: number[]) {
+    if (this.busy) return
+    try {
+      const todo = await facesTodo(only ?? null)
+      const ids = [...todo.new, ...todo.stale]
+      if (ids.length === 0) {
+        this.toast('Faces were looked for on every one of these photos already')
+        return
+      }
+      const licence =
+        'Faces are found and compared on this computer only. The recognition weights are InsightFace’s, licensed for non-commercial research use only, like this app.'
+      if (!(await this.ensureModels(FACE_MODELS, licence))) return
+      let last: ActiveTask | null = null
+      await this.run(ids, [FIND_FACES_STEP], false, (t) => (last = t))
+      await this.refreshFaces()
+      const t = last as ActiveTask | null
+      if (!t) return
+      const looked = `Looked for faces on ${plural(t.completed, 'photo')}`
+      const found = this.faces ? ` · ${plural(this.faces.faces, 'face')} in all` : ''
+      if (t.status === 'cancelled') this.toast(`Stopped · ${looked}${found}`)
+      else if (t.failed) this.toast(`${looked} · ${t.failed} could not be read`, 'error')
+      else this.toast(`${looked}${found}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Delete every face and every number the recognition made of one, after asking.
+  async forgetAllFaces() {
+    if (this.busy) return
+    const ok = await this.confirm({
+      title: 'Forget all faces?',
+      message:
+        'Every face and every number kept to recognise it is deleted from the library. The people named on your photos stay, and the faces can be looked for again.',
+      confirmLabel: 'Forget all faces',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      const n = await forgetFaces()
+      await this.refreshFaces()
+      this.toast(n === 1 ? 'Forgot 1 face' : `Forgot ${n} faces`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
   }
 
   private async run(ids: number[], steps: string[], force: boolean, report: (t: ActiveTask) => void) {
