@@ -6,6 +6,7 @@ mod db;
 mod exif;
 mod face_commands;
 mod faces;
+mod grouping;
 mod hash;
 mod heic;
 mod imaging;
@@ -177,6 +178,10 @@ pub fn run() {
             face_commands::suggest_names,
             face_commands::name_face,
             face_commands::unname_face,
+            face_commands::face_groups,
+            face_commands::get_face_crop,
+            face_commands::ignore_faces,
+            face_commands::name_faces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

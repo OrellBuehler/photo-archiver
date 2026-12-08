@@ -35,3 +35,25 @@ export function clearThumbCache() {
   cache.clear()
   pending.clear()
 }
+
+const faces = new Map<number, Promise<string>>()
+
+/// The small picture of a face. Kept for as long as the app runs: they are a few
+/// kilobytes each.
+export function faceUrl(id: number): Promise<string> {
+  let p = faces.get(id)
+  if (!p) {
+    p = invoke<ArrayBuffer>('get_face_crop', { id }).then((buf) =>
+      URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' })),
+    )
+    p.catch(() => faces.delete(id))
+    faces.set(id, p)
+  }
+  return p
+}
+
+export async function clearFaceCache() {
+  const urls = await Promise.allSettled([...faces.values()])
+  for (const u of urls) if (u.status === 'fulfilled') URL.revokeObjectURL(u.value)
+  faces.clear()
+}

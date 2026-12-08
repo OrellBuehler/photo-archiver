@@ -2116,6 +2116,243 @@ mod tests {
         db::get_task(&state.db, task).await.unwrap().unwrap()
     }
 
+    /// Three filed photos whose faces were looked at: the same person on each of
+    /// them, and a face that nobody is like on the third.
+    async fn three_photos_with_faces(state: &AppState) {
+        let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        run(
+            state,
+            task,
+            vec![1, 2, 3],
+            vec!["organize".into()],
+            false,
+            &channel,
+        )
+        .await
+        .unwrap();
+        state.finish();
+        let face = |x: f32, embedding: [f32; 4]| crate::faces::NewFace {
+            x,
+            y: 0.2,
+            w: 0.2,
+            h: 0.3,
+            score: 0.9,
+            usable: true,
+            embedding: embedding.to_vec(),
+            crop: None,
+        };
+        for (id, faces) in [
+            (1, vec![face(0.1, [1.0, 0.0, 0.0, 0.0])]),
+            (2, vec![face(0.1, [0.97, 0.24, 0.0, 0.0])]),
+            (
+                3,
+                vec![
+                    face(0.1, [0.97, 0.0, 0.24, 0.0]),
+                    face(0.6, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            ),
+        ] {
+            let token = crate::faces::token_of(&state.db, id).await.unwrap();
+            crate::faces::store(&state.db, id, &token, (240, 180), &faces)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn name_the_first_group(
+        state: &AppState,
+        name: &str,
+    ) -> (crate::models::TaskRecord, Vec<(i64, i64)>) {
+        let groups = crate::grouping::build(&state.db, false).await.unwrap();
+        let work = crate::grouping::naming_work(&state.db, &groups[0].faces)
+            .await
+            .unwrap();
+        let task = db::create_task(&state.db, "[\"name_faces\"]", work.len() as i64)
+            .await
+            .unwrap();
+        let channel = Channel::new(|_| Ok(()));
+        crate::grouping::name_faces(state, task, name, &work, &channel)
+            .await
+            .unwrap();
+        state.finish();
+        (db::get_task(&state.db, task).await.unwrap().unwrap(), work)
+    }
+
+    #[test]
+    fn naming_a_group_puts_the_person_on_every_photo_and_into_its_file() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_naming_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            assert_eq!(
+                groups.iter().map(|g| g.faces.len()).collect::<Vec<_>>(),
+                [3, 1]
+            );
+
+            let (task, work) = name_the_first_group(&state, "Anna  Müller").await;
+            assert_eq!((task.completed_images, task.failed_images), (3, 0));
+            assert_eq!(work.len(), 3);
+            assert_eq!(task.status, "completed");
+            for id in 1..=3 {
+                let img = db::get_image(&state.db, id).await.unwrap().unwrap();
+                assert_eq!(img.people.0, ["Anna Müller"]);
+                let rel = img.organized_path.unwrap();
+                assert_eq!(
+                    keywords(&state.output_dir().join(rel)).as_deref(),
+                    Some("Anna Müller")
+                );
+            }
+            // Each of the three faces is linked, the stranger on photo 3 is not.
+            let linked: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM faces WHERE person_id IS NOT NULL")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            assert_eq!(linked, 3);
+            // What is left to name is that one face.
+            let left = crate::grouping::build(&state.db, false).await.unwrap();
+            assert_eq!(left.iter().map(|g| g.faces.len()).collect::<Vec<_>>(), [1]);
+
+            // Naming it with the same name, differently spelled, is the same person.
+            let rest = crate::grouping::naming_work(&state.db, &left[0].faces)
+                .await
+                .unwrap();
+            let task = db::create_task(&state.db, "[]", 1).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            crate::grouping::name_faces(&state, task, "anna müller", &rest, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let people: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM people")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(people, 1);
+            let img = db::get_image(&state.db, 3).await.unwrap().unwrap();
+            assert_eq!(img.people.0, ["Anna Müller"]);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_photo_edited_since_its_faces_were_found_is_not_named_and_the_others_are() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_naming_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            let work = crate::grouping::naming_work(&state.db, &groups[0].faces)
+                .await
+                .unwrap();
+            // Photo 2 is cropped after the group was shown.
+            let hand = CropRect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.5,
+                h: 0.5,
+            };
+            crate::commands::crop_one(&state, 2, 0.0, hand)
+                .await
+                .unwrap();
+            let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            crate::grouping::name_faces(&state, task, "Anna", &work, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let t = db::get_task(&state.db, task).await.unwrap().unwrap();
+            assert_eq!((t.completed_images, t.failed_images), (2, 1));
+            let people = |id| {
+                let state = &state;
+                async move {
+                    db::get_image(&state.db, id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .people
+                        .0
+                }
+            };
+            assert_eq!(people(1).await, ["Anna"]);
+            assert!(people(2).await.is_empty());
+            assert_eq!(people(3).await, ["Anna"]);
+            // Looking at it again later puts it in the groups again.
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap().stale,
+                vec![2]
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_face_without_its_small_picture_has_it_cut_from_the_photo() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_facecrop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            let face: i64 = sqlx::query_scalar("SELECT id FROM faces WHERE image_id = 1")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            let kept = |state: &AppState| {
+                let pool = state.db.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM face_crops WHERE face_id = ?",
+                    )
+                    .bind(face)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(kept(&state).await, 0);
+            let jpeg = crate::faces::crop_of(&state, face).await.unwrap();
+            let small = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((small.width(), small.height()), (112, 112));
+            assert_eq!(kept(&state).await, 1);
+            // The next time it is read back, not cut again.
+            assert_eq!(crate::faces::crop_of(&state, face).await.unwrap(), jpeg);
+            // The pictures go with the faces.
+            crate::faces::forget_all(&state.db).await.unwrap();
+            assert_eq!(kept(&state).await, 0);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn naming_can_be_stopped_and_names_nobody_after_that() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_naming_stop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 3).await;
+            three_photos_with_faces(&state).await;
+            state.cancel.store(true, Ordering::SeqCst);
+            let (task, _) = name_the_first_group(&state, "Anna").await;
+            assert_eq!(task.status, "cancelled");
+            assert_eq!((task.completed_images, task.failed_images), (0, 0));
+            let named: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_people")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(named, 0);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR (may be empty) and PHOTO_ARCHIVER_FACE_PHOTOS (with twain_1871.jpg)"]
     fn the_real_models_find_the_faces_of_a_filed_photo_and_notice_that_it_was_edited() {
@@ -2177,6 +2414,128 @@ mod tests {
                 crate::faces::todo(&state.db, None).await.unwrap(),
                 Default::default()
             );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR and PHOTO_ARCHIVER_FACE_PHOTOS (with the portraits of twain and douglass)"]
+    fn the_real_models_group_portraits_of_two_people_and_each_is_named_at_once() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_realgroups_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 6).await;
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            let files = [
+                "twain_1871.jpg",
+                "douglass_1856.jpg",
+                "twain_1883.jpg",
+                "douglass_1879.jpg",
+                "twain_1890.jpg",
+                "douglass_met.jpg",
+            ];
+            for (i, f) in files.iter().enumerate() {
+                std::fs::copy(
+                    photos.join(f),
+                    state
+                        .source_dir()
+                        .unwrap()
+                        .join(format!("SCAN_{:04}.jpg", i + 1)),
+                )
+                .unwrap();
+            }
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                if models.join(f).exists() {
+                    std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+                }
+            }
+            // The scans were replaced after the library was made: scan again.
+            crate::scan::scan_source(&state.db, state.source_dir().unwrap())
+                .await
+                .unwrap();
+            let ids: Vec<i64> = (1..=6).collect();
+            let task = db::create_task(&state.db, "[]", 6).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            run(
+                &state,
+                task,
+                ids.clone(),
+                vec!["organize".into()],
+                false,
+                &channel,
+            )
+            .await
+            .unwrap();
+            state.finish();
+            let task = db::create_task(&state.db, "[]", 6).await.unwrap();
+            run(&state, task, ids, vec![FIND_FACES.into()], false, &channel)
+                .await
+                .unwrap();
+            state.finish();
+            let o = crate::faces::overview(&state.db).await.unwrap();
+            println!("{o:?}");
+            let t = std::time::Instant::now();
+            let groups = crate::grouping::build(&state.db, false).await.unwrap();
+            println!("{} groups in {:?}", groups.len(), t.elapsed());
+            for g in &groups {
+                let names: Vec<String> = sqlx::query_scalar(
+                    "SELECT i.filename FROM faces f JOIN images i ON i.id = f.image_id WHERE f.id IN (SELECT value FROM json_each(?))",
+                )
+                .bind(serde_json::to_string(&g.faces).unwrap())
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+                println!("group of {}: {names:?}", g.faces.len());
+            }
+            assert_eq!(
+                groups.iter().map(|g| g.faces.len()).collect::<Vec<_>>(),
+                [3, 3]
+            );
+            // Each group is one of the two people, and naming it names all three photos.
+            for g in &groups {
+                let work = crate::grouping::naming_work(&state.db, &g.faces)
+                    .await
+                    .unwrap();
+                let mut odd = Vec::new();
+                for w in &work {
+                    let file: String =
+                        sqlx::query_scalar("SELECT filename FROM images WHERE id = ?")
+                            .bind(w.0)
+                            .fetch_one(&state.db)
+                            .await
+                            .unwrap();
+                    let n: u32 = file[5..9].parse().unwrap();
+                    odd.push(n % 2 == 1);
+                }
+                assert!(odd.iter().all(|o| *o == odd[0]), "{work:?}");
+                let odd = odd[0];
+                let name = if odd {
+                    "Mark Twain"
+                } else {
+                    "Frederick Douglass"
+                };
+                let task = db::create_task(&state.db, "[]", 3).await.unwrap();
+                crate::grouping::name_faces(&state, task, name, &work, &channel)
+                    .await
+                    .unwrap();
+                state.finish();
+            }
+            assert!(crate::grouping::build(&state.db, false)
+                .await
+                .unwrap()
+                .is_empty());
+            let twain: Vec<i64> = sqlx::query_scalar(
+                "SELECT ip.image_id FROM image_people ip JOIN people p ON p.id = ip.person_id
+                 WHERE p.name = 'Mark Twain'",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+            assert_eq!(twain.len(), 3);
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{anyhow, ensure, Result};
-use image::{Rgb, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -123,7 +124,8 @@ pub fn align(img: &RgbImage, landmarks: &[[f32; 2]; 5]) -> RgbImage {
 }
 
 /// A face to store: its box in fractions of the picture, how sure the detector
-/// was, whether it is big and clear enough to go by, and what the network says.
+/// was, whether it is big and clear enough to go by, what the network says, and a
+/// small picture of the face to show in lists, when there is one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewFace {
     pub x: f32,
@@ -133,6 +135,7 @@ pub struct NewFace {
     pub score: f32,
     pub usable: bool,
     pub embedding: Vec<f32>,
+    pub crop: Option<Vec<u8>>,
 }
 
 /// What is kept of a face found on a picture of `width` × `height` pixels.
@@ -150,13 +153,60 @@ pub fn describe(f: &FoundFace, width: u32, height: u32, embedding: Vec<f32>) -> 
         score: f.score,
         usable: w.min(h) >= MIN_FACE && f.score >= MIN_SCORE && eyes >= MIN_EYES * w,
         embedding,
+        crop: None,
     }
+}
+
+/// How many pixels wide and high the small picture of a face is.
+const CROP: u32 = 112;
+/// How much of the picture around a face the small picture shows, as a multiple
+/// of the face's box: the whole head, with a bit of what is around it.
+const CROP_AROUND: f32 = 1.5;
+
+/// A small square picture of the face in the box `(x, y, w, h)` (fractions of
+/// `img`), as JPEG.
+pub fn cut_out(img: &RgbImage, (x, y, w, h): (f32, f32, f32, f32)) -> Result<Vec<u8>> {
+    let (pw, ph) = (img.width() as f32, img.height() as f32);
+    let side = ((w * pw).max(h * ph) * CROP_AROUND).clamp(1.0, pw.min(ph));
+    // The square sits on the middle of the face, moved back inside if it sticks out.
+    let left = ((x + w / 2.0) * pw - side / 2.0).clamp(0.0, pw - side);
+    let top = ((y + h / 2.0) * ph - side / 2.0).clamp(0.0, ph - side);
+    let part = image::imageops::crop_imm(img, left as u32, top as u32, side as u32, side as u32);
+    let small = image::imageops::resize(
+        &part.to_image(),
+        CROP,
+        CROP,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 85).write_image(
+        small.as_raw(),
+        CROP,
+        CROP,
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(jpeg)
 }
 
 /// How alike two faces look to the network, from -1 to 1; 1 is the same face.
 /// Embeddings are scaled to length 1, so this is their dot product.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    // Eight sums side by side, which the compiler can run as vector operations;
+    // the order of the additions is fixed, so the result is the same everywhere.
+    let mut sums = [0.0f32; 8];
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let rest: f32 = a8
+        .remainder()
+        .iter()
+        .zip(b8.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    for (x, y) in a8.zip(b8) {
+        for k in 0..8 {
+            sums[k] += x[k] * y[k];
+        }
+    }
+    sums.iter().sum::<f32>() + rest
 }
 
 /// For each face of `new`, which face of `old` it is, if any: the best matches
@@ -353,7 +403,7 @@ pub async fn store(
         }
     }
     for (face, was) in faces.iter().zip(same) {
-        match was {
+        let id = match was {
             Some(o) => {
                 sqlx::query(
                     "UPDATE faces SET x = ?, y = ?, w = ?, h = ?, score = ?, usable = ?,
@@ -369,23 +419,33 @@ pub async fn store(
                 .bind(old[o].0)
                 .execute(&mut *tx)
                 .await?;
+                old[o].0
             }
-            None => {
-                sqlx::query(
-                    "INSERT INTO faces (image_id, x, y, w, h, score, usable, embedding)
+            None => sqlx::query(
+                "INSERT INTO faces (image_id, x, y, w, h, score, usable, embedding)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(image_id)
-                .bind(face.x)
-                .bind(face.y)
-                .bind(face.w)
-                .bind(face.h)
-                .bind(face.score)
-                .bind(face.usable)
-                .bind(to_blob(&face.embedding))
-                .execute(&mut *tx)
-                .await?;
-            }
+            )
+            .bind(image_id)
+            .bind(face.x)
+            .bind(face.y)
+            .bind(face.w)
+            .bind(face.h)
+            .bind(face.score)
+            .bind(face.usable)
+            .bind(to_blob(&face.embedding))
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid(),
+        };
+        if let Some(jpeg) = &face.crop {
+            sqlx::query(
+                "INSERT INTO face_crops (face_id, jpeg) VALUES (?, ?)
+                 ON CONFLICT(face_id) DO UPDATE SET jpeg = excluded.jpeg",
+            )
+            .bind(id)
+            .bind(jpeg)
+            .execute(&mut *tx)
+            .await?;
         }
     }
     sqlx::query(
@@ -433,6 +493,25 @@ pub async fn unlink(pool: &SqlitePool, image_id: i64, face_id: i64) -> Result<()
     Ok(())
 }
 
+/// Set these faces aside as not being a person, or take them back. Faces with a
+/// name are left as they are.
+pub async fn set_ignored(pool: &SqlitePool, ids: &[i64], ignored: bool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for chunk in ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::new("UPDATE faces SET ignored = ");
+        qb.push_bind(ignored)
+            .push(" WHERE person_id IS NULL AND id IN (");
+        let mut list = qb.separated(", ");
+        for id in chunk {
+            list.push_bind(id);
+        }
+        list.push_unseparated(")");
+        qb.build().execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A face keeps its name only while the name is still on its photo: take a person
 /// off a photo and the link to the face goes with it. The face itself stays.
 pub async fn tidy(conn: &mut SqliteConnection) -> Result<()> {
@@ -472,6 +551,43 @@ pub async fn forget_all(pool: &SqlitePool) -> Result<u64> {
     Ok(n.rows_affected())
 }
 
+/// The small picture of a face, JPEG. One that was not kept when the face was found
+/// is cut from the photo's archive copy now, and kept.
+pub async fn crop_of(state: &AppState, face_id: i64) -> Result<Vec<u8>> {
+    let kept: Option<Vec<u8>> = sqlx::query_scalar("SELECT jpeg FROM face_crops WHERE face_id = ?")
+        .bind(face_id)
+        .fetch_optional(&state.db)
+        .await?;
+    if let Some(jpeg) = kept {
+        return Ok(jpeg);
+    }
+    let (image_id, x, y, w, h): (i64, f32, f32, f32, f32) =
+        sqlx::query_as("SELECT image_id, x, y, w, h FROM faces WHERE id = ?")
+            .bind(face_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| anyhow!("face not found"))?;
+    let img = crate::db::get_image(&state.db, image_id)
+        .await?
+        .ok_or_else(|| anyhow!("image not found"))?;
+    let path = img
+        .organized_path
+        .map(|r| state.output_dir().join(r))
+        .ok_or_else(|| anyhow!("The photo is not filed"))?;
+    let jpeg =
+        tauri::async_runtime::spawn_blocking(move || cut_out(&open_oriented(&path)?, (x, y, w, h)))
+            .await??;
+    sqlx::query(
+        "INSERT INTO face_crops (face_id, jpeg) VALUES (?, ?)
+         ON CONFLICT(face_id) DO UPDATE SET jpeg = excluded.jpeg",
+    )
+    .bind(face_id)
+    .bind(&jpeg)
+    .execute(&state.db)
+    .await?;
+    Ok(jpeg)
+}
+
 /// The faces in a picture, each lined up and run through the recognition model.
 /// A face the model fails on is left out rather than failing the whole picture.
 pub(crate) fn read_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<NewFace>> {
@@ -479,7 +595,11 @@ pub(crate) fn read_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<NewFace
     let mut out = Vec::new();
     for found in crate::ml::find_faces(img, model_dir)? {
         match crate::ml::embed_face(&align(img, &found.landmarks), model_dir) {
-            Ok(e) => out.push(describe(&found, w, h, e)),
+            Ok(e) => {
+                let mut face = describe(&found, w, h, e);
+                face.crop = cut_out(img, (face.x, face.y, face.w, face.h)).ok();
+                out.push(face);
+            }
             Err(e) => log::warn!("a face could not be read: {e}"),
         }
     }
@@ -544,6 +664,7 @@ mod tests {
             score: 0.8,
             usable: true,
             embedding,
+            crop: None,
         }
     }
 
@@ -621,6 +742,29 @@ mod tests {
         assert!(at(nose[0], nose[1]) > 200);
         assert!(at(nose[0] + 20.0, nose[1]) < 60);
         assert!(at(nose[0], nose[1] - 20.0) < 60);
+    }
+
+    #[test]
+    fn a_face_is_cut_out_as_a_small_square_with_its_surroundings() {
+        // A grey picture with a white face at the right-hand edge.
+        let mut img = RgbImage::from_pixel(400, 300, Rgb([60, 60, 60]));
+        for y in 100..180 {
+            for x in 320..400 {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let jpeg = cut_out(&img, (0.8, 100.0 / 300.0, 0.2, 80.0 / 300.0)).unwrap();
+        let small = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(small.dimensions(), (CROP, CROP));
+        // The square sticks out to the right, so it is moved back in: the face is
+        // on its right-hand side, and the middle of the face is white.
+        assert!(small.get_pixel(CROP - 20, CROP / 2).0[0] > 200);
+        assert!(small.get_pixel(5, 5).0[0] < 120);
+        // A box that is the whole of a small picture still gives a picture.
+        let tiny = RgbImage::from_pixel(30, 20, Rgb([200, 100, 50]));
+        let jpeg = cut_out(&tiny, (0.0, 0.0, 1.0, 1.0)).unwrap();
+        let small = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((small.width(), small.height()), (CROP, CROP));
     }
 
     #[test]

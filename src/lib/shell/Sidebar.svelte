@@ -6,7 +6,7 @@
   import Spinner from '../ui/Spinner.svelte'
 
   const f = $derived(store.filters)
-  const grid = $derived(store.view !== 'duplicates')
+  const grid = $derived(store.view !== 'duplicates' && store.view !== 'faces')
 
   function folderName(p: string | null | undefined) {
     if (!p) return ''
@@ -99,9 +99,20 @@
       {/each}
     </section>
 
-    {#if people.length}
+    {#if people.length || total > 0}
       <section class="flex flex-col gap-px">
         <h3 class="eyebrow mb-1 px-2">People</h3>
+        <button
+          type="button"
+          onclick={() => store.openFaces()}
+          aria-current={store.view === 'faces' ? 'page' : undefined}
+          class="group flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors {store.view === 'faces'
+            ? 'bg-brand-soft text-brand'
+            : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
+        >
+          <Icon name="scanFace" size={15} class={store.view === 'faces' ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
+          <span class="min-w-0 flex-1 truncate">Unnamed faces</span>
+        </button>
         {#if allPeople && people.length > SHOWN}
           <input
             class="input mb-1 h-7"

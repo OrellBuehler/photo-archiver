@@ -278,6 +278,7 @@ const STEP_LABELS: Record<string, string> = {
   split: 'Split into photos',
   convert: 'Converting',
   find_faces: 'Finding faces',
+  name_faces: 'Naming faces',
 }
 
 /// The step of a batch that splits scans instead of restoring photos.
@@ -314,6 +315,19 @@ export interface Suggestion {
   face_id: number
   name: string
   score: number
+}
+
+/// The step of a task that names the faces of a group.
+export const NAME_FACES_STEP = 'name_faces'
+
+/// Faces that look like one person, none of them named yet.
+export interface FaceGroup {
+  /// The lowest id among its faces.
+  id: number
+  /// The faces, the most typical first. Each is on a photo of its own.
+  faces: number[]
+  /// A person with a name this group looks like, if that is clear.
+  guess: { name: string; score: number } | null
 }
 
 /// The photos to look at for faces: never looked at, and edited since.

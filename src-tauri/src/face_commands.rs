@@ -1,10 +1,12 @@
 //! The commands behind the faces: finding them, and what is known about them.
 
+use tauri::ipc::{Channel, Response};
 use tauri::State;
 
 use crate::faces::{self, Overview, Todo};
+use crate::grouping::{self, FaceGroup};
 use crate::matching::{self, Suggestion};
-use crate::models::ImageRecord;
+use crate::models::{ImageRecord, ProgressEvent, TaskOut};
 use crate::state::AppState;
 use crate::{commands, db, people};
 
@@ -66,4 +68,86 @@ pub async fn name_face(
 #[tauri::command]
 pub async fn unname_face(state: State<'_, AppState>, id: i64, face_id: i64) -> CmdResult<()> {
     faces::unlink(&state.db, id, face_id).await.map_err(err)
+}
+
+/// The faces nobody has named, in groups that look like one person each, the
+/// largest first; with `ignored`, the faces set aside as not being a person.
+#[tauri::command]
+pub async fn face_groups(state: State<'_, AppState>, ignored: bool) -> CmdResult<Vec<FaceGroup>> {
+    grouping::build(&state.db, ignored).await.map_err(err)
+}
+
+/// A small picture of a face, JPEG.
+#[tauri::command]
+pub async fn get_face_crop(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
+    Ok(Response::new(
+        faces::crop_of(&state, id).await.map_err(err)?,
+    ))
+}
+
+/// Set these faces aside as not being a person, or take them back.
+#[tauri::command]
+pub async fn ignore_faces(
+    state: State<'_, AppState>,
+    faces: Vec<i64>,
+    ignored: bool,
+) -> CmdResult<()> {
+    faces::set_ignored(&state.db, &faces, ignored)
+        .await
+        .map_err(err)
+}
+
+/// Say that these faces are `name`: the person is put on each of their photos and
+/// linked to the face, as a task that can be stopped.
+#[tauri::command]
+pub async fn name_faces(
+    state: State<'_, AppState>,
+    name: String,
+    faces: Vec<i64>,
+    on_event: Channel<ProgressEvent>,
+) -> CmdResult<TaskOut> {
+    let name = people::normalise(&[name])
+        .pop()
+        .ok_or("Type a name for them")?;
+    let work = grouping::naming_work(&state.db, &faces)
+        .await
+        .map_err(err)?;
+    if work.is_empty() {
+        return Err("None of these faces can be named any more".into());
+    }
+    if state.running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("A restore is already running".into());
+    }
+    let steps = serde_json::to_string(&[grouping::NAME_FACES]).map_err(err)?;
+    let task_id = db::create_task(&state.db, &steps, work.len() as i64)
+        .await
+        .map_err(err)?;
+    let images: Vec<i64> = work.iter().map(|w| w.0).collect();
+    db::add_task_items(&state.db, task_id, &images)
+        .await
+        .map_err(err)?;
+    if !state.try_start(task_id) {
+        db::set_task_status(
+            &state.db,
+            task_id,
+            "failed",
+            Some("Another task is already running"),
+        )
+        .await
+        .ok();
+        return Err("A restore is already running".into());
+    }
+    let result = grouping::name_faces(state.inner(), task_id, &name, &work, &on_event).await;
+    state.finish();
+    if let Err(e) = &result {
+        db::set_task_status(&state.db, task_id, "failed", Some(&e.to_string()))
+            .await
+            .ok();
+    }
+    result.map_err(err)?;
+    let task = db::get_task(&state.db, task_id)
+        .await
+        .map_err(err)?
+        .ok_or("Task missing")?;
+    Ok(task.into())
 }

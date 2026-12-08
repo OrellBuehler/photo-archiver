@@ -6,6 +6,7 @@ import type {
   CropRect,
   Detection,
   DuplicateGroup,
+  FaceGroup,
   FaceOverview,
   FaceTodo,
   FilterCountItem,
@@ -132,3 +133,9 @@ export const suggestNames = (id: number) => invoke<Suggestion[]>('suggest_names'
 export const nameFace = (id: number, faceId: number, name: string) =>
   invoke<Image>('name_face', { id, faceId, name })
 export const unnameFace = (id: number, faceId: number) => invoke<void>('unname_face', { id, faceId })
+
+export const faceGroups = (ignored: boolean) => invoke<FaceGroup[]>('face_groups', { ignored })
+export const ignoreFaces = (faces: number[], ignored: boolean) => invoke<void>('ignore_faces', { faces, ignored })
+export function nameFaces(name: string, faces: number[], onEvent: Channel<ProgressEvent>) {
+  return invoke<Task>('name_faces', { name, faces, onEvent })
+}

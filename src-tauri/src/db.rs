@@ -147,6 +147,10 @@ const MIGRATIONS: &[&str] = &[
        token TEXT NOT NULL,
        width INTEGER NOT NULL,
        height INTEGER NOT NULL)",
+    // A small picture of each face, to show it in lists.
+    "CREATE TABLE IF NOT EXISTS face_crops (
+       face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
+       jpeg BLOB NOT NULL)",
 ];
 
 /// True for a scan that was split: the photos cut from it stand in for it.

@@ -211,6 +211,7 @@ mod tests {
             score: 0.9,
             usable: true,
             embedding,
+            crop: None,
         }
     }
 

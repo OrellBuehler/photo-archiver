@@ -44,6 +44,7 @@
         [['Backspace'], 'On an empty line: take off the last name'],
         [['Tab'], 'Add the suggested name (a dashed pill) · otherwise next field'],
         [['Esc'], 'Close the names / dismiss suggestions / leave the field'],
+        [['Enter'], 'In Unnamed faces: name the whole group of faces'],
       ],
     },
     {

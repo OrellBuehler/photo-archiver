@@ -132,8 +132,9 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   looks again and hands what was learnt about a face (a name linked to it) on to the same face. A step that moves
   nothing, such as *Restore colour*, does not matter. **Everything stays on this computer**: faces and their numbers
   live in the library's database next to the photos' records, are never sent anywhere and are never written into
-  a photo. *Settings → People and faces → Forget all faces* deletes every face and every number; the names on
-  photos stay. Removing a photo deletes its faces with it.
+  a photo. A small picture of each face is kept as well, to show the groups. *Settings → People and faces → Forget
+  all faces* deletes every face, number and picture; the names on photos stay. Removing a photo deletes its faces
+  with it.
 - **Suggested names:** once faces have been found, the People field offers who a face on the photo looks like, as a
   dashed pill with a face mark and a question mark (*Rosa Bühler ?*). It is never added on its own: click it or press
   <kbd>Tab</kbd> to add the name (which also links the name to that face), <kbd>Esc</kbd> or its cross dismisses
@@ -142,6 +143,18 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   clearly more like one person's faces than like anyone else's; photos edited since their faces were found, faces
   too small to go by and names the photo already has get no suggestion. Taking a person off a photo takes the link
   to their face with it (the face stays), and renaming a person to a name that exists merges what is known about them.
+- **Unnamed faces:** *People → Unnamed faces* in the sidebar puts the faces nobody has named into groups that look
+  like one person each, the biggest first (*Who is this? · 41 photos*), then the faces that look like nobody else.
+  Type a name (known names are offered; a group that looks like someone named already offers that name as a dashed
+  *Rosa Bühler ?*, never on its own) and *Name 41 photos* puts the person on every photo of the group, links the name
+  to each face and writes it into the archive copies. It is a batch like the others: the status bar shows it and it
+  can be stopped; a name someone already has joins that person. Click a face that is not them first to leave it
+  out; it stays unnamed. *Not a person* sets a group aside (a statue, a pattern), and *Not a person · N* at the top
+  lists what was set aside, to bring it back. Left out are faces too small to go by, faces on photos edited since
+  their faces were found (look again with *Find faces*) and the only face of a photo that has exactly one name. The
+  grouping gives the same groups every time and prefers two groups for one person over one group with two people:
+  a person across decades is often two or three groups, and naming them the same joins them. Two faces of one photo
+  are never in a group together. Grouping 20,000 faces takes a few seconds.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
@@ -297,6 +310,8 @@ src-tauri/src/       Rust backend
   ml.rs                ONNX models: orient, scan lines, faces, colours, upscale, face recognition
   faces.rs             finds faces, lines them up for the network, stores them and knows when they are out of date
   face_commands.rs     the commands behind the faces
+  matching.rs          who a face is: the names suggested from faces linked to a name
+  grouping.rs          groups the faces nobody has named by how alike they look, and names a group
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
