@@ -42,7 +42,20 @@
         [[','], 'In the field: add the name · otherwise the same people as the photo before'],
         [['↑', '↓'], 'Choose a known name'],
         [['Backspace'], 'On an empty line: take off the last name'],
-        [['Esc'], 'Close the names / leave the field'],
+        [['Tab'], 'Add the suggested name (a dashed pill) · otherwise next field'],
+        [['Esc'], 'Close the names / dismiss suggestions / leave the field'],
+        [['Enter'], 'In Unnamed faces: name the whole group of faces'],
+      ],
+    },
+    {
+      title: 'Place',
+      items: [
+        [['L'], 'Type where the photo was taken'],
+        [['Shift', 'L'], 'Same place as the photo before'],
+        [['↑', '↓'], 'Choose a known place or town'],
+        [['Enter'], 'Take the marked place · otherwise save and go to the next photo'],
+        [['Tab'], 'On to the coordinates: 46.6242, 8.0414'],
+        [['Esc'], 'Close the list / leave the field'],
       ],
     },
     {
@@ -70,6 +83,7 @@
       items: [
         [['O'], 'Hold to see the untouched scan'],
         [['C'], 'Slide between scan and result'],
+        [['F'], 'Outline the faces: click one to say who it is'],
         [['+', '−', '0'], 'Zoom in / out / fit'],
         [['Ctrl', 'Z'], 'Undo last step'],
         [['Ctrl', 'Shift', 'Z'], 'Redo'],

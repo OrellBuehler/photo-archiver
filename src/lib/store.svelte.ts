@@ -5,10 +5,16 @@ import {
   bulkUpdate,
   cancelTask,
   downloadModels,
+  faceGroups,
+  faceOverview,
+  facesTodo,
+  forgetFaces,
   getSettings,
+  ignoreFaces,
   imageStats,
   listImageIds,
   listImages,
+  listModels,
   listTasks,
   openOutputDir,
   pickOutputFolder,
@@ -23,16 +29,23 @@ import {
   splitScan,
   startBatch,
   undoImage,
+  unnameFace,
   clearHistory,
   goToStep,
   getImage,
   addPeople,
+  bulkSetPlace,
   linkBack,
   manualCrop,
+  nameFace,
+  nameFaces,
   pairBacks,
+  movePlace,
   removePeople,
   renamePerson,
+  renamePlace,
   setPeople,
+  setPlace,
   unlinkBack,
   updateImage,
   updateSettings,
@@ -40,24 +53,32 @@ import {
 } from './api'
 import type { Precision } from './dates'
 import { cleanName, nameKey, withNames } from './people'
-import { clearThumbCache, invalidateThumb } from './thumbs'
+import { cleanPlace, placeKey, placeOf } from './places'
+import { clearFaceCache, clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
   CONVERT_STEP,
+  FACE_MODELS,
+  FIND_FACES_STEP,
   MONTHS,
+  NAME_FACES_STEP,
   SPLIT_STEP,
   STATUS,
   plural,
   type AppSettings,
   type ArchiveFormat,
   type CropRect,
+  type FaceGroup,
+  type FaceOverview,
   type FilterCounts,
   type Image,
   type ImageFilters,
   type ModelDownload,
   type ModelEvent,
+  type PlaceInfo,
   type ProgressEvent,
   type Region,
+  type Suggestion,
   type Task,
 } from './types'
 
@@ -68,15 +89,16 @@ const emptyCounts: FilterCounts = {
   steps: [],
   folders: [],
   people: [],
+  places: [],
   total: 0,
   split_scans: 0,
 }
 
 const PAGE = 120
 
-export type View = 'grid' | 'loupe' | 'duplicates'
+export type View = 'grid' | 'loupe' | 'duplicates' | 'faces'
 export type InspectorTab = 'info' | 'restore'
-export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people'
+export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people' | 'place'
 
 export const SORTS = [
   { key: 'newest', label: 'Newest first' },
@@ -218,6 +240,16 @@ class AppStore {
   modelProgress = $state<Record<string, ModelDownload>>({})
   downloadingModels = $state(false)
 
+  /// What the faces on the filed photos come to; null until asked for.
+  faces = $state<FaceOverview | null>(null)
+  /// The large view outlines the faces of the photo.
+  showFaces = $state(false)
+  /// The faces nobody has named, in groups that look like one person each; and the
+  /// faces set aside. Null until worked out, and again whenever the faces change.
+  faceGroups = $state<FaceGroup[] | null>(null)
+  ignoredFaces = $state<FaceGroup[] | null>(null)
+  groupingFaces = $state(false)
+
   toasts = $state<Toast[]>([])
   confirmRequest = $state<ConfirmRequest | null>(null)
   menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
@@ -263,6 +295,7 @@ class AppStore {
       f.status != null ||
       f.folder != null ||
       f.person != null ||
+      f.place != null ||
       f.year_unknown ||
       !!f.split ||
       f.parent != null
@@ -281,6 +314,7 @@ class AppStore {
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
     if (f.person) return f.person
+    if (f.place) return f.place
     if (f.year_unknown) return 'Needs a date'
     if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
@@ -349,6 +383,10 @@ class AppStore {
 
   editPeople() {
     this.editField('people')
+  }
+
+  editPlace() {
+    this.editField('place')
   }
 
   // ── Feedback ────────────────────────────────────────────────────────────────
@@ -570,7 +608,7 @@ class AppStore {
     this.filters = next
     this.loadedPages = 1
     this.clearSelection()
-    if (this.view === 'duplicates') this.view = 'grid'
+    if (this.view === 'duplicates' || this.view === 'faces') this.view = 'grid'
   }
 
   /// Go to one place in the library (the search text carries over).
@@ -819,6 +857,37 @@ class AppStore {
     }
   }
 
+  /// Take up a name the faces of a photo suggested: the person is put on the
+  /// photo and linked to that face.
+  async acceptSuggestion(image: Image, suggestion: Suggestion) {
+    return this.nameOneFace(image, suggestion.face_id, suggestion.name)
+  }
+
+  /// Say that this face of the photo is `name`: the person is put on the photo and
+  /// linked to the face. Returns whether it worked.
+  async nameOneFace(image: Image, faceId: number, name: string) {
+    try {
+      await this.refresh(await nameFace(image.id, faceId, name))
+      this.forgetFaceGroups()
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Take the name off a face; the person stays on the photo.
+  async unnameOneFace(image: Image, faceId: number) {
+    try {
+      await unnameFace(image.id, faceId)
+      this.forgetFaceGroups()
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
   /// Put `names` on every target, after the people already on them.
   async addPeopleTargets(names: string[]) {
     const ids = this.targetIds
@@ -887,6 +956,97 @@ class AppStore {
       }
       if (this.filters.person && nameKey(this.filters.person) === nameKey(from)) {
         this.filters = { ...this.filters, person: r.name }
+      }
+      await this.refresh()
+      this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Make `place` where one photo was taken, or none. The photo stays in view
+  /// even if this takes it out of the place being shown.
+  async setPlace(image: Image, place: PlaceInfo | null) {
+    try {
+      const next = await setPlace(image.id, place)
+      await this.refresh(next)
+      return next
+    } catch (e) {
+      this.fail(e)
+      return null
+    }
+  }
+
+  /// Give a place another position, or none, on every photo there.
+  async movePlace(name: string, position: [number, number] | null) {
+    try {
+      const n = await movePlace(name, position)
+      await this.refresh()
+      this.toast(
+        position
+          ? `Moved ${name} on ${plural(n, 'photo')}`
+          : `Took the position of ${name} off ${plural(n, 'photo')}`,
+        'success',
+      )
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Make `place` where every target was taken, or none.
+  async setPlaceTargets(place: PlaceInfo | null) {
+    const ids = this.targetIds
+    if (!ids.length) return false
+    try {
+      await bulkSetPlace(ids, place)
+      await this.refresh()
+      this.toast(
+        place ? `Put ${plural(ids.length, 'photo')} at ${place.name}` : `Took the place off ${plural(ids.length, 'photo')}`,
+        'success',
+      )
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Give the photo the place of the photo before this one, and say whose it was.
+  async samePlace() {
+    const image = this.focused
+    if (!image || this.selected.size > 1 || image.parts > 0) return
+    const prev = this.previousOf(image.id)
+    if (!prev) return this.toast('There is no photo before this one')
+    const from = prev.title ?? prev.scan_id ?? prev.filename
+    const place = placeOf(prev)
+    if (!place) return this.toast(`The photo before this one (${from}) has no place`)
+    if (image.place != null && placeKey(image.place) === placeKey(place.name)) {
+      return this.toast(`This photo is at ${place.name} already`)
+    }
+    await this.setPlace(image, place)
+    this.toast(`Put it at ${place.name}, like the photo before (${from})`, 'success')
+  }
+
+  /// Spell a place differently on every photo. A name another place has
+  /// already merges the two, after asking.
+  async renamePlace(from: string, to: string) {
+    const name = cleanPlace(to)
+    if (!name || name === from) return false
+    try {
+      let r = await renamePlace(from, name, false)
+      if (r.collides) {
+        const ok = await this.confirm({
+          title: `Merge ${from} into ${r.name}?`,
+          message: `${r.name} is a place you have already. Merging makes them one place, spelled “${name}”, on all its photos. ${from} has ${plural(r.photos, 'photo')}.`,
+          confirmLabel: 'Merge',
+        })
+        if (!ok) return false
+        r = await renamePlace(from, name, true)
+      }
+      if (this.filters.place && placeKey(this.filters.place) === placeKey(from)) {
+        this.filters = { ...this.filters, place: r.name }
       }
       await this.refresh()
       this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')
@@ -1352,12 +1512,183 @@ class AppStore {
     await this.refreshConvertible()
   }
 
-  private async run(ids: number[], steps: string[], force: boolean, report: (t: ActiveTask) => void) {
+  async refreshFaces() {
+    try {
+      this.faces = await faceOverview()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Make sure the models `keys` name are on this computer, asking first when one
+  /// has to be downloaded, since `why` is a reason to. Returns whether they are.
+  private async ensureModels(keys: string[], why: string): Promise<boolean> {
+    const missing = (await listModels()).filter((m) => keys.includes(m.key) && !m.downloaded)
+    if (missing.length === 0) return true
+    const ok = await this.confirm({
+      title: `Download ${plural(missing.length, 'model')}?`,
+      message: `${why} It needs ${missing.map((m) => `${m.label} (about ${m.approx_mb} MB)`).join(' and ')}, downloaded once and run on this computer; no photo leaves it.`,
+      confirmLabel: 'Download and continue',
+      danger: false,
+    })
+    return ok === true && (await this.downloadModelFiles(missing.map((m) => m.key)))
+  }
+
+  /// Look for the faces on the filed photos among `only` (all of them when left
+  /// out) that were not looked at yet or were edited since. Nothing about the
+  /// photos changes, and it can be stopped and continued later.
+  async findFaces(only?: number[]) {
+    if (this.busy) return
+    try {
+      const todo = await facesTodo(only ?? null)
+      const ids = [...todo.new, ...todo.stale]
+      if (ids.length === 0) {
+        this.toast('Faces were looked for on every one of these photos already')
+        return
+      }
+      const licence =
+        'Faces are found and compared on this computer only. The recognition model is InsightFace’s, which says its pretrained models are for non-commercial research purposes only; the README has the details.'
+      if (!(await this.ensureModels(FACE_MODELS, licence))) return
+      let last: ActiveTask | null = null
+      await this.run(ids, [FIND_FACES_STEP], false, (t) => (last = t))
+      this.forgetFaceGroups()
+      await this.refreshFaces()
+      const t = last as ActiveTask | null
+      if (!t) return
+      const looked = `Looked for faces on ${plural(t.completed, 'photo')}`
+      const found = this.faces ? ` · ${plural(this.faces.faces, 'face')} in all` : ''
+      if (t.status === 'cancelled') this.toast(`Stopped · ${looked}${found}`)
+      else if (t.failed) this.toast(`${looked} · ${t.failed} could not be read`, 'error')
+      else this.toast(`${looked}${found}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Delete every face and every number the recognition made of one, after asking.
+  async forgetAllFaces() {
+    if (this.busy) return
+    const ok = await this.confirm({
+      title: 'Forget all faces?',
+      message:
+        'Every face, every number kept to recognise it and every small picture of a face is deleted from the library, and the boxes of named faces are taken out of the archive copies. The people named on your photos stay, and the faces can be looked for again.',
+      confirmLabel: 'Forget all faces',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      const n = await forgetFaces()
+      this.forgetFaceGroups()
+      void clearFaceCache()
+      await this.refreshFaces()
+      this.toast(n === 1 ? 'Forgot 1 face' : `Forgot ${n} faces`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  toggleFaces() {
+    this.showFaces = !this.showFaces
+    if (this.showFaces) this.refreshFaces()
+  }
+
+  /// The groups of faces were made from faces that have changed since.
+  private forgetFaceGroups() {
+    this.faceGroups = null
+    this.ignoredFaces = null
+    if (this.view === 'faces') this.loadFaceGroups()
+  }
+
+  /// Show the faces nobody has named, in groups.
+  openFaces() {
+    this.view = 'faces'
+    this.refreshFaces()
+    if (!this.faceGroups) this.loadFaceGroups()
+  }
+
+  /// Work out the groups of faces nobody has named (or, with `ignored`, of the faces set aside).
+  async loadFaceGroups(ignored = false) {
+    if (this.groupingFaces) return
+    this.groupingFaces = true
+    try {
+      const groups = await faceGroups(ignored)
+      if (ignored) this.ignoredFaces = groups
+      else this.faceGroups = groups
+    } catch (e) {
+      this.fail(e)
+    } finally {
+      this.groupingFaces = false
+    }
+  }
+
+  /// The groups without these faces; a group they leave empty is gone.
+  private withoutFaces(groups: FaceGroup[] | null, ids: number[]) {
+    if (!groups) return null
+    const gone = new Set(ids)
+    return groups
+      .map((g) => {
+        const faces = g.faces.filter((f) => !gone.has(f))
+        // What is left of a group is no longer the group that was guessed about.
+        return faces.length === g.faces.length ? g : { id: Math.min(...faces), faces, guess: null }
+      })
+      .filter((g) => g.faces.length > 0)
+      .sort((a, b) => b.faces.length - a.faces.length || a.id - b.id)
+  }
+
+  /// Say that these faces are `name`, on each of their photos, as a task that can be
+  /// stopped. The groups are left as they are but without these faces, unless some
+  /// of them could not be named.
+  async nameFaceGroup(name: string, ids: number[]) {
+    let last: ActiveTask | null = null
+    await this.run(
+      ids,
+      [NAME_FACES_STEP],
+      false,
+      (t) => {
+        last = t
+        const named = `${cleanName(name)} on ${plural(t.completed, 'photo')}`
+        if (t.status === 'cancelled') this.toast(`Stopped · ${named}`)
+        else if (t.failed) this.toast(`${named} · ${t.failed} could not be named, they were edited since`, 'error')
+        else this.toast(named, 'success')
+      },
+      (c) => nameFaces(name, ids, c),
+    )
+    const t = last as ActiveTask | null
+    if (t?.status === 'completed' && t.failed === 0) this.faceGroups = this.withoutFaces(this.faceGroups, ids)
+    else this.faceGroups = null
+    await this.refreshFaces()
+    if (!this.faceGroups && this.view === 'faces') this.loadFaceGroups()
+  }
+
+  /// Set these faces aside as not being a person, or take them back.
+  async setFacesAside(ids: number[], aside: boolean) {
+    try {
+      await ignoreFaces(ids, aside)
+      if (aside) {
+        this.faceGroups = this.withoutFaces(this.faceGroups, ids)
+        this.ignoredFaces = null
+      } else {
+        this.ignoredFaces = this.withoutFaces(this.ignoredFaces, ids)
+        this.faceGroups = null
+      }
+      await this.refreshFaces()
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  private async run(
+    ids: number[],
+    steps: string[],
+    force: boolean,
+    report: (t: ActiveTask) => void,
+    start: (channel: Channel<ProgressEvent>) => Promise<unknown> = (c) => startBatch(ids, steps, force, c),
+  ) {
     if (this.busy || ids.length === 0) return
     const channel = new Channel<ProgressEvent>()
     channel.onmessage = (e) => this.onProgress(e)
     try {
-      await startBatch(ids, steps, force, channel)
+      await start(channel)
       if (this.activeTask) report(this.activeTask)
     } catch (e) {
       this.fail(e)

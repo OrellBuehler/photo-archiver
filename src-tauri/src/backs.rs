@@ -234,7 +234,7 @@ pub async fn sync(
             let (source_rel, date) = (back.source_path.clone(), front.date());
             let moved = dest.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                crate::exif::write_provenance(&moved, &source_rel, date, None, &[])
+                crate::exif::write_provenance(&moved, &source_rel, date, None, &[], None)
             })
             .await?;
         }

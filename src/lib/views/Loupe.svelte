@@ -6,6 +6,7 @@
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
   import Crop from './Crop.svelte'
+  import FaceLayer from './FaceLayer.svelte'
   import Split from './Split.svelte'
 
   type Variant = 'source' | 'organized' | 'enhanced'
@@ -46,6 +47,10 @@
   })
   const idx = $derived(image ? store.images.findIndex((i) => i.id === image.id) : -1)
   const canCompare = $derived(variants.length > 1 && variant !== 'source')
+  // Faces are found on the archive copy, so only a photo that has one can show them,
+  // and only that copy, not the scan, is drawn on.
+  const hasFaces = $derived(!!image?.organized_path && image.parts === 0 && image.back_of == null && !flipped)
+  const showingFaces = $derived(store.showFaces && hasFaces && variant !== 'source' && !comparing && !peeking)
 
   // Reload the preview whenever the focused photo or its files change. The back
   // does not change when its print is edited, so typing a date leaves it alone.
@@ -202,6 +207,7 @@
     store.cropping = false
     store.splitting = false
     store.showBack = false
+    store.showFaces = false
   })
 
   function history(redo: boolean) {
@@ -225,6 +231,7 @@
         e.preventDefault()
         store.view = 'grid'
       } else if (e.key === 'c') toggleCompare()
+      else if (e.key === 'f' && !mod) store.toggleFaces()
       else if (e.key === 'o' && !mod) peek(true)
       else if (e.key === '+' || e.key === '=') zoomBy(1.3)
       else if (e.key === '-') zoomBy(1 / 1.3)
@@ -303,6 +310,17 @@
         >
           {scale === 1 ? 'Fit' : `${Math.round(scale * 100)}%`}
         </button>
+        <button
+          class="icon-btn"
+          class:icon-btn-active={showingFaces}
+          aria-pressed={showingFaces}
+          aria-label="Show the faces"
+          title={hasFaces ? 'Outline the faces, to say who they are (F)' : 'Faces are shown on the filed copy of a photo'}
+          disabled={!hasFaces}
+          onclick={() => store.toggleFaces()}
+        >
+          <Icon name="scanFace" size={15} />
+        </button>
         <div class="mx-1 h-4 w-px bg-line @max-xl:hidden"></div>
         {#if image.back_id != null || store.showBack}
           <button
@@ -356,6 +374,17 @@
     >
       <Icon name="user" size={13} class="text-ink-faint" />
       <span class="truncate">{image.people.join(', ')}</span>
+    </button>
+  {/if}
+
+  {#if image?.place && !store.editing}
+    <button
+      class="flex w-full shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-left text-[13px] text-ink-dim hover:text-ink"
+      title="Edit the place (L)"
+      onclick={() => store.editPlace()}
+    >
+      <Icon name="mapPin" size={13} class="text-ink-faint" />
+      <span class="truncate">{image.place}</span>
     </button>
   {/if}
 
@@ -422,6 +451,10 @@
       <span class="eyebrow pointer-events-none absolute top-3 left-3 rounded-[4px] px-2 py-1 text-ink" style="background: var(--bg-overlay);">Back</span>
     {:else if store.showBack && image}
       <span class="eyebrow pointer-events-none absolute top-3 left-3 rounded-[4px] px-2 py-1 text-ink" style="background: var(--bg-overlay);">No back linked</span>
+    {/if}
+
+    {#if showingFaces && image && url}
+      <FaceLayer {image} {scale} {tx} {ty} {panning} />
     {/if}
 
     {#if loadingImg}

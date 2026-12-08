@@ -4,15 +4,22 @@ mod commands;
 mod dates;
 mod db;
 mod exif;
+mod face_commands;
+mod faces;
+mod gazetteer;
+mod grouping;
 mod hash;
 mod heic;
+mod icc;
 mod imaging;
+mod matching;
 mod ml;
 mod models;
 mod negative;
 mod organize;
 mod people;
 mod pipeline;
+mod places;
 mod regions;
 mod scan;
 mod snapshots;
@@ -133,6 +140,7 @@ pub fn run() {
             commands::list_image_ids,
             commands::get_thumbnail,
             commands::looks_like_negative,
+            commands::archive_depth,
             commands::start_batch,
             commands::cancel_task,
             commands::list_tasks,
@@ -153,6 +161,13 @@ pub fn run() {
             commands::remove_people,
             commands::rename_person,
             commands::people_on,
+            commands::set_place,
+            commands::bulk_set_place,
+            commands::places_on,
+            commands::suggest_places,
+            commands::parse_position,
+            commands::move_place,
+            commands::rename_place,
             commands::set_folder,
             commands::undo_image,
             commands::clear_history,
@@ -172,6 +187,17 @@ pub fn run() {
             commands::open_output_dir,
             commands::reveal_image,
             commands::download_models,
+            face_commands::face_overview,
+            face_commands::faces_todo,
+            face_commands::forget_faces,
+            face_commands::suggest_names,
+            face_commands::name_face,
+            face_commands::unname_face,
+            face_commands::face_groups,
+            face_commands::get_face_crop,
+            face_commands::ignore_faces,
+            face_commands::name_faces,
+            face_commands::photo_faces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

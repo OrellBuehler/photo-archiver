@@ -212,8 +212,8 @@ fn colour_of(bytes: &[u8]) -> heic_rs::Result<(heic_rs::Nclx, Option<Vec<u8>>)> 
 }
 
 /// An iPhone tags its photos Display P3, which shows duller as sRGB. The rest of
-/// the app works in sRGB and writes no profile, so convert. A profile that cannot
-/// be used leaves the pixels as they are.
+/// the app works in sRGB, so convert. A profile that cannot be used leaves the
+/// pixels as they are.
 fn to_srgb(rgb: &mut Vec<u8>, icc: &[u8]) {
     let converted = (|| {
         let from = ColorProfile::new_from_slice(icc).ok()?;

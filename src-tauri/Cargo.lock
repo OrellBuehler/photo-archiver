@@ -3786,6 +3786,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "flate2",
  "futures-util",
  "heic-rs",
  "image",
@@ -3801,6 +3802,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tauri",
  "tauri-build",

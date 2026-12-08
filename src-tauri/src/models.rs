@@ -3,6 +3,7 @@ use sqlx::FromRow;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::people::People;
+use crate::places::Place;
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ImageRecord {
@@ -49,6 +50,13 @@ pub struct ImageRecord {
     /// Who is on the photo, in the spelling first typed.
     #[sqlx(try_from = "Option<String>")]
     pub people: People,
+    /// Where the photo was taken: the name of its place, and what is known of it.
+    pub place: Option<String>,
+    pub place_lat: Option<f64>,
+    pub place_lon: Option<f64>,
+    pub place_city: Option<String>,
+    pub place_state: Option<String>,
+    pub place_country: Option<String>,
 }
 
 impl ImageRecord {
@@ -58,6 +66,17 @@ impl ImageRecord {
             self.month,
             Precision::parse(&self.date_precision),
         )
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        Some(Place {
+            name: self.place.clone()?,
+            lat: self.place_lat,
+            lon: self.place_lon,
+            city: self.place_city.clone(),
+            state: self.place_state.clone(),
+            country: self.place_country.clone(),
+        })
     }
 }
 
@@ -74,6 +93,8 @@ pub struct ImageFilters {
     pub folder: Option<String>,
     /// Photos this person is on, by any spelling that is the same person.
     pub person: Option<String>,
+    /// Photos taken at this place, by any spelling that is the same place.
+    pub place: Option<String>,
     pub search: Option<String>,
     pub year_unknown: bool,
     /// `newest` (default), `oldest`, `changed` or `name`.
@@ -107,6 +128,8 @@ pub struct FilterCounts {
     pub folders: Vec<FilterCountItem>,
     /// Everyone on a photo, the most photographed first.
     pub people: Vec<FilterCountItem>,
+    /// Every place a photo was taken at, the most photographed first.
+    pub places: Vec<FilterCountItem>,
     pub total: i64,
     /// Scans that were split into photos; they are not part of any other count.
     pub split_scans: i64,

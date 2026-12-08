@@ -432,6 +432,57 @@ mod tests {
         image::image_dimensions(path).unwrap()
     }
 
+    /// A scan with 16 bits is split on what it looks like in 8, and the photos
+    /// cut from it are 8-bit JPEGs, like every cut-out.
+    #[test]
+    fn a_16_bit_scan_is_split_into_8_bit_photos() {
+        let root = scratch("split_deep");
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root, &[]).await;
+            let sheet8 = sheet(1200, 1000, 250, &THREE);
+            let deep = imaging::Rgb16Image::from_fn(1200, 1000, |x, y| {
+                let p = sheet8.get_pixel(x, y);
+                image::Rgb(p.0.map(|v| (v as u16 * 257).saturating_sub(((x + y) % 90) as u16)))
+            });
+            let source = root.join("scans");
+            imaging::save_photo(
+                &imaging::Photo::Sixteen(deep),
+                &source.join("SCAN_0001.tif"),
+            )
+            .unwrap();
+            crate::scan::scan_source(&state.db, source).await.unwrap();
+
+            let seen = detect(&state, 1).await.unwrap();
+            assert_eq!(
+                (seen.width, seen.height, seen.regions.len()),
+                (1200, 1000, 3)
+            );
+            let wanted: Vec<Region> = seen.regions.iter().map(|f| f.region).collect();
+            let kids = split(&state, 1, wanted).await.unwrap();
+            assert_eq!(kids.len(), 3);
+            for (i, k) in kids.iter().enumerate() {
+                let cut = state.output_dir().join(format!(".splits/1/{}.jpg", i + 1));
+                assert_eq!(imaging::bits_per_channel(&cut).unwrap(), 8);
+                let (w, h) = dims(&cut);
+                assert_eq!((k.width, k.height), (Some(w as i64), Some(h as i64)));
+            }
+            // And a batch restores them as photos of their own, in the archive's format.
+            state.settings.lock().unwrap().archive_format = crate::imaging::ArchiveFormat::Tiff;
+            let ids: Vec<i64> = kids.iter().map(|k| k.id).collect();
+            run_batch(&state, &ids, &["organize", "restore_color"], false).await;
+            for id in ids {
+                let rel = get(&state, id).await.organized_path.unwrap();
+                assert!(rel.ends_with(".tif"), "{rel}");
+                assert_eq!(
+                    imaging::bits_per_channel(&state.output_dir().join(rel)).unwrap(),
+                    8
+                );
+            }
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_scan_is_split_into_photos_that_work_like_any_other() {
         let root = scratch("split_flow");

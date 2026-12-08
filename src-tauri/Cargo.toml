@@ -47,6 +47,8 @@ ndarray = "0.17"
 ureq = "3"
 image_hasher = "3"
 unicode-normalization = "0.1"
+# Unpacks the bundled list of towns (gazetteer.rs).
+flate2 = "1"
 # Pure-Rust HEIC/HEIF (iPhone photos); see heic.rs for why these two.
 zune-heic = "0.5"
 heic-rs = "0.1"
@@ -57,6 +59,8 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["sync"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+# Checks that a downloaded model is the file expected.
+sha2 = "0.10"
 
 # HEVC decoding is unusably slow unoptimised, which would make `tauri dev` crawl.
 [profile.dev.package.zune-heic]

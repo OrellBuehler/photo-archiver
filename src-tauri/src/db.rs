@@ -9,6 +9,7 @@ use crate::models::{
     FilterCountItem, FilterCounts, ImageFilters, ImageRecord, TaskRecord, TimelineStep,
 };
 use crate::people;
+use crate::places::{self, Place};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS images (
@@ -127,6 +128,46 @@ const MIGRATIONS: &[&str] = &[
     // A task still marked as running was cut off when the app closed.
     "UPDATE tasks SET status = 'failed', error_message = 'Interrupted: the app was closed',
        completed_at = datetime('now') WHERE status IN ('running', 'pending')",
+    // Where photos were taken. A place is one row, found again by the folded form of
+    // its name (see `places::key`); `name` is the spelling shown and `search` what
+    // the search box looks in. Its position and the town it was picked from are
+    // optional, and belong to the place, so every photo there has them.
+    "CREATE TABLE IF NOT EXISTS places (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       key TEXT NOT NULL UNIQUE,
+       name TEXT NOT NULL,
+       search TEXT NOT NULL,
+       lat REAL,
+       lon REAL,
+       city TEXT,
+       state TEXT,
+       country TEXT)",
+    "ALTER TABLE images ADD COLUMN place_id INTEGER REFERENCES places(id) ON DELETE SET NULL",
+    "CREATE INDEX IF NOT EXISTS idx_images_place ON images(place_id)",
+    // The faces on photos (see `faces`). A box is in fractions of the archive copy, upright.
+    // `embedding` is what the recognition network says about the face: 512 f32, little-endian.
+    // `person_id` is the name the user, or a naming of a whole group, linked to the face.
+    "CREATE TABLE IF NOT EXISTS faces (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+       x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+       score REAL NOT NULL,
+       usable INTEGER NOT NULL DEFAULT 1,
+       embedding BLOB NOT NULL,
+       person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+       ignored INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_faces_image ON faces(image_id)",
+    "CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id)",
+    // That a photo was looked at for faces, and on which geometry of its archive copy.
+    "CREATE TABLE IF NOT EXISTS face_scans (
+       image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+       token TEXT NOT NULL,
+       width INTEGER NOT NULL,
+       height INTEGER NOT NULL)",
+    // A small picture of each face, to show it in lists.
+    "CREATE TABLE IF NOT EXISTS face_crops (
+       face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
+       jpeg BLOB NOT NULL)",
 ];
 
 /// True for a scan that was split: the photos cut from it stand in for it.
@@ -145,8 +186,8 @@ macro_rules! hidden {
     };
 }
 
-/// Every photo with the number of photos cut from it, the scan that is its back
-/// and its people, joined into one text (see `people::People`).
+/// Every photo with the number of photos cut from it, the scan that is its back,
+/// its people, joined into one text (see `people::People`), and its place.
 macro_rules! select_image {
     () => {
         "SELECT images.*,
@@ -154,7 +195,14 @@ macro_rules! select_image {
            (SELECT b.id FROM images b WHERE b.back_of = images.id) AS back_id,
            (SELECT group_concat(p.name, char(31) ORDER BY ip.rowid)
               FROM image_people ip JOIN people p ON p.id = ip.person_id
-              WHERE ip.image_id = images.id) AS people FROM images"
+              WHERE ip.image_id = images.id) AS people,
+           (SELECT name FROM places WHERE id = images.place_id) AS place,
+           (SELECT lat FROM places WHERE id = images.place_id) AS place_lat,
+           (SELECT lon FROM places WHERE id = images.place_id) AS place_lon,
+           (SELECT city FROM places WHERE id = images.place_id) AS place_city,
+           (SELECT state FROM places WHERE id = images.place_id) AS place_state,
+           (SELECT country FROM places WHERE id = images.place_id) AS place_country
+         FROM images"
     };
 }
 
@@ -240,6 +288,11 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
         .push_bind(person)
         .push(")");
     }
+    if let Some(place) = f.place.as_deref().map(places::key) {
+        qb.push(" AND images.place_id IN (SELECT id FROM places WHERE key = ")
+            .push_bind(place)
+            .push(")");
+    }
     if let Some(step) = &f.step {
         qb.push(
             " AND EXISTS (SELECT 1 FROM image_history h WHERE h.image_id = images.id AND h.step = ",
@@ -256,6 +309,10 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
         let escape = |s: &str| s.replace('%', "\\%").replace('_', "\\_");
         let like = format!("%{}%", escape(q));
         let people_like = format!("%{}%", escape(&people::key(q)));
+        let place_likes: Vec<String> = places::search_keys(q)
+            .iter()
+            .map(|k| format!("%{}%", escape(k)))
+            .collect();
         qb.push(" AND (filename LIKE ")
             .push_bind(like.clone())
             .push(" ESCAPE '\\'")
@@ -276,8 +333,13 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
                 " WHERE ip.image_id = images.id AND p.key LIKE "
             ))
             .push_bind(people_like)
-            .push(" ESCAPE '\\')")
-            .push(")");
+            .push(" ESCAPE '\\')");
+        for like in place_likes {
+            qb.push(" OR images.place_id IN (SELECT id FROM places WHERE search LIKE ")
+                .push_bind(like)
+                .push(" ESCAPE '\\')");
+        }
+        qb.push(")");
     }
 }
 
@@ -435,6 +497,15 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     .map(|(s, c)| FilterCountItem { value: s, count: c })
     .collect();
 
+    let places: Vec<FilterCountItem> = used_places(pool)
+        .await?
+        .into_iter()
+        .map(|(place, count)| FilterCountItem {
+            value: place.name,
+            count,
+        })
+        .collect();
+
     let mut total_qb = QueryBuilder::new("SELECT COUNT(*) FROM images");
     apply_filters(&mut total_qb, f);
     let total: i64 = total_qb.build_query_scalar().fetch_one(pool).await?;
@@ -450,9 +521,47 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         steps,
         folders,
         people,
+        places,
         total,
         split_scans,
     })
+}
+
+/// Every place a photo was taken at, with how many photos are there, the most
+/// first.
+pub async fn used_places(pool: &SqlitePool) -> Result<Vec<(Place, i64)>> {
+    type Row = (
+        String,
+        Option<f64>,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT p.name, p.lat, p.lon, p.city, p.state, p.country, COUNT(*) AS n
+         FROM images JOIN places p ON p.id = images.place_id
+         WHERE NOT ",
+        hidden!(),
+        " GROUP BY p.id ORDER BY n DESC, p.name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, lat, lon, city, state, country, count)| {
+            let place = Place {
+                name,
+                lat,
+                lon,
+                city,
+                state,
+                country,
+            };
+            (place, count)
+        })
+        .collect())
 }
 
 // ─── Tasks ────────────────────────────────────────────────────────────────────
@@ -816,6 +925,7 @@ pub async fn delete_images(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     qb.push(")");
     let res = qb.build().execute(pool).await?;
     people::prune(&mut *pool.acquire().await?).await?;
+    places::prune(&mut *pool.acquire().await?).await?;
     Ok(res.rows_affected())
 }
 
@@ -833,7 +943,7 @@ pub struct NewPart {
 }
 
 /// Add the photos cut from `parent`, which they take its date, title, caption,
-/// people and folder from, and return their ids. All of them, or none.
+/// people, place and folder from, and return their ids. All of them, or none.
 pub async fn insert_parts(
     pool: &SqlitePool,
     parent: &ImageRecord,
@@ -845,8 +955,10 @@ pub async fn insert_parts(
         let id = sqlx::query(
             "INSERT INTO images
                (source_path, filename, file_size, width, height, year, month, date_precision,
-                title, caption, folder, status, parent_id, split_index, split_region, base_path)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
+                title, caption, folder, status, parent_id, split_index, split_region, base_path,
+                place_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?,
+                (SELECT place_id FROM images WHERE id = ?))",
         )
         .bind(format!("{}#{}", parent.source_path, part.index))
         .bind(&part.filename)
@@ -863,6 +975,7 @@ pub async fn insert_parts(
         .bind(part.index)
         .bind(&part.region)
         .bind(&part.base_path)
+        .bind(parent.id)
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
@@ -905,8 +1018,8 @@ pub async fn descendants(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<i64>> {
 }
 
 /// How many of the photos cut from a scan were worked on since: filed, split
-/// further, given a back, or given a date, title, caption, people or folder of
-/// their own.
+/// further, given a back, or given a date, title, caption, people, place or
+/// folder of their own.
 pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM images c JOIN images p ON p.id = c.parent_id
@@ -917,6 +1030,7 @@ pub async fn edited_parts(pool: &SqlitePool, parent_id: i64) -> Result<i64> {
            OR c.date_precision IS NOT p.date_precision
            OR c.title IS NOT p.title OR c.caption IS NOT p.caption
            OR c.folder IS NOT p.folder
+           OR c.place_id IS NOT p.place_id
            OR (SELECT group_concat(person_id) FROM
                  (SELECT person_id FROM image_people WHERE image_id = c.id ORDER BY person_id))
               IS NOT (SELECT group_concat(person_id) FROM

@@ -34,6 +34,13 @@ export interface Image {
   parts: number
   /// Who is on the photo, in the order added.
   people: string[]
+  /// Where it was taken: the name of its place, and what is known of the place.
+  place: string | null
+  place_lat: number | null
+  place_lon: number | null
+  place_city: string | null
+  place_state: string | null
+  place_country: string | null
   /// The print this scan is the back of. A back is only reached from its print.
   back_of: number | null
   /// The scan that is the back of this print.
@@ -52,6 +59,8 @@ export interface ImageFilters {
   folder?: string | null
   /// Photos this person is on.
   person?: string | null
+  /// Photos taken at the place with this name.
+  place?: string | null
   search?: string | null
   sort?: string | null
   year_unknown: boolean
@@ -104,7 +113,25 @@ export interface Rejoin {
   edited: number
 }
 
-/// What renaming a person came to; see `renamePerson`.
+/// A place as the field holds it and the file keeps it: a name, and its
+/// position and the town it is in when they are known.
+export interface PlaceInfo {
+  name: string
+  lat: number | null
+  lon: number | null
+  city: string | null
+  state: string | null
+  country: string | null
+}
+
+/// What the place field offers: a place used before, with how many photos are
+/// there, or a town, with none.
+export interface PlaceSuggestion {
+  place: PlaceInfo
+  photos: number | null
+}
+
+/// What renaming a person or a place came to; see `renamePerson`.
 export interface Renamed {
   name: string
   /// Someone else already has that name, so nothing changed yet.
@@ -142,6 +169,8 @@ export interface FilterCounts {
   folders: FilterCountItem[]
   /// Everyone on a photo, the most photographed first.
   people: FilterCountItem[]
+  /// Every place a photo was taken at, the most photographed first.
+  places: FilterCountItem[]
   total: number
   /// Scans that were split into photos; they are not part of any other count.
   split_scans: number
@@ -285,6 +314,8 @@ const STEP_LABELS: Record<string, string> = {
   colorize_skipped: 'Colourize skipped, already in colour',
   split: 'Split into photos',
   convert: 'Converting',
+  find_faces: 'Finding faces',
+  name_faces: 'Naming faces',
 }
 
 /// The step of a batch that splits scans instead of restoring photos.
@@ -292,6 +323,81 @@ export const SPLIT_STEP = 'split'
 
 /// The step of a batch that writes the filed photos again in the archive format.
 export const CONVERT_STEP = 'convert'
+
+/// The step of a batch that looks for the faces on photos.
+export const FIND_FACES_STEP = 'find_faces'
+
+/// The models finding faces needs: the detector and the recognition network.
+export const FACE_MODELS = ['scrfd', 'arcface']
+
+/// What the faces on the filed photos come to.
+export interface FaceOverview {
+  /// Filed photos.
+  photos: number
+  /// Photos whose faces were looked for, and were not moved since.
+  scanned: number
+  /// Photos edited since their faces were looked for.
+  stale: number
+  faces: number
+  /// Faces big and clear enough for names to go by.
+  usable: number
+  /// Faces with a name linked to them.
+  named: number
+  /// Faces set aside as not being a person.
+  ignored: number
+}
+
+/// A name a photo's faces suggest: the face is like faces linked to that person.
+export interface Suggestion {
+  face_id: number
+  name: string
+  score: number
+}
+
+/// The step of a task that names the faces of a group.
+export const NAME_FACES_STEP = 'name_faces'
+
+/// Faces that look like one person, none of them named yet.
+export interface FaceGroup {
+  /// The lowest id among its faces.
+  id: number
+  /// The faces, the most typical first. Each is on a photo of its own.
+  faces: number[]
+  /// A person with a name this group looks like, if that is clear.
+  guess: { name: string; score: number } | null
+}
+
+/// A face of a photo, as the large view draws it.
+export interface PhotoFace {
+  id: number
+  /// The box, in fractions of the archive copy.
+  x: number
+  y: number
+  w: number
+  h: number
+  /// Big and clear enough for names to go by.
+  usable: boolean
+  /// Set aside as not being a person.
+  ignored: boolean
+  /// The name linked to the face.
+  person: string | null
+}
+
+/// What is known of the faces of one photo. The faces are given only while the
+/// photo is as it was when they were found.
+export interface PhotoFaces {
+  looked: boolean
+  fresh: boolean
+  width: number
+  height: number
+  faces: PhotoFace[]
+}
+
+/// The photos to look at for faces: never looked at, and edited since.
+export interface FaceTodo {
+  new: number[]
+  stale: number[]
+}
 
 export function stepLabel(key: string): string {
   return STEP_LABELS[key] ?? PIPELINE_STEPS.find((s) => s.key === key)?.label ?? key
