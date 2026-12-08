@@ -465,6 +465,48 @@ pub(crate) mod testing {
         }
     }
 
+    /// A strip of negatives: the frames of `positives` side by side with a gap of
+    /// film between them, the rebate around them, and `around` around that.
+    /// Gives the strip and where each frame lies: x, y, width, height.
+    pub(crate) fn strip(
+        positives: &[RgbImage],
+        film: &Film,
+        around: Around,
+    ) -> (RgbImage, Vec<(u32, u32, u32, u32)>) {
+        let (fw, fh) = positives[0].dimensions();
+        let (gap, rebate_x, rebate_y) = (fw / 20, fw / 12, fh / 6);
+        let outer = match around {
+            Around::Nothing => 0,
+            _ => fw / 10,
+        };
+        let n = positives.len() as u32;
+        let film_w = 2 * rebate_x + n * fw + (n - 1) * gap;
+        let film_h = 2 * rebate_y + fh;
+        let frames: Vec<_> = (0..n)
+            .map(|i| (outer + rebate_x + i * (fw + gap), outer + rebate_y, fw, fh))
+            .collect();
+        let lin = srgb_lut();
+        let inside = |(x0, y0, w, h): (u32, u32, u32, u32), x: u32, y: u32| {
+            x >= x0 && x < x0 + w && y >= y0 && y < y0 + h
+        };
+        let img = RgbImage::from_fn(film_w + 2 * outer, film_h + 2 * outer, |x, y| {
+            let t = if let Some((i, f)) = frames.iter().enumerate().find(|(_, f)| inside(**f, x, y))
+            {
+                let p = positives[i].get_pixel(x - f.0, y - f.1);
+                exposed(film, [0, 1, 2].map(|c| lin[p[c] as usize]))
+            } else if inside((outer, outer, film_w, film_h), x, y) {
+                film.scanned_base
+            } else {
+                match around {
+                    Around::Holder => [0.003; 3],
+                    _ => [1.0; 3],
+                }
+            };
+            Rgb([0, 1, 2].map(|c| byte(t[c] * grain(x, y, c))))
+        });
+        (img, frames)
+    }
+
     /// How far two photos are from each other: the mean difference in each
     /// channel in bytes, the mean ΔE, and the mean signed difference in a and b,
     /// which is a cast.
@@ -908,5 +950,71 @@ mod tests {
             d.bytes,
             d.delta_e
         );
+    }
+
+    /// Four photos, 300 × 200, for frames of a strip.
+    fn four_frames() -> Vec<RgbImage> {
+        [
+            "after-1.webp",
+            "after-2.webp",
+            "after-3.webp",
+            "after-1.webp",
+        ]
+        .iter()
+        .map(|name| imageops::resize(&photo(name), 300, 200, imageops::FilterType::Triangle))
+        .collect()
+    }
+
+    #[test]
+    fn frames_cut_from_a_strip_by_hand_each_come_out_as_their_photo() {
+        let photos = four_frames();
+        for (name, around) in [("holder", Around::Holder), ("table", Around::Table)] {
+            let (img, frames) = strip(&photos, &C41, around);
+            let width = img.width() as f64;
+            // The regions the editor would give for four rectangles drawn round the frames.
+            let wanted: Vec<_> = frames
+                .iter()
+                .map(|&(x, y, w, h)| crate::models::Region {
+                    x: (x as f64 + w as f64 / 2.0) / width,
+                    y: (y as f64 + h as f64 / 2.0) / width,
+                    w: w as f64 / width,
+                    h: h as f64 / width,
+                    angle: 0.0,
+                })
+                .collect();
+            let plan = crate::regions::plan(&wanted, img.height() as f64 / width).unwrap();
+            for (part, positive) in plan.iter().zip(&photos) {
+                let cut = crate::regions::cut(&img, part).unwrap();
+                let out = positive_of(&cut);
+                // The cut has a little film round the frame: the photo is in the middle.
+                let m = ((cut.width() - 300) / 2, (cut.height() - 200) / 2);
+                let d = compare(
+                    &imageops::crop_imm(&out, m.0, m.1, 300, 200).to_image(),
+                    positive,
+                );
+                assert!(
+                    d.bytes < 14.0 && d.delta_e < 7.0,
+                    "{name}: {} bytes, {} ΔE",
+                    d.bytes,
+                    d.delta_e
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn four_slides_on_a_black_holder_are_found_one_by_one() {
+        let photos = four_frames();
+        let mut bed = RgbImage::from_pixel(1400, 520, Rgb([3, 3, 3]));
+        for (i, p) in photos.iter().enumerate() {
+            imageops::replace(&mut bed, p, 60 + i as i64 * 340, 150);
+        }
+        let found = crate::regions::detect(&bed);
+        assert_eq!(found.len(), 4);
+        for (i, f) in found.iter().enumerate() {
+            assert!(f.confident);
+            let middle = (60.0 + i as f64 * 340.0 + 150.0) / 1400.0;
+            assert!((f.region.x - middle).abs() < 0.01, "{i}: {:?}", f.region);
+        }
     }
 }
