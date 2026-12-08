@@ -5,8 +5,11 @@ use anyhow::Result;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
-fn generate(src: &Path, dest: &Path, size: u32) -> Result<Vec<u8>> {
-    let img = crate::imaging::open_image(src)?;
+fn generate(src: &Path, dest: &Path, size: u32, turn: Option<i64>) -> Result<Vec<u8>> {
+    let img = match turn {
+        Some(turn) => image::DynamicImage::ImageRgb8(crate::imaging::open_turned(src, turn)?),
+        None => crate::imaging::open_image(src)?,
+    };
     // Preserves aspect ratio, fitting within `size` x `size`.
     let thumb = img.thumbnail(size, size).to_rgb8();
     let (w, h) = thumb.dimensions();
@@ -32,5 +35,14 @@ pub fn ensure_thumbnail(src: &Path, dest: &Path, size: u32) -> Result<Vec<u8>> {
     if let Ok(bytes) = std::fs::read(dest) {
         return Ok(bytes);
     }
-    generate(src, dest, size)
+    generate(src, dest, size, None)
+}
+
+/// The same for the back of a print: the scan as it is shown, turned `turn`
+/// quarter turns clockwise.
+pub fn ensure_back_thumbnail(src: &Path, dest: &Path, size: u32, turn: i64) -> Result<Vec<u8>> {
+    if let Ok(bytes) = std::fs::read(dest) {
+        return Ok(bytes);
+    }
+    generate(src, dest, size, Some(turn))
 }

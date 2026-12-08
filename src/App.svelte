@@ -64,6 +64,12 @@
       return
     }
     if (!hasLib || store.settingsOpen || store.shortcutsOpen) return
+    // Flips between a print and its back even while typing about it.
+    if (e.altKey && !mod && e.code === 'KeyB') {
+      e.preventDefault()
+      store.flip()
+      return
+    }
     if (mod && k === 'b') {
       e.preventDefault()
       store.toggleSidebar()
@@ -98,6 +104,8 @@
       store.startCrop()
     } else if (k === 's') {
       store.startSplit()
+    } else if (k === 'b') {
+      store.flip()
     } else if (e.key === '[') {
       store.rotateTargets(false)
     } else if (e.key === ']') {
@@ -115,6 +123,11 @@
     } else if (k === 'n') {
       e.preventDefault()
       store.editCaption()
+    } else if (k === 'p') {
+      e.preventDefault()
+      store.editPeople()
+    } else if (e.key === ',') {
+      store.samePeople()
     } else if (e.key === '.') {
       store.applyLast(store.selected.size <= 1)
     }

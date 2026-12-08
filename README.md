@@ -107,6 +107,38 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   is already in a scanned JPEG is offered as its caption, unless it is only what a scanner or camera leaves
   there. The caption is written into the archive copy, where photo libraries show it as the
   description (see [archive format](#archive-format)); changing it later updates the file in place.
+- **People:** <kbd>P</kbd> jumps to *People* under the caption. Type a name and press <kbd>Enter</kbd> or a
+  comma; <kbd>Backspace</kbd> on an empty line takes the last one off, <kbd>↑</kbd> <kbd>↓</kbd> choose from the
+  names you used before (the most photographed first) and <kbd>Esc</kbd> closes them. <kbd>Enter</kbd> on an
+  empty line moves to the next photo. Names are free text, with no face recognition. What you type is the same
+  person as an earlier entry when it differs only in case, spaces or the way an umlaut is encoded:
+  `rosa bühler`, `Rosa  Bühler ` and `ROSA BÜHLER` are one person, shown as first typed; `Rosa Buehler` is
+  another (`ß` counts as `ss`). A name cannot contain a comma or semicolon, and a photo holds at most 30. <kbd>,</kbd>
+  adds the people of the photo before this one (the button says whose they were), `.` stays date and folder.
+  The sidebar lists the people with their photo counts and a click shows their photos; search finds names too.
+  Select several photos to add names to all of them or to take one off. Click a name to spell it differently
+  on every photo; a spelling someone else already has merges the two, after asking. A name nobody is on any
+  more is forgotten, so it is not offered again. Photos cut from a scan start with the scan's people.
+- **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
+  back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
+  *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
+  round), or on one photo choose *This is the back of the previous photo*. For a stack scanned print, back,
+  print, back… select it all and choose *Pair every second scan as a back…*: it follows the order of the grid
+  (sort by file name for scans numbered as the scanner made them), names the first pair and asks first. No OCR:
+  the two are only linked. A back is not a photo of its own, so it leaves the grid, the inbox, *Needs a date*
+  and every count and is never restored; a print has at most one, and a scan that was split cannot have one or
+  be one. A small flip mark on the print's tile says it has a back. <kbd>B</kbd> opens the large view on the
+  back and flips between the two, <kbd>Alt</kbd>+<kbd>B</kbd> does it while you are typing in a field, so you
+  can read a date off the back and type it for the print without moving; the inspector keeps showing the print,
+  and <kbd>[</kbd> <kbd>]</kbd> turn the back while it is shown. *Unlink* (the message after linking, the
+  inspector, the right-click menu) makes it a photo of its own again, in the inbox. Removing a print asks what
+  becomes of its back: by default it goes back to the inbox, or it is removed with the print.
+- **The back in the archive:** a copy of the back is filed next to the print, in the same folder under the same
+  name with `_back` before the extension (`organized/1978/1978-06_SCAN_0412_17_back.jpg`), in the print's
+  format. It carries the print's date, so a library puts the two side by side, and where the scan came from;
+  the caption and the people stay on the print. It follows the print when its date, folder or format change,
+  goes with it when it is removed or started over, and is removed when you unlink. A JPEG scan that needs no
+  turning is copied as it is. The print's own file is never touched, and neither are your scans.
 - Years and months are read from the scan folders (`1978/06/…`, `1978/Juni/…`; rough ones as `1970s/…`,
   `ca 1975/…`, `c1975/…` or `~1975/…`), titles from file names (`SCAN_0412_Grandma.jpg`).
 - Archive copies land in `organized/<folder>/<year>/<year>-<month>_<name>.jpg` (`.tif` or `.png` if you
@@ -144,6 +176,12 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   description: EXIF `ImageDescription` (UTF-8, so umlauts and line breaks survive), plus XMP `dc:description` in
   all three formats and the UTF-16 tags `XPComment` and `XPSubject`, which Windows Explorer shows as
   *Comments* and *Subject*. Libraries differ in which of these they read.
+- **Where the names go.** Into the same copy, in all three formats and without touching the pixels: XMP
+  `dc:subject` (the keywords most programs read), `Iptc4xmpExt:PersonInImage` (the property for the people in a
+  photo), `digiKam:TagsList` (what Immich imports as tags; it reads neither of the others) and the UTF-16 tag
+  `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
+  where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
+  nobody left, the app's own entries are removed. No face regions are written.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
@@ -183,9 +221,12 @@ video codec, which is covered by patents; the decoder does not come with a paten
 | <kbd>Enter</kbd> / <kbd>Esc</kbd> | Open a photo large / back to the grid |
 | <kbd>D</kbd> | Type the date of the focused photo |
 | <kbd>N</kbd> | Write the caption of the focused photo; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves and moves on, <kbd>Esc</kbd> takes it back |
+| <kbd>P</kbd> | Type who is in the focused photo; <kbd>Enter</kbd> or <kbd>,</kbd> adds a name, <kbd>Backspace</kbd> takes the last one off |
+| <kbd>,</kbd> | The same people as the photo before this one (not in a text field, where it adds a name) |
 | <kbd>.</kbd> | Same date (and folder) as the last photo, rough or exact |
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
-| <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right |
+| <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
+| <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right (the back, while it is shown) |
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |

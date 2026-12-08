@@ -1,3 +1,4 @@
+mod backs;
 mod colorize;
 mod commands;
 mod dates;
@@ -9,6 +10,7 @@ mod imaging;
 mod ml;
 mod models;
 mod organize;
+mod people;
 mod pipeline;
 mod regions;
 mod scan;
@@ -139,6 +141,14 @@ pub fn run() {
             commands::update_image,
             commands::bulk_update,
             commands::bulk_delete,
+            commands::link_back,
+            commands::pair_backs,
+            commands::unlink_back,
+            commands::set_people,
+            commands::add_people,
+            commands::remove_people,
+            commands::rename_person,
+            commands::people_on,
             commands::set_folder,
             commands::undo_image,
             commands::clear_history,

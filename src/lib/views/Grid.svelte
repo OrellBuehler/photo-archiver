@@ -35,7 +35,23 @@
       items.push(
         { label: 'Edit date', icon: 'calendar', hint: 'D', run: () => store.editDate() },
         { label: image.caption ? 'Edit caption' : 'Add a caption', icon: 'text', hint: 'N', run: () => store.editCaption() },
+        { label: image.people.length ? 'Edit people' : 'Add people', icon: 'user', hint: 'P', run: () => store.editPeople() },
       )
+    }
+    if (n === 1 && image.back_id != null) {
+      items.push(
+        { label: 'Show the back', icon: 'flip', hint: 'B', run: () => store.flip(image.id) },
+        { label: 'Unlink the back', icon: 'flip', run: () => store.unlinkBack(image.id) },
+      )
+    } else if (n === 1) {
+      const before = store.previousOf(image.id)
+      if (before && store.loose(before) && store.loose(image)) {
+        items.push({ label: 'This is the back of the previous photo', icon: 'flip', run: () => store.linkToPrevious(image) })
+      }
+    } else if (n === 2) {
+      items.push({ label: 'Second is the back of the first', icon: 'flip', run: () => store.linkSelected() })
+    } else if (n % 2 === 0) {
+      items.push({ label: 'Pair every second scan as a back…', icon: 'flip', run: () => store.pairSelected() })
     }
     if (last?.year != null || last?.folder) {
       const what = [last.year != null ? dateLabel(last) : null, last.folder].filter(Boolean).join(' · ')
@@ -293,13 +309,34 @@
             <span class="relative block aspect-square w-full overflow-hidden rounded-[5px] {store.gridFit ? '' : 'bg-surface-2'}">
               <Thumb id={image.id} alt={image.title ?? image.filename} fit={store.gridFit ? 'contain' : 'cover'} />
 
-              {#if image.parent_id != null || image.parts > 0}
-                <span
-                  class="absolute top-1 right-1 flex items-center gap-0.5 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium text-ink tabular-nums"
-                  style="background: var(--bg-overlay);"
-                  title={image.parent_id != null ? `Photo ${image.split_index} cut from a scan with several photos` : `A scan with several photos, split into ${image.parts}`}
-                >
-                  <Icon name="split" size={10} stroke={2} />{image.parent_id != null ? image.split_index : image.parts}
+              {#if image.parent_id != null || image.parts > 0 || image.back_id != null}
+                <span class="absolute top-1 right-1 flex items-center gap-1">
+                  {#if image.back_id != null}
+                    <span
+                      role="button"
+                      tabindex="-1"
+                      class="flex items-center rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium text-ink hover:text-brand"
+                      style="background: var(--bg-overlay);"
+                      title="Has a back: click to see it (B)"
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        store.flip(image.id)
+                      }}
+                      ondblclick={(e) => e.stopPropagation()}
+                      onkeydown={() => {}}
+                    >
+                      <Icon name="flip" size={10} stroke={2} />
+                    </span>
+                  {/if}
+                  {#if image.parent_id != null || image.parts > 0}
+                    <span
+                      class="flex items-center gap-0.5 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium text-ink tabular-nums"
+                      style="background: var(--bg-overlay);"
+                      title={image.parent_id != null ? `Photo ${image.split_index} cut from a scan with several photos` : `A scan with several photos, split into ${image.parts}`}
+                    >
+                      <Icon name="split" size={10} stroke={2} />{image.parent_id != null ? image.split_index : image.parts}
+                    </span>
+                  {/if}
                 </span>
               {/if}
 
@@ -344,6 +381,9 @@
               <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink' : 'text-ink-faint'}">
                 {image.title ?? image.scan_id ?? image.filename}
               </span>
+              {#if image.people.length}
+                <span class="shrink-0 text-ink-faint" title={image.people.join(', ')}><Icon name="user" size={12} /></span>
+              {/if}
               {#if image.caption}
                 <span class="shrink-0 text-ink-faint" title={image.caption}><Icon name="text" size={12} /></span>
               {/if}

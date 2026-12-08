@@ -33,8 +33,11 @@
           <p class="mt-1 text-[13px] leading-relaxed text-ink-dim">{req.message}</p>
         </div>
       </div>
-      <div class="mt-5 flex justify-end gap-2">
+      <div class="mt-5 flex flex-wrap justify-end gap-2">
         <button class="btn-sm h-8 px-3" onclick={() => req.resolve(false)}>Cancel</button>
+        {#if req.alt}
+          <button class="btn-danger h-8 px-3 text-[13px]" onclick={() => req.resolve('alt')}>{req.alt}</button>
+        {/if}
         <button bind:this={confirmBtn} class={req.danger ? 'btn-danger-solid' : 'btn'} onclick={() => req.resolve(true)}>
           {req.confirmLabel}
         </button>

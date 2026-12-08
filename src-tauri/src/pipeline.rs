@@ -9,7 +9,7 @@ use tauri::ipc::Channel;
 use crate::imaging::ArchiveFormat;
 use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
-use crate::{db, imaging, organize, snapshots};
+use crate::{backs, db, imaging, organize, snapshots};
 
 /// Canonical execution order; requested steps run in this order regardless of input order.
 ///
@@ -99,7 +99,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     let out_dir = output_dir.to_path_buf();
     let bn = base_name(img);
     let album = img.folder.clone();
-    let (date, caption) = (img.date(), img.caption.clone());
+    let (date, caption, people) = (img.date(), img.caption.clone(), img.people.clone());
     let format = state.archive_format();
     let rel = tauri::async_runtime::spawn_blocking(move || {
         organize::organize(
@@ -109,6 +109,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
             album.as_deref(),
             date,
             caption.as_deref(),
+            &people,
             &bn,
             format,
         )
@@ -117,6 +118,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     db::set_image_organized(&state.db, img.id, &rel).await?;
     // Fresh organized copy → reset the undo stack to this as the base state.
     snapshots::reset(state, img.id, &output_dir.join(&rel)).await?;
+    backs::sync(state, img, &rel, None).await?;
     Ok(rel)
 }
 
@@ -138,8 +140,8 @@ fn enhanced_rel(organized_rel: &str) -> String {
 /// Move an already-filed photo (and its upscaled copy) to where its current
 /// date and folder say it belongs, keeping every edit. Returns the organized
 /// path if the photo has a copy on disk. A file that stays where it is has its
-/// metadata written again in place when `retag` says the caption changed; the
-/// pixels and the history are not touched.
+/// metadata written again in place when `retag` says the caption or the people
+/// changed; the pixels and the history are not touched.
 pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<Option<String>> {
     let output_dir = state.output_dir();
     let Some(old) = img
@@ -154,17 +156,19 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
     let new = organize::rel_path(img.folder.as_deref(), img.date(), &base_name(img), format);
     if new == old {
         if retag {
-            let (path, source, date, caption) = (
+            let (path, source, date, caption, people) = (
                 output_dir.join(&old),
                 img.source_path.clone(),
                 img.date(),
                 img.caption.clone(),
+                img.people.clone(),
             );
             tauri::async_runtime::spawn_blocking(move || {
-                crate::exif::write_provenance(&path, &source, date, caption.as_deref())
+                crate::exif::write_provenance(&path, &source, date, caption.as_deref(), &people)
             })
             .await?;
         }
+        backs::sync(state, img, &old, None).await?;
         return Ok(Some(old));
     }
     organize::move_file(&output_dir, &old, &new)?;
@@ -186,7 +190,9 @@ pub async fn refile(state: &AppState, img: &ImageRecord, retag: bool) -> Result<
         &img.source_path,
         img.date(),
         img.caption.as_deref(),
+        &img.people,
     );
+    backs::sync(state, img, &new, Some(&old)).await?;
     log::info!("refiled image {}: {old} -> {new}", img.id);
     Ok(Some(new))
 }
@@ -210,6 +216,7 @@ pub async fn reset_image(state: &AppState, img: &ImageRecord) -> Result<()> {
     {
         let _ = std::fs::remove_file(output_dir.join(p));
     }
+    backs::remove_copy(state, img);
     db::take_all_snapshots(&state.db, img.id).await?;
     let _ = std::fs::remove_dir_all(output_dir.join(format!(".snapshots/{}", img.id)));
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
@@ -245,16 +252,17 @@ async fn process_image(
             .ok_or_else(|| anyhow!("image not found"))
     };
     let mut img = fetch().await?;
-    // A split scan stands behind its photos, which are what gets restored.
-    if img.parts > 0 {
+    // A split scan stands behind its photos, which are what gets restored, and
+    // a back is only ever a copy of its scan, beside its front.
+    if img.parts > 0 || img.back_of.is_some() {
         return Ok(());
     }
     if ask.force {
         reset_image(state, &img).await?;
         img = fetch().await?;
     }
-    // What the steps write into the file; a caption typed meanwhile is not in it.
-    let caption = img.caption.clone();
+    // What the steps write into the file; a caption or a name typed meanwhile is not in it.
+    let (caption, people) = (img.caption.clone(), img.people.clone());
     let mut organized_rel = img
         .organized_path
         .clone()
@@ -321,13 +329,17 @@ async fn process_image(
             let abs_for_snap = abs.clone();
             let step_owned = step.to_string();
             let md = model_dir.clone();
-            let (source, date, caption) =
-                (img.source_path.clone(), img.date(), img.caption.clone());
+            let (source, date, caption, people) = (
+                img.source_path.clone(),
+                img.date(),
+                img.caption.clone(),
+                img.people.clone(),
+            );
             let did = tauri::async_runtime::spawn_blocking(move || {
                 let did = run_step_blocking(&step_owned, &abs, &md, !ask.alone)?;
                 // Writing the pixels again drops what was in the file's EXIF.
                 if did {
-                    crate::exif::write_provenance(&abs, &source, date, caption.as_deref());
+                    crate::exif::write_provenance(&abs, &source, date, caption.as_deref(), &people);
                 }
                 Ok::<_, anyhow::Error>(did)
             })
@@ -365,7 +377,8 @@ async fn process_image(
         drop_enhanced(state, &img).await?;
     }
     let current = fetch().await?;
-    refile(state, &current, current.caption != caption).await?;
+    let retag = current.caption != caption || current.people != people;
+    refile(state, &current, retag).await?;
     db::refresh_status(&state.db, img_id).await?;
     // Drop the cached thumbnail so it regenerates from the new best variant.
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{img_id}.jpg")));
@@ -417,7 +430,12 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
     }
     let new = with_ext(&old, format.ext());
     let (from, to) = (output_dir.join(&old), output_dir.join(&new));
-    let (source, date, caption) = (img.source_path.clone(), img.date(), img.caption.clone());
+    let (source, date, caption, people) = (
+        img.source_path.clone(),
+        img.date(),
+        img.caption.clone(),
+        img.people.clone(),
+    );
     let (read, written) = (from.clone(), to);
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
         let pixels = imaging::open_oriented(&read)?;
@@ -425,12 +443,13 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
-        crate::exif::write_provenance(&written, &source, date, caption.as_deref());
+        crate::exif::write_provenance(&written, &source, date, caption.as_deref(), &people);
         Ok::<_, anyhow::Error>(pixels.dimensions())
     })
     .await??;
     db::set_image_organized(&state.db, img.id, &new).await?;
     db::set_image_dimensions(&state.db, img.id, w as i64, h as i64).await?;
+    backs::sync(state, img, &new, Some(&old)).await?;
     let _ = std::fs::remove_file(from);
     let _ = std::fs::remove_file(state.thumbnails_dir().join(format!("{}.jpg", img.id)));
     Ok(true)
@@ -595,6 +614,8 @@ pub async fn run(
         "completed"
     };
     log::info!("task {task_id} {status}: {completed} done, {failed} failed");
+    // Photos finishing at the same moment can store their counts out of order.
+    db::update_task_counts(&state.db, task_id, completed, failed).await?;
     db::set_task_status(&state.db, task_id, status, None).await?;
     let _ = channel.send(ProgressEvent::TaskCompleted {
         task_id,
@@ -1549,6 +1570,141 @@ mod tests {
                 );
                 let rel = get().await.organized_path.unwrap();
                 assert_eq!(description(&rel).as_deref(), Some("Source: SCAN_0001.jpg"));
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// The Windows tags of a filed copy, as the `;`-separated names in `XPKeywords`.
+    fn keywords(path: &Path) -> Option<String> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let exif = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .ok()?;
+        let tag = ::exif::Tag(::exif::Context::Tiff, 0x9c9e);
+        match &exif.get_field(tag, ::exif::In::PRIMARY)?.value {
+            ::exif::Value::Byte(v) => {
+                let units: Vec<u16> = v
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                Some(String::from_utf16(&units).unwrap())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn people_go_into_the_filed_copy_and_follow_every_change() {
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_people_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let state = setup(&root).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, Some("Am See".into()))
+                    .await
+                    .unwrap();
+                restore(&state, &["organize", "crop"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                assert_eq!(keywords(&out.join(&rel)), None);
+                let tip = pixels(&state, &rel);
+
+                let set = |names: &[&str]| {
+                    let state = &state;
+                    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                    async move {
+                        crate::people::set(&state.db, 1, &names).await.unwrap();
+                        let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+                        let before = img.organized_path.clone();
+                        let rel = refile(state, &img, true).await.unwrap().unwrap();
+                        assert_eq!(Some(&rel), before.as_ref());
+                        rel
+                    }
+                };
+                assert_eq!(set(&["rosa bühler", "Hans"]).await, rel);
+                let said = |rel: &str| keywords(&out.join(rel));
+                assert_eq!(said(&rel).as_deref(), Some("rosa bühler;Hans"));
+                assert_eq!(
+                    text(&out.join(&rel), ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Am See")
+                );
+                assert_eq!(pixels(&state, &rel), tip);
+                assert_eq!(get().await.people.0, ["rosa bühler", "Hans"]);
+
+                // Through another step, an undo and a redo, a crop by hand.
+                restore(&state, &["organize", "crop", "restore_color"], false).await;
+                assert_eq!(said(&rel).as_deref(), Some("rosa bühler;Hans"));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel).as_deref(), Some("rosa bühler;Hans"));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.5,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(said(&rel).as_deref(), Some("rosa bühler;Hans"));
+
+                // Starting over from the scan files it again with them.
+                restore(&state, &["organize"], true).await;
+                assert_eq!(said(&rel).as_deref(), Some("rosa bühler;Hans"));
+
+                // A new date moves the file, and the names go along.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    Some("Am See".into()),
+                )
+                .await
+                .unwrap();
+                let moved = refile(&state, &get().await, false).await.unwrap().unwrap();
+                assert_eq!(moved, format!("organized/1980/1980-ca_SCAN_0001_1.{ext}"));
+                assert_eq!(said(&moved).as_deref(), Some("rosa bühler;Hans"));
+
+                // Renaming a person writes the new spelling into the file.
+                let r = crate::people::rename(&state.db, "HANS", "Hänsli", false)
+                    .await
+                    .unwrap();
+                assert!(!r.collides);
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(said(&moved).as_deref(), Some("rosa bühler;Hänsli"));
+
+                // Writing the archive in another format keeps them.
+                let other = if format == ArchiveFormat::Png {
+                    ArchiveFormat::Tiff
+                } else {
+                    ArchiveFormat::Png
+                };
+                assert!(convert(&state, &get().await, other).await.unwrap());
+                let converted = get().await.organized_path.unwrap();
+                assert!(converted.ends_with(other.ext()));
+                assert_eq!(said(&converted).as_deref(), Some("rosa bühler;Hänsli"));
+
+                // Nobody left: nothing of them is in the file.
+                assert_eq!(set(&[]).await, converted);
+                assert_eq!(said(&converted), None);
+                let bytes = std::fs::read(out.join(&converted)).unwrap();
+                let utf16: Vec<u8> = "Hänsli".encode_utf16().flat_map(u16::to_le_bytes).collect();
+                for gone in ["Hänsli".as_bytes(), utf16.as_slice(), "bühler".as_bytes()] {
+                    assert!(!bytes.windows(gone.len()).any(|w| w == gone));
+                }
                 state.db.close().await;
             });
             std::fs::remove_dir_all(&root).unwrap();

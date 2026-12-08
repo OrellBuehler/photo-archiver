@@ -26,12 +26,20 @@ import {
   clearHistory,
   goToStep,
   getImage,
+  addPeople,
+  linkBack,
   manualCrop,
+  pairBacks,
+  removePeople,
+  renamePerson,
+  setPeople,
+  unlinkBack,
   updateImage,
   updateSettings,
   convertiblePhotos,
 } from './api'
 import type { Precision } from './dates'
+import { cleanName, nameKey, withNames } from './people'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
@@ -59,6 +67,7 @@ const emptyCounts: FilterCounts = {
   statuses: [],
   steps: [],
   folders: [],
+  people: [],
   total: 0,
   split_scans: 0,
 }
@@ -67,7 +76,7 @@ const PAGE = 120
 
 export type View = 'grid' | 'loupe' | 'duplicates'
 export type InspectorTab = 'info' | 'restore'
-export type MetaField = 'title' | 'caption' | 'year' | 'folder'
+export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people'
 
 export const SORTS = [
   { key: 'newest', label: 'Newest first' },
@@ -113,6 +122,8 @@ export interface Toast {
   id: number
   kind: 'info' | 'success' | 'error'
   text: string
+  /// One thing to do about it, such as taking back what was just done.
+  action?: { label: string; run: () => void }
 }
 
 export interface ConfirmRequest {
@@ -120,7 +131,9 @@ export interface ConfirmRequest {
   message: string
   confirmLabel: string
   danger: boolean
-  resolve: (ok: boolean) => void
+  /// A second way to say yes, next to the main one.
+  alt?: string
+  resolve: (answer: boolean | 'alt') => void
 }
 
 export interface MenuItem {
@@ -194,6 +207,8 @@ class AppStore {
   lastMeta = $state<Dating | null>(loadLastMeta())
   /// Which inspector field to focus once the next photo's form mounts.
   refocus = $state<MetaField | null>(null)
+  /// The large view shows the back of each print that has one, until it is left.
+  showBack = $state(false)
 
   tasks = $state<Task[]>([])
   activeTask = $state<ActiveTask | null>(null)
@@ -234,6 +249,11 @@ class AppStore {
     return this.cropping || this.splitting
   }
 
+  /// The large view is showing the back of the focused print.
+  get seeingBack() {
+    return this.view === 'loupe' && this.showBack && this.focused?.back_id != null
+  }
+
   get hasPlace() {
     const f = this.filters
     return (
@@ -242,6 +262,7 @@ class AppStore {
       f.month != null ||
       f.status != null ||
       f.folder != null ||
+      f.person != null ||
       f.year_unknown ||
       !!f.split ||
       f.parent != null
@@ -259,6 +280,7 @@ class AppStore {
     if (f.parent != null) return this.scanName ? `Photos from ${this.scanName}` : 'Photos from one scan'
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
+    if (f.person) return f.person
     if (f.year_unknown) return 'Needs a date'
     if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
@@ -325,12 +347,16 @@ class AppStore {
     this.editField('caption')
   }
 
+  editPeople() {
+    this.editField('people')
+  }
+
   // ── Feedback ────────────────────────────────────────────────────────────────
 
-  toast(text: string, kind: Toast['kind'] = 'info') {
+  toast(text: string, kind: Toast['kind'] = 'info', action?: Toast['action']) {
     const id = ++this.toastSeq
-    this.toasts = [...this.toasts, { id, kind, text }]
-    setTimeout(() => this.dismissToast(id), kind === 'error' ? 8000 : 4000)
+    this.toasts = [...this.toasts, { id, kind, text, action }]
+    setTimeout(() => this.dismissToast(id), kind === 'error' ? 8000 : action ? 8000 : 4000)
   }
 
   dismissToast(id: number) {
@@ -341,7 +367,13 @@ class AppStore {
     this.toast(String(e), 'error')
   }
 
-  confirm(opts: { title: string; message: string; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
+  confirm(opts: {
+    title: string
+    message: string
+    confirmLabel?: string
+    danger?: boolean
+    alt?: string
+  }): Promise<boolean | 'alt'> {
     this.confirmRequest?.resolve(false)
     return new Promise((resolve) => {
       this.confirmRequest = {
@@ -349,9 +381,10 @@ class AppStore {
         message: opts.message,
         confirmLabel: opts.confirmLabel ?? 'Confirm',
         danger: opts.danger ?? false,
-        resolve: (ok) => {
+        alt: opts.alt,
+        resolve: (answer) => {
           this.confirmRequest = null
-          resolve(ok)
+          resolve(answer)
         },
       }
     })
@@ -639,6 +672,7 @@ class AppStore {
     const target = id ?? this.focusedId ?? this.images[0]?.id
     if (target == null) return
     if (this.images.find((i) => i.id === target)?.parts) return this.toast('This scan is split into photos. Rejoin them to crop it.')
+    this.showBack = false
     this.openLoupe(target)
     this.splitting = false
     this.cropping = true
@@ -651,6 +685,8 @@ class AppStore {
     if (target == null) return
     const img = this.images.find((i) => i.id === target)
     if (img && img.parts > 0) return this.toast('This scan is already split. Rejoin its photos to split it again.')
+    if (img?.back_id != null) return this.toast('This print has a back. Unlink it to split the scan.')
+    this.showBack = false
     this.openLoupe(target)
     this.cropping = false
     this.splitting = true
@@ -674,16 +710,21 @@ class AppStore {
   async deleteTargets() {
     const ids = this.targetIds
     if (!ids.length) return
-    const ok = await this.confirm({
+    const backs = ids.filter((id) => this.images.find((i) => i.id === id)?.back_id != null).length
+    const answer = await this.confirm({
       title: `Remove ${plural(ids.length, 'photo')}?`,
       message:
-        'They leave the library and their copies in the archive are deleted. The original scans are not touched — a rescan brings them back.',
+        'They leave the library and their copies in the archive are deleted. The original scans are not touched — a rescan brings them back.' +
+        (backs
+          ? ` ${backs === 1 ? 'One has a back' : `${backs} have a back`}: it goes back to the inbox as a scan of its own, unless you remove it too.`
+          : ''),
       confirmLabel: 'Remove',
       danger: true,
+      alt: backs ? (backs === 1 ? 'Remove its back too' : 'Remove their backs too') : undefined,
     })
-    if (!ok) return
+    if (!answer) return
     try {
-      const n = await bulkDelete(ids)
+      const n = await bulkDelete(ids, answer === 'alt')
       this.clearSelection()
       await this.refresh()
       this.toast(`Removed ${plural(n, 'photo')}`)
@@ -767,6 +808,95 @@ class AppStore {
     }
   }
 
+  /// Make `names` the people on one photo. The photo stays in view even if this
+  /// takes it out of the person being shown.
+  async setPeople(image: Image, names: string[]) {
+    try {
+      await setPeople(image.id, names)
+      await this.refresh({ ...image, people: names })
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Put `names` on every target, after the people already on them.
+  async addPeopleTargets(names: string[]) {
+    const ids = this.targetIds
+    if (!ids.length || !names.length) return false
+    try {
+      await addPeople(ids, names)
+      await this.refresh()
+      this.toast(`Added ${names.join(', ')} to ${plural(ids.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Take `names` off every target.
+  async removePeopleTargets(names: string[]) {
+    const ids = this.targetIds
+    if (!ids.length || !names.length) return false
+    try {
+      await removePeople(ids, names)
+      await this.refresh()
+      this.toast(`Took ${names.join(', ')} off ${plural(ids.length, 'photo')}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// The photo before this one in the list.
+  previousOf(id: number | null): Image | null {
+    const idx = this.images.findIndex((i) => i.id === id)
+    return idx > 0 ? this.images[idx - 1] : null
+  }
+
+  /// Put the people of the photo before this one on it, and say whose they were.
+  async samePeople() {
+    const image = this.focused
+    if (!image || this.selected.size > 1 || image.parts > 0) return
+    const prev = this.previousOf(image.id)
+    if (!prev) return this.toast('There is no photo before this one')
+    const from = prev.title ?? prev.scan_id ?? prev.filename
+    if (!prev.people.length) return this.toast(`Nobody is on the photo before this one (${from})`)
+    const next = withNames(image.people, prev.people)
+    if (next.length === image.people.length) return this.toast(`${prev.people.join(', ')} from ${from} ${prev.people.length === 1 ? 'is' : 'are'} on this photo already`)
+    await this.setPeople(image, next)
+    this.toast(`Added ${prev.people.join(', ')} from the photo before (${from})`, 'success')
+  }
+
+  /// Spell a person differently on every photo. A name somebody else has
+  /// already merges the two, after asking.
+  async renamePerson(from: string, to: string) {
+    const name = cleanName(to)
+    if (!name || name === from) return false
+    try {
+      let r = await renamePerson(from, name, false)
+      if (r.collides) {
+        const ok = await this.confirm({
+          title: `Merge ${from} into ${r.name}?`,
+          message: `${r.name} is somebody you have already. Merging makes them one person, spelled “${name}”, on all their photos. ${from} is on ${plural(r.photos, 'photo')}.`,
+          confirmLabel: 'Merge',
+        })
+        if (!ok) return false
+        r = await renamePerson(from, name, true)
+      }
+      if (this.filters.person && nameKey(this.filters.person) === nameKey(from)) {
+        this.filters = { ...this.filters, person: r.name }
+      }
+      await this.refresh()
+      this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
   /// Change what is given for the targets; a null title or caption is left as it is.
   async editTargets(
     year: number | null,
@@ -805,8 +935,18 @@ class AppStore {
     }
   }
 
-  async rotateTargets(clockwise: boolean) {
-    const ids = this.targetIds
+  /// Turn the scan of the back of a print, which is filed turned the same way.
+  rotateBack(front: Image, clockwise: boolean) {
+    return front.back_id == null ? undefined : this.rotateIds([front.back_id], clockwise)
+  }
+
+  /// Rotate the selection, or the back of the print the large view is showing.
+  rotateTargets(clockwise: boolean) {
+    const back = this.seeingBack ? this.focused?.back_id : null
+    return this.rotateIds(back != null ? [back] : this.targetIds, clockwise)
+  }
+
+  private async rotateIds(ids: number[], clockwise: boolean) {
     if (!ids.length) return
     try {
       const n = await bulkRotate(ids, clockwise)
@@ -815,6 +955,148 @@ class AppStore {
       if (n < ids.length) this.toast(`${plural(ids.length - n, 'photo')} could not be rotated`, 'error')
     } catch (e) {
       this.fail(e)
+    }
+  }
+
+  // ── Backs of prints ─────────────────────────────────────────────────────────
+
+  /// Flip the large view between a print and its back. From the grid, open the
+  /// large view on the back.
+  flip(id?: number) {
+    if (this.editing || this.view === 'duplicates') return
+    if (this.view === 'loupe' && this.showBack) {
+      this.showBack = false
+      return
+    }
+    if (this.view !== 'loupe' && id == null && this.selected.size > 1) return
+    const img = id != null ? this.images.find((i) => i.id === id) : this.focused
+    if (!img) return
+    if (img.back_id == null) return this.toast('This photo has no back linked')
+    this.showBack = true
+    if (this.view !== 'loupe') this.openLoupe(img.id)
+  }
+
+  /// The selected photos in the order the grid lists them.
+  get selectedInOrder(): Image[] {
+    return this.images.filter((i) => this.selected.has(i.id))
+  }
+
+  /// Whether a photo can be a print with a back, or a back.
+  loose(img: Image) {
+    return img.parts === 0 && img.back_id == null && img.back_of == null
+  }
+
+  private named(img: Image) {
+    return img.title ?? img.scan_id ?? img.filename
+  }
+
+  /// Make `back` the back of `front`: a scan of the other side of the print.
+  async linkBack(front: Image, back: Image) {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    if (front.id === back.id) return this.toast('A photo cannot be its own back', 'error')
+    if (!this.loose(front) || !this.loose(back)) {
+      return this.toast('A scan that was split, or that already has a back or is one, cannot be linked', 'error')
+    }
+    if (back.organized_path) {
+      const ok = await this.confirm({
+        title: 'Use a filed scan as a back?',
+        message: `${this.named(back)} has a copy in the archive. A back is only filed as a copy of its scan next to its print, so that copy and every step on it are removed. The scan itself is not touched.`,
+        confirmLabel: 'Use as a back',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    try {
+      await linkBack(front.id, back.id)
+      invalidateThumb(back.id)
+      this.click(front.id)
+      await this.refresh()
+      this.toast(`${this.named(back)} is now the back of ${this.named(front)}`, 'success', {
+        label: 'Unlink',
+        run: () => this.unlinkBack(front.id),
+      })
+    } catch (e) {
+      this.fail(e)
+      await this.refresh()
+    }
+  }
+
+  /// With two photos selected: the second, in the grid's order, is the back of the first.
+  linkSelected(swap = false) {
+    const [a, b] = this.selectedInOrder
+    if (this.selected.size !== 2 || !a || !b) return
+    return swap ? this.linkBack(b, a) : this.linkBack(a, b)
+  }
+
+  /// The photo is the back of the one before it in the list.
+  linkToPrevious(image: Image) {
+    const prev = this.previousOf(image.id)
+    if (!prev) return this.toast('There is no photo before this one')
+    return this.linkBack(prev, image)
+  }
+
+  /// The back is a photo of its own again, in the inbox.
+  async unlinkBack(frontId: number) {
+    const back = this.images.find((i) => i.id === frontId)?.back_id
+    try {
+      await unlinkBack(frontId)
+      if (back != null) invalidateThumb(back)
+      this.showBack = false
+      this.thumbVersion++
+      await this.refresh()
+      this.toast('Unlinked: the back is a photo of its own again, in the inbox', 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Every second selected scan becomes the back of the one before it.
+  async pairSelected() {
+    if (this.busy) return this.toast('Wait for the restore to finish first')
+    const chosen = this.selected
+    if (chosen.size < 2 || chosen.size % 2) return this.toast('Select an even number of scans to pair them')
+    try {
+      const order = (await listImageIds(this.filters)).filter((id) => chosen.has(id))
+      const photos = new Map(this.images.map((i) => [i.id, i]))
+      const blocked = order.filter((id) => {
+        const img = photos.get(id)
+        return img && !this.loose(img)
+      })
+      if (blocked.length) {
+        return this.toast(`${plural(blocked.length, 'selected photo')} cannot be paired: split scans, and photos that have a back or are one`, 'error')
+      }
+      const pairs = order.length / 2
+      const what = pairs === 1 ? '1 print with its back' : `${pairs} prints with their backs`
+      const [first, second] = [photos.get(order[0]), photos.get(order[1])]
+      const filed = order.filter((id, i) => i % 2 === 1 && photos.get(id)?.organized_path).length
+      const ok = await this.confirm({
+        title: `Pair ${what}?`,
+        message:
+          'In the order of the grid, every second scan becomes the back of the one before it' +
+          (first && second ? `: ${this.named(second)} the back of ${this.named(first)}, and so on.` : '.') +
+          ' The backs leave the grid and are shown with their prints. ' +
+          (filed ? `${plural(filed, 'back')} already filed lose that copy. ` : '') +
+          'Sort by file name first if the scans are numbered in the order the scanner made them.',
+        confirmLabel: `Pair ${pairs}`,
+      })
+      if (!ok) return
+      await pairBacks(order)
+      const fronts = order.filter((_, i) => i % 2 === 0)
+      for (const id of order.filter((_, i) => i % 2 === 1)) invalidateThumb(id)
+      this.clearSelection()
+      this.click(fronts[0])
+      await this.refresh()
+      this.toast(`Paired ${what}`, 'success', {
+        label: 'Undo',
+        run: async () => {
+          for (const id of fronts) await unlinkBack(id).catch(() => null)
+          this.bustThumbs()
+          await this.refresh()
+        },
+      })
+    } catch (e) {
+      this.fail(e)
+      await this.refresh()
     }
   }
 

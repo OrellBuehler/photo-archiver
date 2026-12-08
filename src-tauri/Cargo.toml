@@ -46,6 +46,7 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 ndarray = "0.17"
 ureq = "3"
 image_hasher = "3"
+unicode-normalization = "0.1"
 # Pure-Rust HEIC/HEIF (iPhone photos); see heic.rs for why this one.
 zune-heic = "0.5"
 moxcms = "0.9"

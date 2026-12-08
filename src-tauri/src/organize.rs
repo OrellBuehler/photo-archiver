@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::dates::{PhotoDate, Precision};
 use crate::exif;
-use crate::imaging::{open_oriented, save_rgb, ArchiveFormat};
+use crate::imaging::{open_oriented, open_turned, save_rgb, ArchiveFormat};
 
 /// Photos are restored in parallel. Creating a folder for one while pruning the
 /// emptied folder of another must not interleave, so both take this lock.
@@ -56,6 +56,7 @@ pub fn organize(
     album: Option<&str>,
     date: PhotoDate,
     caption: Option<&str>,
+    people: &[String],
     base_name: &str,
     format: ArchiveFormat,
 ) -> Result<String> {
@@ -87,8 +88,59 @@ pub fn organize(
         }
     }
 
-    exif::write_provenance(&dest, source_rel, date, caption);
+    exif::write_provenance(&dest, source_rel, date, caption, people);
     Ok(rel)
+}
+
+/// Where the copy of a print's back goes: next to the print, in its folder, under
+/// its name with `_back` before the extension.
+pub fn back_rel(front_rel: &str) -> String {
+    let name = front_rel.rfind('/').map_or(0, |s| s + 1);
+    let dot = front_rel[name..]
+        .rfind('.')
+        .map_or(front_rel.len(), |d| name + d);
+    format!("{}_back{}", &front_rel[..dot], &front_rel[dot..])
+}
+
+/// Write the copy of a print's back to `dest`, in the format its name says, turned
+/// `turn` quarter turns clockwise. It carries the print's date, so a library puts
+/// the two side by side, and where it came from; the caption and the people are
+/// the print's. A JPEG scan that needs no turning is copied as it is.
+pub fn file_back(
+    source_abs: &Path,
+    source_rel: &str,
+    dest: &Path,
+    date: PhotoDate,
+    turn: i64,
+) -> Result<()> {
+    let is_jpeg = source_abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let upright = exif::read_orientation(source_abs).map_or(true, |o| o <= 1);
+    let copy_as_is = ArchiveFormat::of(dest) == ArchiveFormat::Jpeg
+        && is_jpeg
+        && upright
+        && turn.rem_euclid(4) == 0;
+    let decoded = if copy_as_is {
+        None
+    } else {
+        Some(open_turned(source_abs, turn)?)
+    };
+    {
+        let _tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match &decoded {
+            Some(img) => save_rgb(img, dest)?,
+            None => {
+                std::fs::copy(source_abs, dest)?;
+            }
+        }
+    }
+    exif::write_provenance(dest, source_rel, date, None, &[]);
+    Ok(())
 }
 
 /// Keep an album folder name to a single safe path segment.
@@ -137,6 +189,7 @@ pub fn move_file(output_dir: &Path, from_rel: &str, to_rel: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imaging::open_rgb;
 
     fn date(year: Option<i64>, month: Option<i64>, precision: Precision) -> PhotoDate {
         PhotoDate::new(year, month, precision)
@@ -267,6 +320,73 @@ mod tests {
     }
 
     #[test]
+    fn the_back_of_a_print_is_filed_as_it_is_shown() {
+        use image::{Rgb, RgbImage};
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+
+        let dir = std::env::temp_dir().join(format!("pa_org_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = RgbImage::from_pixel(40, 30, Rgb([60, 90, 120]));
+        img.put_pixel(0, 0, Rgb([250, 10, 10]));
+        let june = date(Some(1978), Some(6), Precision::Exact);
+        let near = |p: &image::Rgb<u8>| p[0] > 200 && p[1] < 60;
+
+        // A scan that is upright is copied as it is, and turned if asked.
+        let upright = dir.join("SCAN_0002.jpg");
+        save_rgb(&img, &upright).unwrap();
+        let plain = dir.join("plain_back.jpg");
+        file_back(&upright, "1978/SCAN_0002.jpg", &plain, june, 0).unwrap();
+        assert_eq!(
+            open_rgb(&plain).unwrap().into_raw(),
+            open_rgb(&upright).unwrap().into_raw()
+        );
+        let right = dir.join("right_back.jpg");
+        file_back(&upright, "1978/SCAN_0002.jpg", &right, june, 1).unwrap();
+        let turned = open_rgb(&right).unwrap();
+        assert_eq!(turned.dimensions(), (30, 40));
+        assert!(near(turned.get_pixel(29, 0)));
+
+        // One the scanner says lies on its side is filed upright, with no tag left to turn it again.
+        let sideways = dir.join("SCAN_0004.jpg");
+        save_rgb(&img, &sideways).unwrap();
+        let mut md = Metadata::new();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(&sideways).unwrap();
+        let filed = dir.join("sideways_back.jpg");
+        file_back(&sideways, "1978/SCAN_0004.jpg", &filed, june, 0).unwrap();
+        assert_eq!(crate::exif::read_orientation(&filed), None);
+        let shown = open_rgb(&filed).unwrap();
+        assert_eq!(shown.dimensions(), (30, 40));
+        assert!(near(shown.get_pixel(29, 0)));
+
+        // In the format the name says, with the print's date and where it came from.
+        for format in [ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let dest = dir.join(format!("other_back.{}", format.ext()));
+            file_back(&upright, "1978/SCAN_0002.jpg", &dest, june, 2).unwrap();
+            let rotated = open_rgb(&dest).unwrap();
+            assert_eq!(rotated.dimensions(), (40, 30));
+            assert!(near(rotated.get_pixel(39, 29)));
+            assert_eq!(ArchiveFormat::of(&dest), format);
+        }
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&plain).unwrap());
+        let tags = ::exif::Reader::new()
+            .read_from_container(&mut reader)
+            .unwrap();
+        let get = |tag| match &tags.get_field(tag, ::exif::In::PRIMARY).unwrap().value {
+            ::exif::Value::Ascii(v) => String::from_utf8_lossy(&v[0]).into_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(get(::exif::Tag::DateTimeOriginal), "1978:06:01 00:00:00");
+        assert_eq!(
+            get(::exif::Tag::ImageDescription),
+            "Source: 1978/SCAN_0002.jpg"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_scan_is_filed_in_the_format_asked_for() {
         use image::{Rgb, RgbImage};
         use little_exif::exif_tag::ExifTag;
@@ -293,6 +413,7 @@ mod tests {
             None,
             june,
             None,
+            &[],
             "a_1",
             ArchiveFormat::Jpeg,
         )
@@ -312,6 +433,7 @@ mod tests {
                 None,
                 june,
                 None,
+                &[],
                 "a_1",
                 format,
             )

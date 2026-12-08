@@ -22,6 +22,7 @@ pub fn read_orientation(path: &Path) -> Option<u16> {
 
 const DOCUMENT_NAME: u16 = 0x010d;
 const XP_COMMENT: u16 = 0x9c9c;
+const XP_KEYWORDS: u16 = 0x9c9e;
 const XP_SUBJECT: u16 = 0x9c9f;
 const XMP_TIFF_TAG: u16 = 0x02bc;
 const XMP_JPEG_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -51,16 +52,50 @@ fn escape_xml(text: &str) -> String {
     out
 }
 
-/// An XMP packet that holds the caption as `dc:description`, the property
-/// photo libraries read as a photo's description.
-fn xmp_packet(caption: &str) -> Vec<u8> {
-    let text = escape_xml(caption);
+/// One XMP property that holds a list of texts.
+fn xmp_list(property: &str, kind: &str, items: impl IntoIterator<Item = String>) -> String {
+    let items: String = items
+        .into_iter()
+        .map(|item| format!("<rdf:li>{}</rdf:li>", escape_xml(&item)))
+        .collect();
+    format!("<{property}><rdf:{kind}>{items}</rdf:{kind}></{property}>\n")
+}
+
+/// An XMP packet with the caption as `dc:description`, the property photo
+/// libraries read as a photo's description, and the people as
+///  - `dc:subject`, the keywords almost every program reads (Windows and Apple
+///    Photos show them as tags, digiKam as tags),
+///  - `Iptc4xmpExt:PersonInImage`, the property made for the people in a photo,
+///  - `digiKam:TagsList`, the tags Immich imports (it does not read `dc:subject`).
+///
+/// A tag list is a path, so a `/` in a name must not be one there.
+fn xmp_packet(caption: Option<&str>, people: &[String]) -> Vec<u8> {
+    let mut namespaces = String::from(" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
+    let mut props = String::new();
+    if let Some(caption) = caption {
+        let text = escape_xml(caption);
+        props.push_str(&format!(
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{text}</rdf:li></rdf:Alt></dc:description>\n"
+        ));
+    }
+    if !people.is_empty() {
+        namespaces.push_str(" xmlns:Iptc4xmpExt=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\"");
+        namespaces.push_str(" xmlns:digiKam=\"http://www.digikam.org/ns/1.0/\"");
+        let names = || people.iter().cloned();
+        props.push_str(&xmp_list("dc:subject", "Bag", names()));
+        props.push_str(&xmp_list("Iptc4xmpExt:PersonInImage", "Bag", names()));
+        props.push_str(&xmp_list(
+            "digiKam:TagsList",
+            "Seq",
+            names().map(|n| n.replace('/', "\u{2215}")),
+        ));
+    }
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
          <x:xmpmeta xmlns:x=\"adobe:ns:meta/\" {XMP_OWNER}>\n\
          <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
-         <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{text}</rdf:li></rdf:Alt></dc:description>\n\
+         <rdf:Description rdf:about=\"\"{namespaces}>\n\
+         {props}\
          </rdf:Description>\n\
          </rdf:RDF>\n\
          </x:xmpmeta>\n\
@@ -208,7 +243,10 @@ fn write_jpeg(
     }
     if let (Some(packet), false) = (packet, head.foreign) {
         let len = XMP_JPEG_HEADER.len() + packet.len() + 2;
-        ensure!(len <= 0xffff, "caption too long for an XMP segment");
+        ensure!(
+            len <= 0xffff,
+            "caption and people too long for an XMP segment"
+        );
         let mut segment = vec![0xff, 0xe1];
         segment.extend_from_slice(&(len as u16).to_be_bytes());
         segment.extend_from_slice(XMP_JPEG_HEADER);
@@ -292,7 +330,17 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// `ImageDescription` do: in XMP as `dc:description` (UTF-8, in every format)
 /// and in the UTF-16 Windows tags `XPComment` and `XPSubject`, since Windows reads
 /// `ImageDescription` as ANSI text.
-pub fn write_provenance(path: &Path, source: &str, date: PhotoDate, caption: Option<&str>) {
+///
+/// The people go into the same XMP packet (see `xmp_packet`) and, `;` between
+/// them, into `XPKeywords`, which Windows shows as the photo's tags. Without
+/// people this app's own `XPKeywords` and keywords are taken out again.
+pub fn write_provenance(
+    path: &Path,
+    source: &str,
+    date: PhotoDate,
+    caption: Option<&str>,
+    people: &[String],
+) {
     use little_exif::exif_tag::ExifTag;
     use little_exif::ifd::ExifTagGroup;
     use little_exif::metadata::Metadata;
@@ -317,7 +365,18 @@ pub fn write_provenance(path: &Path, source: &str, date: PhotoDate, caption: Opt
                 .starts_with(b"Photo Archiver")
         });
     md.set_tag(ExifTag::UnknownSTRING(note.clone(), DOCUMENT_NAME, group));
-    let xmp = caption.map(xmp_packet);
+    let xmp = (caption.is_some() || !people.is_empty()).then(|| xmp_packet(caption, people));
+    if people.is_empty() {
+        if ours {
+            md.remove_tag(unknown_bytes(XP_KEYWORDS));
+        }
+    } else {
+        md.set_tag(ExifTag::UnknownINT8U(
+            utf16le(&people.join(";")),
+            XP_KEYWORDS,
+            group,
+        ));
+    }
     match caption {
         Some(caption) => {
             md.set_tag(ExifTag::ImageDescription(caption.to_string()));
@@ -509,6 +568,7 @@ mod tests {
             "a/1.jpg",
             date(Some(1978), Some(6), Precision::Exact),
             None,
+            &[],
         );
         assert_eq!(
             read(),
@@ -520,6 +580,7 @@ mod tests {
             "a/1.jpg",
             date(Some(1975), None, Precision::Circa),
             None,
+            &[],
         );
         assert_eq!(
             read(),
@@ -534,6 +595,7 @@ mod tests {
             "a/1.jpg",
             date(Some(1975), None, Precision::Decade),
             None,
+            &[],
         );
         assert_eq!(
             read(),
@@ -549,6 +611,7 @@ mod tests {
             "a/1.jpg",
             date(Some(1975), None, Precision::Exact),
             None,
+            &[],
         );
         assert_eq!(
             read(),
@@ -584,6 +647,7 @@ mod tests {
                 "1978/a.jpg",
                 PhotoDate::new(Some(1978), Some(6), Precision::Exact),
                 None,
+                &[],
             );
             assert_eq!(
                 text(&path, ::exif::Tag::DateTimeOriginal),
@@ -603,6 +667,7 @@ mod tests {
                 "1978/a.jpg",
                 PhotoDate::new(Some(1975), None, Precision::Circa),
                 None,
+                &[],
             );
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
@@ -726,7 +791,7 @@ mod tests {
         for format in ALL {
             let path = filed(&dir, format);
             let before = crate::imaging::open_rgb(&path).unwrap();
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
 
             // What libraries show as the description is the caption, line break and umlauts included.
             assert_eq!(
@@ -781,10 +846,10 @@ mod tests {
         let stamp = |s: &str| Some(s.to_string());
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
             let with = pixel_bytes(&path);
             // A caption of blanks is none.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(" \n "));
+            write_provenance(&path, "1978/a.jpg", circa(), Some(" \n "), &[]);
 
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
@@ -804,8 +869,8 @@ mod tests {
             assert_eq!(pixel_bytes(&path), with, "{format:?}");
 
             // Set again, changed, and gone again: always one description, one packet.
-            write_provenance(&path, "1978/a.jpg", circa(), Some("Erste"));
-            write_provenance(&path, "1978/a.jpg", circa(), Some("Zweite ö"));
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Erste"), &[]);
+            write_provenance(&path, "1978/a.jpg", circa(), Some("Zweite ö"), &[]);
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
                 stamp("Zweite ö"),
@@ -829,7 +894,7 @@ mod tests {
             let pixels = pixel_bytes(&path);
             let decoded = crate::imaging::open_rgb(&path).unwrap();
             for caption in [Some("Oma"), Some(CAPTION), None, Some("Opa")] {
-                write_provenance(&path, "1978/a.jpg", circa(), caption);
+                write_provenance(&path, "1978/a.jpg", circa(), caption, &[]);
                 assert_eq!(pixel_bytes(&path), pixels, "{format:?} {caption:?}");
                 assert_eq!(
                     crate::imaging::open_rgb(&path).unwrap(),
@@ -847,7 +912,7 @@ mod tests {
         let dir = scratch("exif_order");
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
             let mut bytes = std::fs::read(&path).unwrap();
             let tiff: Vec<u8> = match format {
                 ArchiveFormat::Tiff => bytes,
@@ -882,7 +947,7 @@ mod tests {
         let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
         for format in ALL {
             let path = filed(&dir, format);
-            write_provenance(&path, "1978/a.jpg", circa(), None);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
             match format {
                 ArchiveFormat::Jpeg => {
                     let mut jpg = std::fs::read(&path).unwrap();
@@ -918,14 +983,14 @@ mod tests {
             assert_eq!(xmp_of(&path), [foreign], "{format:?} before");
 
             // The caption still goes to EXIF; theirs stays, and this app adds no second packet.
-            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION));
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
             assert_eq!(
                 text(&path, ::exif::Tag::ImageDescription),
                 Some(CAPTION.to_string()),
                 "{format:?}"
             );
             assert_eq!(xmp_of(&path), [foreign], "{format:?} with a caption");
-            write_provenance(&path, "1978/a.jpg", circa(), None);
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
             assert_eq!(xmp_of(&path), [foreign], "{format:?} cleared");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -943,7 +1008,7 @@ mod tests {
         ));
         md.write_to_file(&path).unwrap();
         // A file this app has not written: no caption, nothing taken away.
-        write_provenance(&path, "a.jpg", circa(), None);
+        write_provenance(&path, "a.jpg", circa(), None, &[]);
         assert_eq!(
             windows_text(&raw(&path, XP_COMMENT).unwrap()),
             "Kommentar von Hand"
@@ -951,10 +1016,166 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn people_go_where_photo_libraries_read_them_and_come_out_again() {
+        let dir = scratch("exif_people");
+        let stamp = |s: &str| Some(s.to_string());
+        let who = names(&["Rosa Bühler", "Hans & Co <Maler>", "Anna/Marie", "Zoë 😀"]);
+        for format in ALL {
+            let path = filed(&dir, format);
+            let bare = pixel_bytes(&path);
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who);
+
+            // Windows shows these as the tags, `;` between them.
+            assert_eq!(
+                windows_text(&raw(&path, XP_KEYWORDS).unwrap()),
+                "Rosa Bühler;Hans & Co <Maler>;Anna/Marie;Zoë 😀",
+                "{format:?}"
+            );
+            let xmp = xmp_of(&path);
+            assert_eq!(xmp.len(), 1, "{format:?}");
+            let items = |tag: &str| {
+                let start = xmp[0]
+                    .find(&format!("<{tag}>"))
+                    .unwrap_or_else(|| panic!("{tag}"));
+                let end = xmp[0].find(&format!("</{tag}>")).unwrap();
+                xmp[0][start..end]
+                    .split("<rdf:li>")
+                    .skip(1)
+                    .map(|i| i.split("</rdf:li>").next().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let escaped = [
+                "Rosa Bühler",
+                "Hans &amp; Co &lt;Maler&gt;",
+                "Anna/Marie",
+                "Zoë 😀",
+            ];
+            assert_eq!(items("dc:subject"), escaped, "{format:?}");
+            assert_eq!(items("Iptc4xmpExt:PersonInImage"), escaped, "{format:?}");
+            // A tag list is a path: a slash in a name is not one there.
+            assert_eq!(
+                items("digiKam:TagsList"),
+                [
+                    "Rosa Bühler",
+                    "Hans &amp; Co &lt;Maler&gt;",
+                    "Anna\u{2215}Marie",
+                    "Zoë 😀"
+                ],
+                "{format:?}"
+            );
+            assert!(xmp[0]
+                .contains("xmlns:Iptc4xmpExt=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\""));
+            assert!(xmp[0].contains("xmlns:digiKam=\"http://www.digikam.org/ns/1.0/\""));
+            // The caption, the note and the scanner's tag are all still there.
+            assert!(xmp[0].contains("<dc:description>"), "{format:?}");
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp(CAPTION),
+                "{format:?}"
+            );
+            assert_eq!(
+                raw(&path, DOCUMENT_NAME),
+                Some(b"Source: 1978/a.jpg; date: circa 1975".to_vec()),
+                "{format:?}"
+            );
+            assert_eq!(text(&path, ::exif::Tag::Make), stamp("Epson"), "{format:?}");
+            assert_eq!(pixel_bytes(&path), bare, "{format:?}");
+
+            // One name less: the file says so, and the caption stays.
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &who[..1]);
+            assert_eq!(
+                windows_text(&raw(&path, XP_KEYWORDS).unwrap()),
+                "Rosa Bühler",
+                "{format:?}"
+            );
+            assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
+            assert!(!xmp_of(&path)[0].contains("Maler"), "{format:?}");
+            assert!(xmp_of(&path)[0].contains("<dc:description>"), "{format:?}");
+
+            // People without a caption: a packet of their own, the note as the description.
+            write_provenance(&path, "1978/a.jpg", circa(), None, &who[..2]);
+            assert!(!xmp_of(&path)[0].contains("<dc:description>"), "{format:?}");
+            assert!(xmp_of(&path)[0].contains("Maler"), "{format:?}");
+            assert_eq!(
+                text(&path, ::exif::Tag::ImageDescription),
+                stamp("Source: 1978/a.jpg; date: circa 1975"),
+                "{format:?}"
+            );
+
+            // None left: nothing of them is in the file.
+            write_provenance(&path, "1978/a.jpg", circa(), Some(CAPTION), &[]);
+            assert_eq!(raw(&path, XP_KEYWORDS), None, "{format:?}");
+            assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
+            for gone in ["subject", "PersonInImage", "TagsList"] {
+                assert!(!xmp_of(&path)[0].contains(gone), "{format:?} {gone}");
+            }
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+            assert!(xmp_of(&path).is_empty(), "{format:?}");
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.windows(5).any(|w| w == b"Maler"), "{format:?}");
+            assert!(
+                !bytes.windows(6).any(|w| w == "Bühler".as_bytes()),
+                "{format:?}"
+            );
+            assert_eq!(pixel_bytes(&path), bare, "{format:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_house_of_people_and_caption_fits_in_one_xmp_segment() {
+        let dir = scratch("exif_people_full");
+        let who: Vec<String> = (0..crate::people::MAX_PER_PHOTO)
+            .map(|n| format!("{n:02}{}", "&".repeat(crate::people::MAX_NAME - 2)))
+            .collect();
+        let caption = "&".repeat(crate::db::MAX_CAPTION);
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        write_provenance(&path, "1978/a.jpg", circa(), Some(&caption), &who);
+        assert_eq!(xmp_of(&path).len(), 1);
+        assert!(xmp_of(&path)[0].len() < 0xffff - 40);
+        assert_eq!(
+            windows_text(&raw(&path, XP_KEYWORDS).unwrap())
+                .split(';')
+                .count(),
+            who.len()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn people_do_not_touch_xmp_or_keywords_somebody_else_wrote() {
+        let dir = scratch("exif_people_foreign");
+        let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:subject><rdf:Bag><rdf:li>Urlaub</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        let mut jpg = std::fs::read(&path).unwrap();
+        let at = scan_jpeg(&jpg).unwrap().insert_at;
+        let mut segment = vec![0xff, 0xe1];
+        let len = XMP_JPEG_HEADER.len() + foreign.len() + 2;
+        segment.extend_from_slice(&(len as u16).to_be_bytes());
+        segment.extend_from_slice(XMP_JPEG_HEADER);
+        segment.extend_from_slice(foreign.as_bytes());
+        jpg.splice(at..at, segment);
+        std::fs::write(&path, jpg).unwrap();
+
+        write_provenance(&path, "1978/a.jpg", circa(), None, &names(&["Rosa"]));
+        assert_eq!(xmp_of(&path), [foreign]);
+        write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+        assert_eq!(xmp_of(&path), [foreign]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn xmp_text_is_escaped() {
-        let packet =
-            String::from_utf8(xmp_packet("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf")).unwrap();
+        let packet = String::from_utf8(xmp_packet(
+            Some("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf"),
+            &[],
+        ))
+        .unwrap();
         assert!(
             packet.contains(">a &amp; b &lt; c &gt; \"d\" 'e'\tf</rdf:li>"),
             "{packet}"

@@ -14,6 +14,18 @@
     >
       <Icon name={ICON[t.kind]} size={16} class="mt-px {COLOR[t.kind]}" />
       <p class="min-w-0 flex-1 text-[13px] break-words text-ink select-text">{t.text}</p>
+      {#if t.action}
+        {@const action = t.action}
+        <button
+          class="shrink-0 text-[13px] font-medium text-brand hover:text-brand-hover"
+          onclick={() => {
+            store.dismissToast(t.id)
+            action.run()
+          }}
+        >
+          {action.label}
+        </button>
+      {/if}
       <button class="text-ink-faint hover:text-ink" aria-label="Dismiss" onclick={() => store.dismissToast(t.id)}>
         <Icon name="x" size={14} />
       </button>

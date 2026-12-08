@@ -6,6 +6,7 @@ import type {
   CropRect,
   Detection,
   DuplicateGroup,
+  FilterCountItem,
   FilterCounts,
   Image,
   ImageFilters,
@@ -16,6 +17,7 @@ import type {
   ProgressEvent,
   Region,
   Rejoin,
+  Renamed,
   Task,
 } from './types'
 
@@ -74,6 +76,13 @@ export const updateImage = (
   caption: string | null,
 ) => invoke<Image>('update_image', { id, year, month, precision, title, caption })
 
+export const setPeople = (id: number, names: string[]) => invoke<Image>('set_people', { id, names })
+export const addPeople = (ids: number[], names: string[]) => invoke<number>('add_people', { ids, names })
+export const removePeople = (ids: number[], names: string[]) => invoke<number>('remove_people', { ids, names })
+export const peopleOn = (ids: number[]) => invoke<FilterCountItem[]>('people_on', { ids })
+export const renamePerson = (from: string, to: string, force: boolean) =>
+  invoke<Renamed>('rename_person', { from, to, force })
+
 export const bulkUpdate = (
   ids: number[],
   year: number | null,
@@ -83,7 +92,11 @@ export const bulkUpdate = (
   caption: string | null,
 ) => invoke<number>('bulk_update', { ids, year, month, precision, title, caption })
 
-export const bulkDelete = (ids: number[]) => invoke<number>('bulk_delete', { ids })
+export const bulkDelete = (ids: number[], withBacks = false) => invoke<number>('bulk_delete', { ids, withBacks })
+
+export const linkBack = (front: number, back: number) => invoke<Image>('link_back', { front, back })
+export const pairBacks = (ids: number[]) => invoke<number>('pair_backs', { ids })
+export const unlinkBack = (front: number) => invoke<Image>('unlink_back', { front })
 
 export async function getVariant(id: number, variant: string): Promise<string> {
   const buf = await invoke<ArrayBuffer>('get_variant', { id, variant })

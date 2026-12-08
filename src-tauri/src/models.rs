@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::dates::{PhotoDate, Precision};
+use crate::people::People;
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ImageRecord {
@@ -39,6 +40,15 @@ pub struct ImageRecord {
     pub base_path: Option<String>,
     /// How many photos were cut from this one; above 0 it is a split scan.
     pub parts: i64,
+    /// The print this is the back of; such a photo is shown with its front only.
+    pub back_of: Option<i64>,
+    /// The scan that is the back of this print.
+    pub back_id: Option<i64>,
+    /// Quarter turns clockwise a back is shown and filed turned by.
+    pub turn: i64,
+    /// Who is on the photo, in the spelling first typed.
+    #[sqlx(try_from = "Option<String>")]
+    pub people: People,
 }
 
 impl ImageRecord {
@@ -62,6 +72,8 @@ pub struct ImageFilters {
     pub status: Option<String>,
     pub step: Option<String>,
     pub folder: Option<String>,
+    /// Photos this person is on, by any spelling that is the same person.
+    pub person: Option<String>,
     pub search: Option<String>,
     pub year_unknown: bool,
     /// `newest` (default), `oldest`, `changed` or `name`.
@@ -93,6 +105,8 @@ pub struct FilterCounts {
     pub statuses: Vec<FilterCountItem>,
     pub steps: Vec<FilterCountItem>,
     pub folders: Vec<FilterCountItem>,
+    /// Everyone on a photo, the most photographed first.
+    pub people: Vec<FilterCountItem>,
     pub total: i64,
     /// Scans that were split into photos; they are not part of any other count.
     pub split_scans: i64,

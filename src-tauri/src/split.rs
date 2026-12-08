@@ -140,6 +140,9 @@ fn check(parent: &ImageRecord, count: usize) -> Result<()> {
     if parent.parts > 0 {
         bail!("This scan is already split into photos");
     }
+    if parent.back_of.is_some() || parent.back_id.is_some() {
+        bail!("A print with a back, or the back of one, cannot be split: unlink the back first");
+    }
     if count < 2 {
         bail!("Mark at least two photos to split a scan");
     }
@@ -207,7 +210,12 @@ async fn store(state: &AppState, parent: &ImageRecord, cuts: Vec<Cut>) -> Result
 /// scan that cannot be read is an error.
 pub async fn auto(state: &AppState, id: i64) -> Result<usize> {
     let img = get(state, id).await?;
-    if img.parent_id.is_some() || img.parts > 0 || img.organized_path.is_some() {
+    if img.parent_id.is_some()
+        || img.parts > 0
+        || img.organized_path.is_some()
+        || img.back_of.is_some()
+        || img.back_id.is_some()
+    {
         return Ok(0);
     }
     let path = scan_path(state, &img).await?;
@@ -250,6 +258,7 @@ pub async fn rejoin(state: &AppState, id: i64, force: bool) -> Result<Rejoin> {
         });
     }
     let recs = db::fetch_images(&state.db, &below).await?;
+    crate::backs::drop_copies(state, &recs).await?;
     discard(state, &recs);
     forget_cuts(&state.output_dir(), id);
     db::delete_images(&state.db, &below).await?;
@@ -501,7 +510,9 @@ mod tests {
                 split(&state, 1, wanted.clone()).await.is_err(),
                 "split twice"
             );
-            assert!(crate::commands::delete_photos(&state, &[1]).await.is_err());
+            assert!(crate::commands::delete_photos(&state, &[1], false)
+                .await
+                .is_err());
             assert!(crate::commands::crop_one(
                 &state,
                 1,
@@ -602,7 +613,7 @@ mod tests {
 
             // Taking one away leaves the others and the scan split.
             assert_eq!(
-                crate::commands::delete_photos(&state, &ids[2..])
+                crate::commands::delete_photos(&state, &ids[2..], false)
                     .await
                     .unwrap(),
                 1

@@ -184,6 +184,26 @@ pub(crate) fn open_oriented(path: &Path) -> Result<RgbImage> {
     })
 }
 
+/// The photo as it is shown, turned `turn` quarter turns clockwise.
+pub(crate) fn open_turned(path: &Path, turn: i64) -> Result<RgbImage> {
+    let img = open_oriented(path)?;
+    Ok(match turn.rem_euclid(4) {
+        1 => image::imageops::rotate90(&img),
+        2 => image::imageops::rotate180(&img),
+        3 => image::imageops::rotate270(&img),
+        _ => img,
+    })
+}
+
+/// `displayable`, turned `turn` quarter turns clockwise.
+pub(crate) fn displayable_turned(path: &Path, turn: i64) -> Result<Vec<u8>> {
+    if turn.rem_euclid(4) == 0 {
+        displayable(path)
+    } else {
+        encode_jpeg(&open_turned(path, turn)?)
+    }
+}
+
 /// The pixels as they look with EXIF orientation `o` applied.
 fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
     match o {

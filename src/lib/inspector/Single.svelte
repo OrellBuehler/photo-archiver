@@ -6,7 +6,9 @@
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
+  import { nameKey } from '../people'
   import History from './History.svelte'
+  import PeopleField from './PeopleField.svelte'
   import PrecisionPick from './PrecisionPick.svelte'
 
   let { image }: { image: Image } = $props()
@@ -25,6 +27,23 @@
   let base = fromImage()
   let saving = false
   const inputs: Partial<Record<MetaField, HTMLInputElement | HTMLTextAreaElement>> = $state({})
+
+  // The people are saved as they are changed, one save after the other.
+  const peopleOf = () => [...image.people]
+  let people = $state(peopleOf())
+  let saves = $state(0)
+  let chain: Promise<unknown> = Promise.resolve()
+  const before = $derived(store.previousOf(image.id))
+  const canLinkBefore = $derived(!!before && store.loose(before) && store.loose(image))
+  const beforeNew = $derived(
+    !!before && before.people.some((p) => !people.some((q) => nameKey(q) === nameKey(p))),
+  )
+
+  function changePeople(next: string[]) {
+    people = next
+    saves++
+    chain = chain.then(() => store.setPeople(image, next)).finally(() => saves--)
+  }
 
   // The typed year and the precision switch, read together.
   const read = $derived(readYear(form.year, form.precision))
@@ -70,6 +89,13 @@
       if (JSON.stringify(form) === JSON.stringify(base)) form = next
       base = next
     })
+  })
+
+  // Show who is on the photo once what was typed has been saved.
+  $effect(() => {
+    void image.updated_at
+    void image.people.length
+    if (saves === 0) untrack(() => (people = peopleOf()))
   })
 
   // Land in the field the previous photo was being typed in.
@@ -275,6 +301,33 @@
           onkeydown={onCaptionKey}
         ></textarea>
       </label>
+      <PeopleField
+        bind:input={inputs.people}
+        names={people}
+        onchange={changePeople}
+        onrename={(from, to) => store.renamePerson(from, to)}
+        onadvance={() => {
+          store.refocus = 'people'
+          store.step(1)
+        }}
+        placeholder="Who is in it? Enter adds a name"
+      />
+      {#if before && beforeNew}
+        <button
+          class="btn-sm h-auto justify-start gap-2 py-1.5 text-left whitespace-normal"
+          title="Add the people of the photo before this one (,)"
+          onclick={() => store.samePeople()}
+        >
+          <Icon name="repeat" size={13} />
+          <span class="min-w-0 flex-1">
+            <span class="block">Same people as the photo before</span>
+            <span class="block truncate text-[11px] text-ink-faint">
+              {before.title ?? before.scan_id ?? before.filename} · {before.people.join(', ')}
+            </span>
+          </span>
+          <span class="kbd">,</span>
+        </button>
+      {/if}
       <label class="flex flex-col gap-1">
         <span class="eyebrow">Folder</span>
         <input
@@ -305,6 +358,49 @@
         The caption goes into the archive copy, where photo libraries show it.
         <span class="kbd">Ctrl</span> <span class="kbd">Enter</span> saves it and moves on.
       </p>
+      <p class="-mt-1 text-[11px] leading-snug text-ink-faint">
+        Names go into the copy too, as tags. A comma or <span class="kbd">Enter</span> adds one; click a name to
+        spell it differently on every photo.
+      </p>
+    </section>
+
+    <section class="flex flex-col gap-2 border-b border-line px-3 py-3">
+      <h3 class="eyebrow">Back of the print</h3>
+      {#if image.back_id != null}
+        <div class="flex items-start gap-3">
+          <button
+            class="relative h-16 w-20 shrink-0 overflow-hidden rounded-[6px] bg-[#0e0c0a]"
+            title="See the back (B, or Alt+B while typing)"
+            aria-label="See the back"
+            onclick={() => store.flip(image.id)}
+          >
+            <Thumb id={image.back_id} fit="contain" />
+          </button>
+          <div class="flex min-w-0 flex-col gap-1.5">
+            <p class="text-xs leading-snug text-ink-dim">
+              {image.organized_path ? 'Filed next to this photo, with _back after its name.' : 'It is filed next to this photo, with _back after its name, once the photo is filed.'}
+            </p>
+            <div class="flex items-center gap-1">
+              <button class="icon-btn" title="Turn the back left" aria-label="Turn the back left" onclick={() => store.rotateBack(image, false)}>
+                <Icon name="rotateCcw" size={15} />
+              </button>
+              <button class="icon-btn" title="Turn the back right" aria-label="Turn the back right" onclick={() => store.rotateBack(image, true)}>
+                <Icon name="rotateCw" size={15} />
+              </button>
+              <button class="btn-sm" title="Make the back a photo of its own again" onclick={() => store.unlinkBack(image.id)}>Unlink</button>
+            </div>
+          </div>
+        </div>
+      {:else}
+        <p class="text-xs leading-snug text-ink-faint">
+          Scanned the back as well? Select both scans and make the second the back of the first.
+        </p>
+        {#if canLinkBefore}
+          <button class="btn-sm h-auto justify-start py-1.5 text-left whitespace-normal" onclick={() => store.linkToPrevious(image)}>
+            <Icon name="flip" size={13} />This is the back of the previous photo
+          </button>
+        {/if}
+      {/if}
     </section>
 
     <section class="border-b border-line px-3 py-3">

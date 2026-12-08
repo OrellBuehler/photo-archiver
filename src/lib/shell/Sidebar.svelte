@@ -1,5 +1,6 @@
 <script lang="ts">
   import { store, type Place } from '../store.svelte'
+  import { nameKey } from '../people'
   import { MONTHS, STATUS } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
@@ -16,12 +17,27 @@
     grid &&
     (f.status ?? null) === (p.status ?? null) &&
     (f.folder ?? null) === (p.folder ?? null) &&
+    (f.person ?? null) === (p.person ?? null) &&
     (f.year ?? null) === (p.year ?? null) &&
     (f.decade ?? null) === (p.decade ?? null) &&
     (f.month ?? null) === (p.month ?? null) &&
     f.year_unknown === (p.year_unknown ?? false) &&
     !!f.split === !!p.split &&
     (f.parent ?? null) === (p.parent ?? null)
+
+  const SHOWN = 8
+  let allPeople = $state(false)
+  let findPerson = $state('')
+  const people = $derived(store.counts.people)
+  const peopleShown = $derived.by(() => {
+    if (!allPeople) {
+      const top = people.slice(0, SHOWN)
+      const now = people.find((p) => p.value === f.person)
+      return now && !top.includes(now) ? [...top.slice(0, SHOWN - 1), now] : top
+    }
+    const key = nameKey(findPerson)
+    return key ? people.filter((p) => nameKey(p.value).includes(key)) : people
+  })
 
   const total = $derived(store.libraryTotal)
   const restored = $derived(store.statusCount('restored'))
@@ -82,6 +98,39 @@
         {@render item(fl.value, fl.count, { folder: fl.value }, 'folder')}
       {/each}
     </section>
+
+    {#if people.length}
+      <section class="flex flex-col gap-px">
+        <h3 class="eyebrow mb-1 px-2">People</h3>
+        {#if allPeople && people.length > SHOWN}
+          <input
+            class="input mb-1 h-7"
+            placeholder="Find a person"
+            aria-label="Find a person"
+            bind:value={findPerson}
+            onkeydown={(e) => e.key === 'Escape' && (findPerson = '')}
+          />
+        {/if}
+        {#each peopleShown as p (p.value)}
+          {@render item(p.value, p.count, { person: p.value }, 'user')}
+        {/each}
+        {#if allPeople && findPerson && peopleShown.length === 0}
+          <p class="px-2 py-1 text-xs text-ink-faint">Nobody called that.</p>
+        {/if}
+        {#if people.length > SHOWN}
+          <button
+            type="button"
+            class="h-7 rounded-[5px] pl-2 text-left text-xs text-ink-faint transition-colors hover:bg-surface-2 hover:text-ink"
+            onclick={() => {
+              allPeople = !allPeople
+              findPerson = ''
+            }}
+          >
+            {allPeople ? 'Show fewer' : `Show all ${people.length}`}
+          </button>
+        {/if}
+      </section>
+    {/if}
 
     {#if store.counts.years.some((y) => y.value !== 'unknown')}
       <section class="flex flex-col gap-px">
