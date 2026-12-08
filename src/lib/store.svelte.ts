@@ -1547,7 +1547,7 @@ class AppStore {
         return
       }
       const licence =
-        'Faces are found and compared on this computer only. The recognition weights are InsightFace’s, licensed for non-commercial research use only, like this app.'
+        'Faces are found and compared on this computer only. The recognition model is InsightFace’s, which says its pretrained models are for non-commercial research purposes only; the README has the details.'
       if (!(await this.ensureModels(FACE_MODELS, licence))) return
       let last: ActiveTask | null = null
       await this.run(ids, [FIND_FACES_STEP], false, (t) => (last = t))

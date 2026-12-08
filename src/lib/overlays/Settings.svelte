@@ -176,7 +176,7 @@
     <p class="mt-2 text-[11px] leading-relaxed text-ink-faint">
       Models run on this computer and download the first time a step needs them.
       {#if dir}Stored in <code class="font-mono select-text">{dir}</code>.{/if}
-      Face recognition uses InsightFace’s ArcFace network (the buffalo_s pack): its weights are licensed for non-commercial research use only, as is this app.
+      Face recognition uses InsightFace’s ArcFace network (the buffalo_s pack). InsightFace says its pretrained models are for non-commercial research purposes only, which is narrower than this app’s own licence; the README has the details.
     </p>
 
     <h3 class="eyebrow mt-5">People and faces</h3>

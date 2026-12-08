@@ -69,7 +69,20 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
-
+- **The face recognition model has a stricter licence than the app.** *Find faces* uses the `w600k_mbf` ArcFace
+  network of [InsightFace](https://github.com/deepinsight/insightface)'s `buffalo_s` pack, downloaded from
+  [`immich-app/buffalo_s`](https://huggingface.co/immich-app/buffalo_s) on Hugging Face (a copy of InsightFace's
+  pack; its model card says `license: other`, `license_name: insightface` and links to InsightFace's licence
+  section). InsightFace releases its code under MIT but states: "The pretrained models provided with this
+  library are for non-commercial research only, whether downloaded automatically or manually." Its repository
+  says the same of the models trained on its data ("available for non-commercial research purposes only") and
+  its model zoo adds "ALL models are available for non-commercial research purposes only". That is narrower than
+  this app's own licence (below), which also allows personal use: whether finding the faces in a family archive
+  counts as "non-commercial research" is for InsightFace to say, and it names an address for licensing its
+  recognition models (recognition-oss-pack@insightface.ai). Use *Find faces* only if that suits you; nothing
+  else in the app needs the model. The SCRFD face detector it also downloads (the same one *Restore faces* uses)
+  is InsightFace's SCRFD in an ONNX conversion whose Hugging Face card says Apache-2.0; InsightFace's model zoo
+  statement above covers its models too, and no separate licence for the SCRFD weights was found.
 
 <img src="docs/assets/crop.webp" width="560" alt="Cropping and straightening by hand in the large view: a crop frame, a straighten slider, a level-a-line button and a shape menu">
 

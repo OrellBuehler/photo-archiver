@@ -87,9 +87,10 @@ pub const DEOLDIFY: Model = Model {
 
 // Face recognition: InsightFace's MobileFaceNet-style ArcFace network from the
 // "buffalo_s" pack (`w600k_mbf`), as Immich publishes it, pinned to one revision of
-// the repository. Its weights are "for non-commercial research only" (InsightFace's
-// licence; the code around them is MIT). The download is checked against
-// `ARCFACE_SHA256`.
+// the repository. InsightFace's code is MIT, but "the pretrained models provided with
+// this library are for non-commercial research only" (python-package/README.md, and
+// the model card of immich-app/buffalo_s is `license: other`, `license_name:
+// insightface`, linking there). The download is checked against `ARCFACE_SHA256`.
 pub const ARCFACE: Model = Model {
     key: "arcface",
     file: "arcface.onnx",
