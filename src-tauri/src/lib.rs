@@ -55,6 +55,11 @@ pub fn run() {
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .level(log::LevelFilter::Info)
+                    // Loading one model writes about a thousand lines at Info.
+                    .level_for("ort", log::LevelFilter::Warn)
+                    // It reports every file without EXIF as an error; real
+                    // failures come back as errors of the calls.
+                    .level_for("little_exif", log::LevelFilter::Off)
                     // Persist to a rotating file in the OS log dir so users can
                     // send it for debugging, while still mirroring to stdout.
                     .max_file_size(5_000_000)
