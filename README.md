@@ -86,8 +86,14 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 - *Split scans with several photos* (restore panel, or right-click on a selection) does it in a batch, only for
   scans where it clearly finds two or more whole prints. The rest are left alone, and it can be stopped.
 - *Undo the split* removes the photos and puts the scan back in the inbox, asking first if some were already
-  worked on. The scan file is never touched. Prints that touch with no gap between them cannot be told apart:
-  mark those by hand.
+  worked on. The scan file is never touched.
+- **Prints that touch.** Prints with a gap between them, even a thin one, are told apart for sure, and so are
+  two that meet only at a corner because one lies turned a little. With no gap at all, they are still found
+  separately when something shows where one ends: a darker edge or shadow line down the seam, white borders
+  side by side, or one print smaller or lying offset so that the outline steps. Those are offered as dashed
+  frames, so check them before splitting, and the batch leaves such a scan alone. Prints that lie flush with
+  nothing between them cannot be told from one photo with an edge in it (a horizon, a door), so they stay one
+  frame: mark those by hand.
 
 ### Organize
 
@@ -270,6 +276,7 @@ src-tauri/src/       Rust backend
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
+  touching.rs          tells prints apart that lie against each other: outline steps, dark seams, borders
   split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness

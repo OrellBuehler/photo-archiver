@@ -18,6 +18,7 @@ mod snapshots;
 mod split;
 mod state;
 mod thumbnails;
+mod touching;
 
 use std::collections::HashSet;
 use std::path::PathBuf;

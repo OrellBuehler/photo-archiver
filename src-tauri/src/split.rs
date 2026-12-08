@@ -312,7 +312,7 @@ mod tests {
     use super::*;
     use crate::dates::{PhotoDate, Precision};
     use crate::models::{CropRect, ImageFilters};
-    use crate::regions::fixtures::{sheet, Print};
+    use crate::regions::fixtures::{sheet, sheet_of, spec, Look, Print, Spec};
     use crate::state::Settings;
 
     const THREE: [Print; 3] = [
@@ -336,14 +336,22 @@ mod tests {
     /// A library of scans named `SCAN_0001.jpg`… in the order given: each a
     /// sheet of the prints on a bed of the given brightness.
     async fn setup(root: &Path, scans: &[(u8, &[Print])]) -> AppState {
+        let images: Vec<RgbImage> = scans
+            .iter()
+            .map(|(bed, prints)| sheet(1200, 1000, *bed, prints))
+            .collect();
+        library(root, &images).await
+    }
+
+    /// The same for scans that are already made.
+    async fn library(root: &Path, scans: &[RgbImage]) -> AppState {
         let (source, data) = (root.join("scans"), root.join("data"));
         std::fs::create_dir_all(&source).unwrap();
         std::fs::create_dir_all(data.join("thumbnails")).unwrap();
         let db = db::init_pool(&data).await.unwrap();
         // One at a time, so the ids follow the names.
-        for (n, (bed, prints)) in scans.iter().enumerate() {
-            let img = sheet(1200, 1000, *bed, prints);
-            imaging::save_rgb(&img, &source.join(format!("SCAN_{:04}.jpg", n + 1))).unwrap();
+        for (n, img) in scans.iter().enumerate() {
+            imaging::save_rgb(img, &source.join(format!("SCAN_{:04}.jpg", n + 1))).unwrap();
             crate::scan::scan_source(&db, source.clone()).await.unwrap();
         }
         AppState {
@@ -916,6 +924,52 @@ mod tests {
             .unwrap();
             state.finish();
             assert_eq!(status, "cancelled");
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_batch_leaves_touching_prints_alone_and_still_splits_photos_with_strong_edges() {
+        let root = scratch("split_touching");
+        tauri::async_runtime::block_on(async {
+            let looks = [Look::Horizon(0.5), Look::Door, Look::Corner];
+            let three: Vec<Spec> = THREE
+                .iter()
+                .zip(looks)
+                .map(|(&at, look)| Spec {
+                    look,
+                    rim: 2.0,
+                    ..spec(at)
+                })
+                .collect();
+            // Two prints against each other, each with the dark edge of its paper.
+            let pair = [
+                (400.0, 300.0, 400.0, 300.0, 0.0),
+                (800.0, 300.0, 400.0, 300.0, 0.0),
+            ]
+            .map(|at| Spec {
+                rim: 2.0,
+                ..spec(at)
+            });
+            let state = library(
+                &root,
+                &[
+                    sheet_of(1200, 1000, 8, &three),
+                    sheet_of(1200, 1000, 250, &pair),
+                ],
+            )
+            .await;
+
+            let (events, status) = run_batch(&state, &[1, 2], &[pipeline::SPLIT], false).await;
+            assert_eq!(status, "completed");
+            assert_eq!(splits(&events), [(1, 3), (2, 0)]);
+            assert_eq!(get(&state, 2).await.parts, 0);
+
+            // The editor still gets both, dashed, to confirm or move.
+            let found = detect(&state, 2).await.unwrap().regions;
+            assert_eq!(found.len(), 2, "{found:#?}");
+            assert!(found.iter().all(|f| !f.confident), "{found:#?}");
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
