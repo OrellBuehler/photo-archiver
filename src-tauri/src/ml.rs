@@ -399,8 +399,83 @@ fn detect_scan_lines(img: &RgbImage) -> GrayImage {
     imageproc::morphology::dilate(&mask, imageproc::distance_transform::Norm::LInf, 1)
 }
 
-fn round_down_8(v: u32) -> u32 {
-    (v / 8 * 8).max(8)
+/// The LaMa export takes exactly this many pixels a side, so a photo is
+/// repaired piece by piece at its own resolution.
+const LAMA_SIDE: u32 = 512;
+/// Neighbouring pieces overlap, and each one only supplies its middle: the
+/// repair is weakest where the piece ends and the surroundings are missing.
+const LAMA_MARGIN: u32 = 32;
+
+/// Where the pieces start along a side of `len` pixels (at least `LAMA_SIDE`).
+fn lama_starts(len: u32) -> Vec<u32> {
+    let step = LAMA_SIDE - 2 * LAMA_MARGIN;
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at + LAMA_SIDE < len {
+        starts.push(at);
+        at += step;
+    }
+    starts.push(len - LAMA_SIDE);
+    starts
+}
+
+/// The part of a piece starting at `start` that is taken from it: all of it
+/// but the margins, which reach to the edge where the photo ends.
+fn lama_core(start: u32, len: u32) -> (u32, u32) {
+    let from = if start == 0 { 0 } else { start + LAMA_MARGIN };
+    let to = if start + LAMA_SIDE >= len {
+        len
+    } else {
+        start + LAMA_SIDE - LAMA_MARGIN
+    };
+    (from, to)
+}
+
+/// One piece through LaMa: `LAMA_SIDE` square, the mask where to repair.
+fn lama_tile(tile: &RgbImage, mask: &GrayImage, model_dir: &Path) -> Result<RgbImage> {
+    let side = LAMA_SIDE as i64;
+    let hw = (LAMA_SIDE * LAMA_SIDE) as usize;
+    let mut img_data = vec![0f32; 3 * hw];
+    for (i, p) in tile.pixels().enumerate() {
+        for c in 0..3 {
+            img_data[c * hw + i] = p[c] as f32 / 255.0;
+        }
+    }
+    let mask_data: Vec<f32> = mask
+        .pixels()
+        .map(|p| if p[0] > 127 { 1.0 } else { 0.0 })
+        .collect();
+
+    let out = with_session(&LAMA, model_dir, |s| {
+        let image_t = Tensor::from_array((vec![1i64, 3, side, side], img_data))?;
+        let mask_t = Tensor::from_array((vec![1i64, 1, side, side], mask_data))?;
+        let outputs = s.run(inputs![image_t, mask_t])?;
+        let (_, data) = outputs[0].try_extract_tensor::<f32>()?;
+        Ok(data.to_vec())
+    })?;
+    if out.len() != 3 * hw {
+        return Err(anyhow!("the scan-line model returned {} values", out.len()));
+    }
+
+    // Exports differ in whether they answer in 0..1 or 0..255. The pixels
+    // outside the mask come back as they went in, so they tell which.
+    let (mut sum_in, mut sum_out) = (0f64, 0f64);
+    for (i, (p, m)) in tile.pixels().zip(mask.pixels()).enumerate() {
+        if m[0] <= 127 {
+            sum_in += p[0] as f64;
+            sum_out += out[i] as f64;
+        }
+    }
+    let scale = if sum_out * 16.0 < sum_in { 255.0 } else { 1.0 };
+
+    let mut result = RgbImage::new(LAMA_SIDE, LAMA_SIDE);
+    for (i, p) in result.pixels_mut().enumerate() {
+        let r = (out[i] * scale).clamp(0.0, 255.0) as u8;
+        let g = (out[hw + i] * scale).clamp(0.0, 255.0) as u8;
+        let b = (out[2 * hw + i] * scale).clamp(0.0, 255.0) as u8;
+        *p = Rgb([r, g, b]);
+    }
+    Ok(result)
 }
 
 pub fn remove_lines(path: &Path, model_dir: &Path) -> Result<bool> {
@@ -411,52 +486,38 @@ pub fn remove_lines(path: &Path, model_dir: &Path) -> Result<bool> {
         return Ok(true);
     }
 
-    // LaMa expects dims divisible by 8.
-    let (tw, th) = (round_down_8(w), round_down_8(h));
-    let img_r = image::imageops::resize(&img, tw, th, FilterType::Triangle);
-    let mask_r = image::imageops::resize(&mask, tw, th, FilterType::Nearest);
-
-    let hw = (tw * th) as usize;
-    let mut img_data = vec![0f32; 3 * hw];
-    for (i, p) in img_r.pixels().enumerate() {
-        for c in 0..3 {
-            img_data[c * hw + i] = p[c] as f32 / 255.0;
+    // A photo smaller than one piece is widened by repeating its edge.
+    let (pw, ph) = (w.max(LAMA_SIDE), h.max(LAMA_SIDE));
+    let padded = RgbImage::from_fn(pw, ph, |x, y| *img.get_pixel(x.min(w - 1), y.min(h - 1)));
+    let padded_mask = GrayImage::from_fn(pw, ph, |x, y| {
+        if x < w && y < h {
+            *mask.get_pixel(x, y)
+        } else {
+            Luma([0])
         }
-    }
-    let mut mask_data = vec![0f32; hw];
-    for (i, p) in mask_r.pixels().enumerate() {
-        mask_data[i] = if p[0] > 127 { 1.0 } else { 0.0 };
-    }
+    });
 
-    let out = with_session(&LAMA, model_dir, |s| {
-        let image_t = Tensor::from_array((vec![1i64, 3, th as i64, tw as i64], img_data))?;
-        let mask_t = Tensor::from_array((vec![1i64, 1, th as i64, tw as i64], mask_data))?;
-        let outputs = s.run(inputs![image_t, mask_t])?;
-        let (_, data) = outputs[0].try_extract_tensor::<f32>()?;
-        Ok(data.to_vec())
-    })?;
-
-    // Output assumed (1,3,th,tw) in 0..1 (scaled to 0..255 if it looks normalised).
-    let scale = if out.iter().cloned().fold(0f32, f32::max) <= 1.5 {
-        255.0
-    } else {
-        1.0
-    };
-    let mut result = RgbImage::new(tw, th);
-    for (i, p) in result.pixels_mut().enumerate() {
-        let r = (out[i] * scale).clamp(0.0, 255.0) as u8;
-        let g = (out[hw + i] * scale).clamp(0.0, 255.0) as u8;
-        let b = (out[2 * hw + i] * scale).clamp(0.0, 255.0) as u8;
-        *p = Rgb([r, g, b]);
-    }
-    let result = image::imageops::resize(&result, w, h, FilterType::Triangle);
-
-    // Composite: take inpainted pixels only where the mask was set.
     let mut composed = img.clone();
-    for y in 0..h {
-        for x in 0..w {
-            if mask.get_pixel(x, y)[0] > 127 {
-                composed.put_pixel(x, y, *result.get_pixel(x, y));
+    for &ty in &lama_starts(ph) {
+        let (y0, y1) = lama_core(ty, ph);
+        for &tx in &lama_starts(pw) {
+            let (x0, x1) = lama_core(tx, pw);
+            let wanted =
+                (y0..y1.min(h)).any(|y| (x0..x1.min(w)).any(|x| mask.get_pixel(x, y)[0] > 127));
+            if !wanted {
+                continue;
+            }
+            let tile = image::imageops::crop_imm(&padded, tx, ty, LAMA_SIDE, LAMA_SIDE).to_image();
+            let tile_mask =
+                image::imageops::crop_imm(&padded_mask, tx, ty, LAMA_SIDE, LAMA_SIDE).to_image();
+            let repaired = lama_tile(&tile, &tile_mask, model_dir)?;
+            // Take the repaired pixels only where the mask was set.
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    if mask.get_pixel(x, y)[0] > 127 {
+                        composed.put_pixel(x, y, *repaired.get_pixel(x - tx, y - ty));
+                    }
+                }
             }
         }
     }
@@ -910,6 +971,58 @@ mod tests {
     use crate::imaging::{rgb_to_lab, srgb_lut};
 
     #[test]
+    fn scan_line_pieces_cover_every_pixel_once_their_margins_are_dropped() {
+        for len in [512, 513, 600, 960, 961, 1904, 1912, 2864, 4128, 9999] {
+            let starts = lama_starts(len);
+            let mut next = 0;
+            for &s in &starts {
+                assert!(s + LAMA_SIDE <= len, "{len}: piece at {s} leaves the photo");
+                let (from, to) = lama_core(s, len);
+                assert!(from <= next, "{len}: gap before {from}");
+                assert!(from >= s && to <= s + LAMA_SIDE);
+                next = next.max(to);
+            }
+            assert_eq!(next, len, "{len}");
+        }
+    }
+
+    /// Runs the real model, see `model_dir`.
+    #[test]
+    #[ignore]
+    fn scan_lines_are_repaired_on_photos_of_any_size() {
+        let model_dir = model_dir();
+        let dir = std::env::temp_dir().join(format!("pa_lines_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (w, h) in [(1912u32, 1904u32), (700, 300), (1100, 513)] {
+            let clean = RgbImage::from_fn(w, h, |x, y| {
+                let v =
+                    (60.0 + 120.0 * (x as f32 / w as f32) + 30.0 * (y as f32 / 40.0).sin()) as u8;
+                Rgb([v, v.saturating_sub(10), v.saturating_sub(25)])
+            });
+            let mut scan = clean.clone();
+            let line = h / 2 + 7;
+            for x in 0..w {
+                scan.put_pixel(x, line, Rgb([255, 255, 255]));
+            }
+            assert!(detect_scan_lines(&scan).pixels().any(|p| p[0] > 0));
+            let path = dir.join(format!("{w}x{h}.png"));
+            scan.save(&path).unwrap();
+            assert!(remove_lines(&path, &model_dir).unwrap());
+            let out = image::open(&path).unwrap().to_rgb8();
+            assert_eq!(out.dimensions(), (w, h));
+            let mut worst = 0i32;
+            for x in 0..w {
+                for c in 0..3 {
+                    let d = out.get_pixel(x, line)[c] as i32 - clean.get_pixel(x, line)[c] as i32;
+                    worst = worst.max(d.abs());
+                }
+            }
+            assert!(worst < 40, "{w}x{h}: the line is still {worst} off");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn tiles_cover_a_long_side_with_a_quarter_overlap() {
         assert_eq!(tile_starts(900, 1280), vec![0]);
         assert_eq!(tile_starts(1280, 1280), vec![0]);
@@ -926,12 +1039,12 @@ mod tests {
 
     /// The tests that run a real model are ignored, so that CI does not download
     /// it. To run them: `PHOTO_ARCHIVER_MODEL_DIR=<a folder that holds
-    /// deoldify.onnx> cargo test -- --ignored`; the folder may be empty, then the
-    /// model is downloaded into it.
+    /// the models> cargo test -- --ignored`; the folder may be empty, then the
+    /// models are downloaded into it.
     fn model_dir() -> PathBuf {
         std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR")
             .map(PathBuf::from)
-            .expect("set PHOTO_ARCHIVER_MODEL_DIR to the folder with deoldify.onnx")
+            .expect("set PHOTO_ARCHIVER_MODEL_DIR to the folder with the models")
     }
 
     fn lab_of(img: &RgbImage) -> Vec<(f32, f32, f32)> {
