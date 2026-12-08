@@ -655,9 +655,6 @@ mod tests {
     }
 
     async fn setup_n(root: &Path, scans: usize) -> AppState {
-        let (source, data) = (root.join("scans"), root.join("data"));
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(data.join("thumbnails")).unwrap();
         // A photo on a white scanner bed, so cropping has something to do.
         let mut img = RgbImage::from_pixel(240, 180, Rgb([255, 255, 255]));
         for (x, y, p) in img.enumerate_pixels_mut() {
@@ -665,8 +662,16 @@ mod tests {
                 *p = Rgb([(x % 200) as u8, (y % 200) as u8, 90]);
             }
         }
+        setup_with(root, scans, &img).await
+    }
+
+    /// `scans` copies of `img` as the scans in the source folder.
+    async fn setup_with(root: &Path, scans: usize, img: &RgbImage) -> AppState {
+        let (source, data) = (root.join("scans"), root.join("data"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(data.join("thumbnails")).unwrap();
         for n in 1..=scans {
-            crate::imaging::save_rgb(&img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
+            crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
         }
         let db = db::init_pool(&data).await.unwrap();
         crate::scan::scan_source(&db, source.clone()).await.unwrap();
@@ -2037,6 +2042,127 @@ mod tests {
             assert_eq!(img.organized_path.as_deref(), Some(rel.as_str()));
             assert_eq!(std::fs::read(&abs).unwrap(), b"not a picture");
             assert!(!abs.with_extension("png").exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn inverting_comes_first_among_the_steps_that_look_at_the_picture() {
+        let at = |step: &str| STEP_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(at("orient") < at(INVERT_NEGATIVE));
+        for after in [
+            "crop",
+            "auto_orient",
+            "deskew",
+            "restore_color",
+            "remove_dust",
+            "remove_lines",
+            COLORIZE,
+            "restore_faces",
+            "enhance",
+        ] {
+            assert!(at(INVERT_NEGATIVE) < at(after), "{after}");
+        }
+        // It is not a model: a batch of it runs on every core.
+        assert_eq!(
+            worker_count(&[INVERT_NEGATIVE.to_string()]),
+            worker_count(&["crop".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_negative_is_inverted_once_and_starting_over_brings_the_scan_back() {
+        use crate::negative::testing::*;
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_negative_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let positive = photo("after-1.webp");
+            let s = scan(&positive, &C41, Around::Holder, true);
+            let state = setup_with(&root, 1, &s.img).await;
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+
+            restore(&state, &["organize"], false).await;
+            let scanned = pixels(&state, &get().await.organized_path.unwrap());
+
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            let img = get().await;
+            assert_eq!(img.status, "restored");
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE]
+            );
+            let out = pixels(&state, &img.organized_path.clone().unwrap());
+            assert_eq!(out.dimensions(), scanned.dimensions());
+            // The frame is the photo again, and the film around it is black.
+            let d = compare(&frame_of(&out, &s), &positive);
+            assert!(
+                d.bytes < 14.0 && d.delta_e < 7.0,
+                "{} bytes, {} ΔE",
+                d.bytes,
+                d.delta_e
+            );
+            assert!(brightest(&out, (0, 0, s.film.0, s.img.height())) < 16);
+
+            // The same recipe again changes nothing and stores nothing.
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE]
+            );
+            assert_eq!(db::list_snapshots(&state.db, 1).await.unwrap().len(), 1);
+            assert_eq!(pixels(&state, &get().await.organized_path.unwrap()), out);
+
+            // Undo gives the scan back, and so does starting over.
+            let rel = get().await.organized_path.unwrap();
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, &rel), scanned);
+            restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+            restore(&state, &["organize"], true).await;
+            assert!(db::applied_steps(&state.db, 1).await.unwrap().is_empty());
+            assert_eq!(
+                pixels(&state, &get().await.organized_path.unwrap()),
+                scanned
+            );
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_recipe_with_inverting_cuts_a_negative_down_to_its_frame() {
+        use crate::negative::testing::*;
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_negative_crop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let positive = photo("after-2.webp");
+            let s = scan(&positive, &C41, Around::Holder, true);
+            let state = setup_with(&root, 1, &s.img).await;
+
+            // Ticked together with a recipe, as on a batch selection.
+            let steps = ["organize", INVERT_NEGATIVE, "crop", "restore_color"];
+            restore(&state, &steps, false).await;
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                [INVERT_NEGATIVE, "crop", "restore_color"]
+            );
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            let out = pixels(&state, &img.organized_path.unwrap());
+            // The holder and the rebate are gone; the picture is what is left.
+            let (fw, fh) = (s.frame.2, s.frame.3);
+            let (w, h) = out.dimensions();
+            assert!(
+                (fw - 24..=fw).contains(&w) && (fh - 24..=fh).contains(&h),
+                "{w}x{h} of {fw}x{fh}"
+            );
+            let dark = |x: u32, y: u32| out.get_pixel(x, y).0.iter().all(|&v| v < 24);
+            let rim = (0..w).filter(|&x| dark(x, 0) || dark(x, h - 1)).count()
+                + (0..h).filter(|&y| dark(0, y) || dark(w - 1, y)).count();
+            assert!(rim < (w + h) as usize / 10, "{rim} dark pixels on the edge");
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();

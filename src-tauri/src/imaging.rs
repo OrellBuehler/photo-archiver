@@ -386,21 +386,24 @@ fn trim_surround(gray: &GrayImage, bg: u8, bbox: (u32, u32, u32, u32)) -> (u32, 
     ];
     let mut depth = [0u32; 4];
     for (d, p) in depth.iter_mut().zip(&profiles) {
-        // The edge is where the light rises fastest; the picture has its light
-        // where the rise has died down.
+        // The edge is where the light first rises; the picture has its light where
+        // the rise has died down. What the picture does further in is not looked at.
         let rise: Vec<f32> = p.windows(3).map(|v| v[2] - v[0]).collect();
-        let (peak, &top) = rise
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .expect("a profile is longer than a window");
         // The lines begin in the surround; a picture that touches the scan's edge
         // has none to cut off.
-        if top < SURROUND_RISE || p[0] >= bg as f32 + 2.0 * SURROUND_RISE {
+        let Some(first) = rise.iter().position(|&r| r >= SURROUND_RISE) else {
+            return plain;
+        };
+        if p[0] >= bg as f32 + 2.0 * SURROUND_RISE {
             return plain;
         }
-        match rise[peak..].iter().position(|&r| r < top * 0.25) {
-            Some(n) if ((peak + n) as u32) < reach + OUTSIDE => *d = (peak + n) as u32,
+        let mut top = 0.0f32;
+        let ended = rise[first..].iter().position(|&r| {
+            top = top.max(r);
+            r < top * 0.5
+        });
+        match ended {
+            Some(n) if ((first + n) as u32) < reach + OUTSIDE => *d = (first + n) as u32 + 1,
             _ => return plain,
         }
     }
