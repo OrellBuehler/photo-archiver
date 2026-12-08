@@ -4,10 +4,14 @@ mod commands;
 mod dates;
 mod db;
 mod exif;
+mod face_commands;
+mod faces;
 mod gazetteer;
+mod grouping;
 mod hash;
 mod heic;
 mod imaging;
+mod matching;
 mod ml;
 mod models;
 mod negative;
@@ -179,6 +183,17 @@ pub fn run() {
             commands::open_output_dir,
             commands::reveal_image,
             commands::download_models,
+            face_commands::face_overview,
+            face_commands::faces_todo,
+            face_commands::forget_faces,
+            face_commands::suggest_names,
+            face_commands::name_face,
+            face_commands::unname_face,
+            face_commands::face_groups,
+            face_commands::get_face_crop,
+            face_commands::ignore_faces,
+            face_commands::name_faces,
+            face_commands::photo_faces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

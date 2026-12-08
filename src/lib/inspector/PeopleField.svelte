@@ -1,6 +1,7 @@
 <script lang="ts">
   import { store } from '../store.svelte'
   import { MAX_NAME, MAX_PEOPLE, nameKey, splitNames, suggest, withNames } from '../people'
+  import type { Suggestion } from '../types'
   import Icon from '../ui/Icon.svelte'
 
   let {
@@ -8,6 +9,9 @@
     onchange,
     onrename,
     onadvance,
+    suggestions = [],
+    onaccept,
+    ondismiss,
     input = $bindable(),
     placeholder = 'Add a name',
     label = 'People',
@@ -16,6 +20,10 @@
     onchange: (names: string[]) => void
     onrename?: (from: string, to: string) => void
     onadvance?: () => void
+    /// Names the faces of the photo suggest; never applied until accepted.
+    suggestions?: Suggestion[]
+    onaccept?: (s: Suggestion) => void
+    ondismiss?: (s: Suggestion) => void
     input?: HTMLInputElement | HTMLTextAreaElement
     placeholder?: string
     label?: string
@@ -66,6 +74,11 @@
       add(splitNames(text))
     } else if (e.key === 'Tab') {
       if (splitNames(text).length) add(splitNames(text))
+      else if (!e.shiftKey && suggestions.length) {
+        // Tab takes the suggestion; once none is left it moves on as usual.
+        e.preventDefault()
+        onaccept?.(suggestions[0])
+      }
     } else if (e.key === 'Backspace' && text === '' && names.length) {
       e.preventDefault()
       onchange(names.slice(0, -1))
@@ -74,6 +87,8 @@
       if (options.length) {
         wanted = false
         active = -1
+      } else if (text === '' && suggestions.length) {
+        for (const s of suggestions) ondismiss?.(s)
       } else {
         text = ''
         input?.blur()
@@ -163,6 +178,36 @@
           </span>
         {/if}
       {/each}
+      {#each suggestions as s (s.face_id)}
+        <span
+          class="inline-flex h-6 max-w-full items-center rounded-full border border-dashed border-brand/60 bg-brand-soft/40 pr-0.5 pl-2 text-xs text-brand"
+          title="A face on this photo looks like {s.name}. Click or press Tab to add the name; Esc dismisses."
+        >
+          <button
+            type="button"
+            class="inline-flex min-w-0 items-center gap-1 hover:text-ink"
+            onclick={(e) => {
+              e.stopPropagation()
+              onaccept?.(s)
+            }}
+          >
+            <Icon name="scanFace" size={12} />
+            <span class="min-w-0 truncate">{s.name}</span>
+            <span class="opacity-70">?</span>
+          </button>
+          <button
+            type="button"
+            class="ml-0.5 grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full text-brand/70 hover:bg-surface hover:text-danger"
+            aria-label="Dismiss the suggestion {s.name}"
+            onclick={(e) => {
+              e.stopPropagation()
+              ondismiss?.(s)
+            }}
+          >
+            <Icon name="x" size={10} stroke={2.2} />
+          </button>
+        </span>
+      {/each}
       <input
         bind:this={input}
         bind:value={text}
@@ -210,6 +255,9 @@
       </ul>
     {/if}
   </div>
+  {#if suggestions.length}
+    <p class="text-[11px] text-ink-faint">A face looks like {suggestions.length === 1 ? 'this person' : 'these people'}. Tab adds {suggestions.length === 1 ? 'it' : 'the first'}, Esc dismisses.</p>
+  {/if}
   {#if full}
     <p class="text-[11px] text-ink-faint">A photo can have at most {MAX_PEOPLE} people.</p>
   {/if}

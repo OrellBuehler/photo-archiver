@@ -1,13 +1,13 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { store, type Meta, type MetaField } from '../store.svelte'
-  import { getImage } from '../api'
+  import { getImage, suggestNames } from '../api'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
-  import { MONTHS, STATUS, dateLabel, plural, type Image } from '../types'
+  import { MONTHS, STATUS, dateLabel, plural, type Image, type Suggestion } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
-  import { nameKey } from '../people'
+  import { nameKey, withNames } from '../people'
   import { differs, draftOfPlace, placeKey, placeOf, readDraft, whereIs } from '../places'
   import History from './History.svelte'
   import PeopleField from './PeopleField.svelte'
@@ -41,6 +41,32 @@
   const beforeNew = $derived(
     !!before && before.people.some((p) => !people.some((q) => nameKey(q) === nameKey(p))),
   )
+
+  // Names the faces of this photo suggest, until accepted or dismissed.
+  let suggested = $state<Suggestion[]>([])
+  let dismissed = $state<string[]>([])
+  let asked = 0
+  const offered = $derived(
+    suggested.filter((s) => !dismissed.includes(`${image.id}:${s.face_id}`) && !people.some((p) => nameKey(p) === nameKey(s.name))),
+  )
+
+  $effect(() => {
+    const id = image.id
+    void image.updated_at
+    if (saves > 0) return
+    const n = ++asked
+    untrack(() => {
+      suggestNames(id)
+        .then((s) => n === asked && (suggested = s))
+        .catch(() => n === asked && (suggested = []))
+    })
+  })
+
+  function accept(s: Suggestion) {
+    people = withNames(people, [s.name])
+    saves++
+    chain = chain.then(() => store.acceptSuggestion(image, s)).finally(() => saves--)
+  }
 
   // The place is saved when the field is left or Enter is pressed.
   const placeFromImage = () => draftOfPlace(placeOf(image))
@@ -377,6 +403,9 @@
         bind:input={inputs.people}
         names={people}
         onchange={changePeople}
+        suggestions={offered}
+        onaccept={accept}
+        ondismiss={(s) => (dismissed = [...dismissed, `${image.id}:${s.face_id}`])}
         onrename={(from, to) => store.renamePerson(from, to)}
         onadvance={() => {
           store.refocus = 'people'

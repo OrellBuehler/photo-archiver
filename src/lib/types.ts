@@ -314,6 +314,8 @@ const STEP_LABELS: Record<string, string> = {
   colorize_skipped: 'Colourize skipped, already in colour',
   split: 'Split into photos',
   convert: 'Converting',
+  find_faces: 'Finding faces',
+  name_faces: 'Naming faces',
 }
 
 /// The step of a batch that splits scans instead of restoring photos.
@@ -321,6 +323,81 @@ export const SPLIT_STEP = 'split'
 
 /// The step of a batch that writes the filed photos again in the archive format.
 export const CONVERT_STEP = 'convert'
+
+/// The step of a batch that looks for the faces on photos.
+export const FIND_FACES_STEP = 'find_faces'
+
+/// The models finding faces needs: the detector and the recognition network.
+export const FACE_MODELS = ['scrfd', 'arcface']
+
+/// What the faces on the filed photos come to.
+export interface FaceOverview {
+  /// Filed photos.
+  photos: number
+  /// Photos whose faces were looked for, and were not moved since.
+  scanned: number
+  /// Photos edited since their faces were looked for.
+  stale: number
+  faces: number
+  /// Faces big and clear enough for names to go by.
+  usable: number
+  /// Faces with a name linked to them.
+  named: number
+  /// Faces set aside as not being a person.
+  ignored: number
+}
+
+/// A name a photo's faces suggest: the face is like faces linked to that person.
+export interface Suggestion {
+  face_id: number
+  name: string
+  score: number
+}
+
+/// The step of a task that names the faces of a group.
+export const NAME_FACES_STEP = 'name_faces'
+
+/// Faces that look like one person, none of them named yet.
+export interface FaceGroup {
+  /// The lowest id among its faces.
+  id: number
+  /// The faces, the most typical first. Each is on a photo of its own.
+  faces: number[]
+  /// A person with a name this group looks like, if that is clear.
+  guess: { name: string; score: number } | null
+}
+
+/// A face of a photo, as the large view draws it.
+export interface PhotoFace {
+  id: number
+  /// The box, in fractions of the archive copy.
+  x: number
+  y: number
+  w: number
+  h: number
+  /// Big and clear enough for names to go by.
+  usable: boolean
+  /// Set aside as not being a person.
+  ignored: boolean
+  /// The name linked to the face.
+  person: string | null
+}
+
+/// What is known of the faces of one photo. The faces are given only while the
+/// photo is as it was when they were found.
+export interface PhotoFaces {
+  looked: boolean
+  fresh: boolean
+  width: number
+  height: number
+  faces: PhotoFace[]
+}
+
+/// The photos to look at for faces: never looked at, and edited since.
+export interface FaceTodo {
+  new: number[]
+  stale: number[]
+}
 
 export function stepLabel(key: string): string {
   return STEP_LABELS[key] ?? PIPELINE_STEPS.find((s) => s.key === key)?.label ?? key

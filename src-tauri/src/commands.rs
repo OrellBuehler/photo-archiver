@@ -319,6 +319,20 @@ async fn refile_ids(state: &AppState, ids: &[i64], before: &HashMap<i64, Tagged>
     Ok(())
 }
 
+/// Write the metadata of these photos' filed copies again, in place: for a change
+/// that is not a caption or a person, such as which face is whom.
+pub(crate) async fn retag_ids(state: &AppState, ids: &[i64]) -> CmdResult<()> {
+    for img in db::fetch_images(&state.db, ids).await.map_err(err)? {
+        if state.is_busy(img.id) {
+            continue;
+        }
+        if let Err(e) = pipeline::refile(state, &img, true).await {
+            log::warn!("retag: image {} failed: {e}", img.id);
+        }
+    }
+    Ok(())
+}
+
 /// The organized copy an edit works on, filed from the scan first if it is not
 /// there yet.
 async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf> {
@@ -343,7 +357,7 @@ async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf>
 }
 
 /// Rotate one image's organized copy 90°, snapshotting so it can be undone.
-async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
+pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
     if state.is_busy(id) {
         return Err(BUSY.into());
     }
@@ -903,14 +917,17 @@ pub(crate) async fn go_to_snapshot(
         db::set_history_pos(&state.db, id, target)
             .await
             .map_err(err)?;
-        // The state came back with the date, source and caption it was saved with.
-        exif::write_provenance(
+        // The state came back with the date, source and caption it was saved with,
+        // and with the faces it had: they are where they were again, or not.
+        let regions = crate::faces::regions_of(&state.db, id).await.ok().flatten();
+        exif::write_provenance_with(
             &abs,
             &img.source_path,
             img.date(),
             img.caption.as_deref(),
             &img.people,
             img.place().as_ref(),
+            regions.as_ref(),
         );
         if let Ok((w, h)) = image::image_dimensions(&abs) {
             db::set_image_dimensions(&state.db, id, w as i64, h as i64)

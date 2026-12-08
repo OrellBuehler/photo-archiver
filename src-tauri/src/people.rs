@@ -120,8 +120,10 @@ async fn touch(conn: &mut SqliteConnection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Drop the people nobody is on any more.
+/// Drop the people nobody is on any more, and the links from faces to a name that
+/// is no longer on the photo.
 pub async fn prune(conn: &mut SqliteConnection) -> Result<()> {
+    crate::faces::tidy(conn).await?;
     sqlx::query(
         "DELETE FROM people WHERE NOT EXISTS
            (SELECT 1 FROM image_people ip WHERE ip.person_id = people.id)",
@@ -339,6 +341,11 @@ pub async fn rename(pool: &SqlitePool, from: &str, to: &str, force: bool) -> Res
         }
         Some((other, _)) => {
             sqlx::query("UPDATE OR IGNORE image_people SET person_id = ? WHERE person_id = ?")
+                .bind(other)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE faces SET person_id = ? WHERE person_id = ?")
                 .bind(other)
                 .bind(id)
                 .execute(&mut *tx)
