@@ -79,7 +79,7 @@ fn noise(x: u32, y: u32, c: u32) -> i32 {
 }
 
 /// A photo-like scene: smooth colour with some grain and a few edges.
-fn scene(w: u32, h: u32) -> RgbImage {
+pub(super) fn scene(w: u32, h: u32) -> RgbImage {
     RgbImage::from_fn(w, h, |x, y| {
         let (fx, fy) = (x as i32 * 255 / w as i32, y as i32 * 255 / h as i32);
         let mut p = [
@@ -97,14 +97,18 @@ fn scene(w: u32, h: u32) -> RgbImage {
     })
 }
 
-fn temp(name: &str) -> std::path::PathBuf {
+pub(super) fn temp(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("pa_pins");
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }
 
 /// Run `step` on `img` filed as `<name>.png` and read the result back.
-fn through(name: &str, img: &RgbImage, step: impl FnOnce(&Path) -> Result<()>) -> RgbImage {
+pub(super) fn through(
+    name: &str,
+    img: &RgbImage,
+    step: impl FnOnce(&Path) -> Result<()>,
+) -> RgbImage {
     let path = temp(&format!("{name}.png"));
     save_rgb(img, &path).unwrap();
     step(&path).unwrap();
@@ -114,7 +118,7 @@ fn through(name: &str, img: &RgbImage, step: impl FnOnce(&Path) -> Result<()>) -
 }
 
 /// A print on white paper with a margin, and specks of dust on it.
-fn print_with_dust() -> RgbImage {
+pub(super) fn print_with_dust() -> RgbImage {
     let mut img = RgbImage::from_pixel(260, 200, Rgb([250, 250, 248]));
     let inner = scene(200, 150);
     image::imageops::replace(&mut img, &inner, 30, 25);
@@ -127,7 +131,7 @@ fn print_with_dust() -> RgbImage {
 }
 
 /// A print lying crooked on a bed: red left half, blue right half.
-fn crooked_print(degrees: f32) -> RgbImage {
+pub(super) fn crooked_print(degrees: f32) -> RgbImage {
     let mut bed = RgbImage::from_pixel(600, 480, Rgb([252, 252, 250]));
     for y in 120..360 {
         for x in 120..480 {
@@ -151,7 +155,7 @@ fn crooked_print(degrees: f32) -> RgbImage {
 }
 
 /// A faded photo with a yellow cast: narrow tones, and everything warm.
-fn faded() -> RgbImage {
+pub(super) fn faded() -> RgbImage {
     let img = scene(240, 180);
     RgbImage::from_fn(240, 180, |x, y| {
         let p = img.get_pixel(x, y);
@@ -221,7 +225,7 @@ fn cropping_and_straightening() {
 }
 
 /// What the tests of `imaging` use to draw lean lines.
-fn tests_draw_lines(img: &mut RgbImage, angles: &[f32]) {
+pub(super) fn tests_draw_lines(img: &mut RgbImage, angles: &[f32]) {
     let (w, h) = (img.width() as f32, img.height() as f32);
     for (i, a) in angles.iter().enumerate() {
         let y = h * (i as f32 + 1.0) / (angles.len() as f32 + 1.0);
