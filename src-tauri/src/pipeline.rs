@@ -519,8 +519,8 @@ pub async fn convert(state: &AppState, img: &ImageRecord, format: ArchiveFormat)
         .ok()
         .flatten();
     let (w, h) = tauri::async_runtime::spawn_blocking(move || {
-        let pixels = imaging::open_oriented(&read)?;
-        if let Err(e) = imaging::save_rgb(&pixels, &written) {
+        let pixels = imaging::open_oriented_photo(&read, imaging::keeps_depth(format))?;
+        if let Err(e) = imaging::save_photo(&pixels, &written) {
             let _ = std::fs::remove_file(&written);
             return Err(e);
         }
@@ -769,12 +769,20 @@ mod tests {
 
     /// `scans` copies of `img` as the scans in the source folder.
     async fn setup_with(root: &Path, scans: usize, img: &RgbImage) -> AppState {
+        setup_from(root, |source| {
+            for n in 1..=scans {
+                crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
+            }
+        })
+        .await
+    }
+
+    /// The scans in the source folder are what `write` puts there.
+    async fn setup_from(root: &Path, write: impl FnOnce(&Path)) -> AppState {
         let (source, data) = (root.join("scans"), root.join("data"));
         std::fs::create_dir_all(&source).unwrap();
         std::fs::create_dir_all(data.join("thumbnails")).unwrap();
-        for n in 1..=scans {
-            crate::imaging::save_rgb(img, &source.join(format!("SCAN_{n:04}.jpg"))).unwrap();
-        }
+        write(&source);
         let db = db::init_pool(&data).await.unwrap();
         crate::scan::scan_source(&db, source.clone()).await.unwrap();
         AppState {
@@ -929,6 +937,300 @@ mod tests {
             let img = get().await;
             assert_eq!((img.status.as_str(), img.organized_path), ("new", None));
             assert!(!out.join(&rel).exists());
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A scan in Adobe RGB, filed and turned upright by the first step: the copy
+    /// has the sRGB colours it stands for, the undo state before the step still
+    /// has the scan's own profile and opens as the same colours, and redoing the
+    /// step from it gives the same photo again.
+    #[test]
+    fn a_scan_in_adobe_rgb_comes_out_in_srgb() {
+        use crate::icc::testing::*;
+        use little_exif::exif_tag::ExifTag;
+        use little_exif::metadata::Metadata;
+        use moxcms::ColorProfile;
+
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_profile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            let truth = tiles();
+            let adobe = ColorProfile::new_adobe_rgb();
+            let icc = adobe.encode().unwrap();
+            // The scanner says the photo lies on its side.
+            let scan = write_tagged(
+                &state.source_dir().unwrap(),
+                "SCAN_0001.jpg",
+                &in_profile(&image::imageops::rotate270(&truth), &adobe),
+                Some(&icc),
+            );
+            let mut md = Metadata::new();
+            md.set_tag(ExifTag::Orientation(vec![6]));
+            md.write_to_file(&scan).unwrap();
+
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path;
+            let filed = state.output_dir().join(rel.unwrap());
+            assert_eq!(profile_in(&filed), Some(icc.clone()), "filed as it is");
+
+            restore(&state, &["organize", "orient"], false).await;
+            assert_eq!(profile_in(&filed).as_deref(), Some(crate::icc::srgb()));
+            let upright = crate::imaging::open_rgb(&filed).unwrap();
+            assert!(
+                tile_error(&upright, &truth) <= 6,
+                "{}",
+                tile_error(&upright, &truth)
+            );
+
+            // One step back is the copy as it was filed, in the scan's own profile.
+            assert!(snapshots::restore_to(&state, 1, 0, &filed).await.unwrap());
+            assert_eq!(profile_in(&filed), Some(icc));
+            let before = crate::imaging::open_oriented(&filed).unwrap();
+            assert!(tile_error(&before, &truth) <= 6);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A faded 16-bit scan of a print on white paper: narrow tones with detail
+    /// in the low bits, and two specks of dust.
+    fn deep_scan() -> crate::imaging::Rgb16Image {
+        let mut img = crate::imaging::Rgb16Image::from_fn(240, 180, |x, y| {
+            if (30..210).contains(&x) && (30..150).contains(&y) {
+                let t = (x - 30) as f64 / 179.0 + (y - 30) as f64 / 400.0;
+                let v = 22_000.0 + 9_000.0 * t + ((x * 7 + y * 3) % 40) as f64;
+                Rgb([(v + 300.0) as u16, v as u16, (v * 0.9) as u16])
+            } else {
+                Rgb([65_535; 3])
+            }
+        });
+        for (x, y) in [(90, 70), (150, 110)] {
+            for dx in 0..2 {
+                img.put_pixel(x + dx, y, Rgb([4_000; 3]));
+            }
+        }
+        img
+    }
+
+    fn depth(path: &Path) -> u8 {
+        crate::imaging::bits_per_channel(path).unwrap()
+    }
+
+    fn deep(path: &Path) -> crate::imaging::Rgb16Image {
+        match crate::imaging::open_photo(path).unwrap() {
+            crate::imaging::Photo::Sixteen(img) => img,
+            crate::imaging::Photo::Eight(_) => panic!("{path:?} has 8 bits"),
+        }
+    }
+
+    /// A 16-bit scan is filed, restored, undone, redone, started over, converted
+    /// between formats and refiled under another date, and never loses its bits
+    /// until a format with 8 asks for it.
+    #[test]
+    fn a_16_bit_scan_keeps_its_bits_through_every_step_and_every_change_of_file() {
+        use crate::imaging::{save_photo, Photo};
+        for (format, other) in [
+            (ArchiveFormat::Tiff, ArchiveFormat::Png),
+            (ArchiveFormat::Png, ArchiveFormat::Tiff),
+        ] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_deep_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                let scan = deep_scan();
+                let state = setup_from(&root, |source| {
+                    save_photo(&Photo::Sixteen(scan.clone()), &source.join("SCAN_0001.tif"))
+                        .unwrap();
+                })
+                .await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+
+                // Filed as it is, in 16 bits.
+                restore(&state, &["organize"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                assert!(rel.ends_with(ext), "{rel}");
+                let filed = out.join(&rel);
+                assert_eq!(depth(&filed), 16);
+                assert!(deep(&filed) == scan, "filed pixel for pixel");
+                let first = deep(&filed);
+
+                // Every classic step of a restore.
+                restore(
+                    &state,
+                    &[
+                        "organize",
+                        "orient",
+                        "crop",
+                        "deskew",
+                        "restore_color",
+                        "remove_dust",
+                    ],
+                    false,
+                )
+                .await;
+                assert_eq!(depth(&filed), 16, "{ext}: after the steps");
+                let done = deep(&filed);
+                assert!(done.width() < 240 && done.height() < 180, "cropped");
+                let spread = |img: &crate::imaging::Rgb16Image| {
+                    let g: Vec<u16> = img.pixels().map(|p| p[1]).collect();
+                    g.iter().max().unwrap() - g.iter().min().unwrap()
+                };
+                assert!(
+                    spread(&done) > 2 * 9_000,
+                    "colour restored: {}",
+                    spread(&done)
+                );
+                let mut tones: Vec<u16> = done.pixels().map(|p| p[1]).collect();
+                tones.sort_unstable();
+                tones.dedup();
+                assert!(tones.len() > 1_000, "{} tones", tones.len());
+
+                // Every state in the history is a 16-bit file.
+                let last = db::max_snapshot_seq(&state.db, 1).await.unwrap();
+                assert!(last >= 3, "{last} steps");
+                for seq in 0..=last {
+                    let snapshot = out.join(snapshot_rel(&state, seq).await);
+                    assert_eq!(depth(&snapshot), 16, "state {seq}");
+                }
+                assert!(deep(&out.join(snapshot_rel(&state, 0).await)) == first);
+
+                // Undo, redo and a jump back keep the bits of the state they return to.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&filed), 16);
+                assert!(deep(&filed) == deep(&out.join(snapshot_rel(&state, last - 1).await)));
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done);
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == first, "back to the filed copy");
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done);
+
+                // A crop by hand and a turn on top of it.
+                let hand = CropRect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.6,
+                    h: 0.6,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&filed), 16, "after a crop by hand");
+                crate::imaging::rotate(&filed, true).unwrap();
+                assert_eq!(depth(&filed), 16, "after a turn");
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == done, "undone to before the crop by hand");
+
+                // A new date moves the file; the metadata goes with it, the bits stay.
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, Some("Am See".into()))
+                    .await
+                    .unwrap();
+                let moved = refile(&state, &get().await, true).await.unwrap().unwrap();
+                assert_eq!(moved, format!("organized/1978/1978-06_SCAN_0001_1.{ext}"));
+                let filed = out.join(&moved);
+                assert_eq!(depth(&filed), 16, "refiled");
+                assert!(deep(&filed) == done);
+                assert_eq!(
+                    text(&filed, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Am See")
+                );
+                assert_eq!(
+                    crate::icc::testing::profile_in(&filed).as_deref(),
+                    Some(crate::icc::srgb())
+                );
+
+                // The other format with 16 bits keeps them, and the old file goes.
+                convert(&state, &get().await, other).await.unwrap();
+                let now = out.join(get().await.organized_path.unwrap());
+                assert_eq!(ArchiveFormat::of(&now), other);
+                assert!(!filed.exists());
+                assert_eq!(depth(&now), 16, "converted to {}", other.ext());
+                assert!(deep(&now) == done);
+                assert_eq!(
+                    text(&now, ::exif::Tag::ImageDescription).as_deref(),
+                    Some("Am See")
+                );
+                // An undo from there is a state saved in the first format.
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&now), 16, "undone across the formats");
+                assert!(deep(&now) == first);
+
+                // A JPEG has 8: the copy is written again reduced, and no further.
+                convert(&state, &get().await, ArchiveFormat::Jpeg)
+                    .await
+                    .unwrap();
+                let jpg = out.join(get().await.organized_path.unwrap());
+                assert_eq!(depth(&jpg), 8);
+                assert!(!now.exists());
+                crate::commands::go_to_snapshot(&state, 1, |_| last)
+                    .await
+                    .unwrap();
+                assert_eq!(depth(&jpg), 8, "undone to a state of 16 bits, written as 8");
+                assert_eq!(
+                    pixels(&state, &get().await.organized_path.unwrap()).dimensions(),
+                    done.dimensions()
+                );
+
+                // Start over: the scan is filed again, in 16 bits.
+                set_format(&state, format);
+                let img = get().await;
+                reset_image(&state, &img).await.unwrap();
+                restore(&state, &["organize"], false).await;
+                let again = out.join(get().await.organized_path.unwrap());
+                assert_eq!(depth(&again), 16, "started over");
+                assert!(deep(&again) == scan);
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// With a JPEG archive a 16-bit scan is reduced when it is filed.
+    #[test]
+    fn a_16_bit_scan_is_filed_as_8_bits_in_a_jpeg_archive() {
+        use crate::imaging::{save_photo, Photo};
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("pa_deep_jpg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let scan = deep_scan();
+            let state = setup_from(&root, |source| {
+                save_photo(&Photo::Sixteen(scan.clone()), &source.join("SCAN_0001.tif")).unwrap();
+            })
+            .await;
+            restore(&state, &["organize", "crop", "restore_color"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let filed = state.output_dir().join(&rel);
+            assert!(rel.ends_with(".jpg"));
+            assert_eq!(depth(&filed), 8);
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
@@ -3063,6 +3365,423 @@ mod tests {
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn face_at(x: f32, embedding: [f32; 4]) -> crate::faces::NewFace {
+        crate::faces::NewFace {
+            x,
+            y: 0.2,
+            w: 0.2,
+            h: 0.3,
+            score: 0.9,
+            usable: true,
+            embedding: embedding.to_vec(),
+            crop: None,
+        }
+    }
+
+    /// The photo's faces as found on its archive copy now, two of them, named.
+    async fn two_named_faces(state: &AppState, path: &Path) {
+        let size = image::image_dimensions(path).unwrap();
+        let token = crate::faces::token_of(&state.db, 1).await.unwrap();
+        crate::faces::store(
+            &state.db,
+            1,
+            &token,
+            size,
+            &[
+                face_at(0.1, [1.0, 0.0, 0.0, 0.0]),
+                face_at(0.6, [0.0, 1.0, 0.0, 0.0]),
+            ],
+        )
+        .await
+        .unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM faces ORDER BY x")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        crate::people::set(&state.db, 1, &["Anna".to_string(), "Hans".to_string()])
+            .await
+            .unwrap();
+        crate::faces::link(&state.db, 1, ids[0], "anna")
+            .await
+            .unwrap();
+        crate::faces::link(&state.db, 1, ids[1], "hans")
+            .await
+            .unwrap();
+        crate::commands::retag_ids(state, &[1]).await.unwrap();
+    }
+
+    /// The names of the regions a file says it has, with where each is, in percent.
+    fn regions_said(path: &Path) -> Option<Vec<(String, i32)>> {
+        crate::exif::read_face_regions(path).map(|r| {
+            assert_eq!((r.width, r.height), image::image_dimensions(path).unwrap());
+            r.faces
+                .iter()
+                .map(|f| (f.name.clone(), (f.x * 100.0).round() as i32))
+                .collect()
+        })
+    }
+
+    /// Face regions are an XMP segment and the colour profile an APP2 one: whatever
+    /// writes the one leaves the other, and the pixels, where they were, whether
+    /// the photo is filed, restored, undone, redone, cropped or its faces forgotten.
+    #[test]
+    fn face_regions_and_the_colour_profile_share_the_file_in_every_format() {
+        use crate::icc::testing::*;
+        use moxcms::ColorProfile;
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let root = crate::faces::Scratch::new(&format!("regions_icc_{}", format.ext()));
+            tauri::async_runtime::block_on(async {
+                let adobe = ColorProfile::new_adobe_rgb();
+                let icc = adobe.encode().unwrap();
+                let mut bed = RgbImage::from_pixel(240, 180, Rgb([255, 255, 255]));
+                for (x, y, p) in bed.enumerate_pixels_mut() {
+                    if (30..210).contains(&x) && (30..150).contains(&y) {
+                        *p = Rgb([(x % 200) as u8, (y % 200) as u8, 90]);
+                    }
+                }
+                let state = setup_from(&root, |source| {
+                    write_tagged(
+                        source,
+                        "SCAN_0001.jpg",
+                        &in_profile(&bed, &adobe),
+                        Some(&icc),
+                    );
+                })
+                .await;
+                set_format(&state, format);
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let path =
+                    || async { state.output_dir().join(get().await.organized_path.unwrap()) };
+                let srgb = Some(crate::icc::srgb().to_vec());
+                let jpeg = format == ArchiveFormat::Jpeg;
+                // The segments of a JPEG, in the order they are in: it must not change.
+                let kinds = |p: &Path| jpeg.then(|| jpeg_segments(p));
+                let both = vec![("Anna".to_string(), 10), ("Hans".to_string(), 60)];
+
+                // A JPEG scan is copied as it is, and keeps its own profile.
+                restore(&state, &["organize"], false).await;
+                let filed = path().await;
+                let filed_profile = if jpeg {
+                    Some(icc.clone())
+                } else {
+                    srgb.clone()
+                };
+                assert_eq!(profile_in(&filed), filed_profile, "{format:?} filed");
+                two_named_faces(&state, &filed).await;
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), filed_profile, "{format:?} named");
+                let order = kinds(&filed);
+                if let Some(order) = &order {
+                    let count = |k| order.iter().filter(|&&s| s == k).count();
+                    assert_eq!((count("exif"), count("xmp"), count("icc")), (1, 1, 1));
+                    let at = |k| order.iter().position(|&s| s == k).unwrap();
+                    assert!(at("exif") < at("xmp"), "{order:?}");
+                }
+                // Writing the file again, with nothing to change, changes no pixel.
+                let seen = pixels(&state, &get().await.organized_path.unwrap());
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert!(pixels(&state, &get().await.organized_path.unwrap()) == seen);
+                assert_eq!(kinds(&filed), order);
+
+                // A step that moves nothing: the regions stay, the profile is sRGB now.
+                restore(&state, &["restore_color"], false).await;
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), srgb, "{format:?} restored");
+                assert_eq!(kinds(&filed), order);
+
+                // Undone, it is the filed copy again, in the profile it had, with its faces.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), filed_profile, "{format:?} undone");
+                assert_eq!(kinds(&filed), order);
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), srgb, "{format:?} redone");
+                assert_eq!(kinds(&filed), order);
+
+                // A crop takes the regions out and leaves the profile and the names.
+                let hand = CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(regions_said(&filed), None, "{format:?}");
+                assert_eq!(profile_in(&filed), srgb, "{format:?} cropped");
+                assert_eq!(keywords(&filed).as_deref(), Some("Anna;Hans"));
+                if let Some(order) = kinds(&filed) {
+                    assert_eq!(order.iter().filter(|&&s| s == "xmp").count(), 1);
+                    assert_eq!(order.iter().filter(|&&s| s == "icc").count(), 1);
+                }
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), srgb, "{format:?} crop undone");
+
+                // Forgetting the faces takes the regions out of the file and no more.
+                let seen = pixels(&state, &get().await.organized_path.unwrap());
+                let named = crate::faces::named_photos(&state.db).await.unwrap();
+                crate::faces::forget_all(&state.db).await.unwrap();
+                crate::commands::retag_ids(&state, &named).await.unwrap();
+                assert_eq!(regions_said(&filed), None, "{format:?}");
+                assert_eq!(profile_in(&filed), srgb, "{format:?} forgotten");
+                assert_eq!(keywords(&filed).as_deref(), Some("Anna;Hans"));
+                assert!(pixels(&state, &get().await.organized_path.unwrap()) == seen);
+                state.db.close().await;
+            });
+        }
+    }
+
+    /// A photo whose archive copy has 16 bits: its faces are looked for on an 8-bit
+    /// view of it and the boxes are fractions of the picture, which the file has
+    /// the size of; naming one writes a region into the file without touching its
+    /// pixels, its depth or its profile, whatever happens to the photo after.
+    #[test]
+    fn faces_on_a_16_bit_copy_are_read_from_an_8_bit_view_and_written_without_touching_it() {
+        use crate::icc::testing::profile_in;
+        use crate::imaging::{open_oriented, save_photo, Photo};
+        let reduce = |img: &crate::imaging::Rgb16Image| Photo::Sixteen(img.clone()).into_eight();
+        for (format, other) in [
+            (ArchiveFormat::Tiff, ArchiveFormat::Png),
+            (ArchiveFormat::Png, ArchiveFormat::Tiff),
+        ] {
+            let root = crate::faces::Scratch::new(&format!("regions_deep_{}", format.ext()));
+            tauri::async_runtime::block_on(async {
+                let scan = deep_scan();
+                let state = setup_from(&root, |source| {
+                    save_photo(&Photo::Sixteen(scan.clone()), &source.join("SCAN_0001.tif"))
+                        .unwrap();
+                })
+                .await;
+                set_format(&state, format);
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let path =
+                    || async { state.output_dir().join(get().await.organized_path.unwrap()) };
+                let srgb = Some(crate::icc::srgb().to_vec());
+                let both = vec![("Anna".to_string(), 10), ("Hans".to_string(), 60)];
+
+                restore(&state, &["organize"], false).await;
+                let mut filed = path().await;
+                assert_eq!(depth(&filed), 16);
+                let kept = std::fs::read(&filed).unwrap();
+
+                // What the face search reads, on its way: the size is the file's, the
+                // pixels are the 8-bit reduction, and the file is not written to.
+                let view = open_oriented(&filed).unwrap();
+                assert_eq!(view.dimensions(), image::image_dimensions(&filed).unwrap());
+                assert!(view == reduce(&deep(&filed)));
+                assert_eq!(std::fs::read(&filed).unwrap(), kept);
+                two_named_faces(&state, &filed).await;
+                let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM faces ORDER BY x")
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+
+                // The small picture of a face is cut from that view, and the file is left alone.
+                let crop = crate::faces::crop_of(&state, ids[1]).await.unwrap();
+                assert_eq!(
+                    crop,
+                    crate::faces::cut_out(&view, (0.6, 0.2, 0.2, 0.3)).unwrap()
+                );
+                assert_eq!(depth(&filed), 16);
+
+                // Named, the regions are in the file; every pixel and the profile are as before.
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(depth(&filed), 16);
+                assert_eq!(profile_in(&filed), srgb);
+                let before = deep(&filed);
+                crate::commands::retag_ids(&state, &[1]).await.unwrap();
+                assert!(deep(&filed) == before, "{format:?}: retagging");
+                assert_eq!(depth(&filed), 16);
+
+                // A step that moves nothing keeps the regions, in 16 bits.
+                restore(&state, &["restore_color"], false).await;
+                assert_eq!(depth(&filed), 16);
+                assert!(deep(&filed) != before, "restored");
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), srgb);
+                let restored = deep(&filed);
+
+                // The same through undo and redo, and a refile under another date.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == before, "{format:?}: undone");
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == restored, "{format:?}: redone");
+                assert_eq!((depth(&filed), profile_in(&filed)), (16, srgb.clone()));
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                refile(&state, &get().await, false).await.unwrap();
+                filed = path().await;
+                assert!(filed.to_string_lossy().contains("1980"));
+                assert!(deep(&filed) == restored, "{format:?}: refiled");
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!((depth(&filed), profile_in(&filed)), (16, srgb.clone()));
+
+                // Written in the other format with 16 bits: the same pixels, the regions go along.
+                assert!(convert(&state, &get().await, other).await.unwrap());
+                filed = path().await;
+                assert!(filed.extension().unwrap() == other.ext());
+                assert!(deep(&filed) == restored, "{format:?}: converted");
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!((depth(&filed), profile_in(&filed)), (16, srgb.clone()));
+
+                // A model-run step leaves the geometry and takes the bits (here: its
+                // 8-bit result, recorded as the step is): the faces are still given,
+                // and written into the 8-bit file.
+                let flat = reduce(&restored);
+                crate::imaging::save_rgb(&flat, &filed).unwrap();
+                snapshots::record(&state, 1, "remove_lines", &filed)
+                    .await
+                    .unwrap();
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_some());
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(depth(&filed), 8);
+                assert_eq!(regions_said(&filed), Some(both.clone()), "{format:?}");
+                assert_eq!(profile_in(&filed), srgb);
+                assert!(crate::imaging::open_rgb(&filed).unwrap() == flat);
+
+                // Back to 16 bits by undo, then the faces are forgotten: no regions, the same pixels.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert!(deep(&filed) == restored, "{format:?}: undone to 16 bits");
+                let named = crate::faces::named_photos(&state.db).await.unwrap();
+                crate::faces::forget_all(&state.db).await.unwrap();
+                crate::commands::retag_ids(&state, &named).await.unwrap();
+                assert_eq!(regions_said(&filed), None, "{format:?}");
+                assert!(deep(&filed) == restored, "{format:?}: forgotten");
+                assert_eq!((depth(&filed), profile_in(&filed)), (16, srgb));
+                state.db.close().await;
+            });
+        }
+    }
+
+    /// The face search on a 16-bit archive copy finds what it finds on the 8-bit
+    /// picture the copy reduces to, leaves the file as it is, and the name given to
+    /// the face lands in the file as a region of the right size.
+    #[test]
+    #[ignore = "runs the real models: set PHOTO_ARCHIVER_MODEL_DIR (may be empty) and PHOTO_ARCHIVER_FACE_PHOTOS (with twain_1871.jpg)"]
+    fn the_real_models_find_the_faces_of_a_16_bit_copy_without_touching_it() {
+        use crate::icc::testing::profile_in;
+        use crate::imaging::{open_rgb, save_photo, Photo, Rgb16Image};
+        let root = crate::faces::Scratch::new("realfaces_deep");
+        tauri::async_runtime::block_on(async {
+            let photos = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_FACE_PHOTOS").unwrap());
+            let eight = open_rgb(&photos.join("twain_1871.jpg")).unwrap();
+            // A scan with 16 bits that reduces to that photograph, with grain in the low bits.
+            let grained = Rgb16Image::from_fn(eight.width(), eight.height(), |x, y| {
+                let p = eight.get_pixel(x, y);
+                Rgb([0, 1, 2].map(|c| {
+                    (p[c] as u32 * 257 + (x * 7 + y * 13 + c as u32) % 60).min(65_535) as u16
+                }))
+            });
+            let state = setup_from(&root, |source| {
+                save_photo(
+                    &Photo::Sixteen(grained.clone()),
+                    &source.join("SCAN_0001.tif"),
+                )
+                .unwrap();
+            })
+            .await;
+            set_format(&state, ArchiveFormat::Tiff);
+            let models = PathBuf::from(std::env::var_os("PHOTO_ARCHIVER_MODEL_DIR").unwrap());
+            std::fs::create_dir_all(state.models_dir()).unwrap();
+            for f in ["scrfd.onnx", "arcface.onnx"] {
+                if models.join(f).exists() {
+                    std::fs::copy(models.join(f), state.models_dir().join(f)).unwrap();
+                }
+            }
+            restore(&state, &["organize"], false).await;
+            let rel = db::get_image(&state.db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .organized_path
+                .unwrap();
+            let filed = state.output_dir().join(rel);
+            assert_eq!(depth(&filed), 16);
+            let kept = std::fs::read(&filed).unwrap();
+            let before = deep(&filed);
+
+            let t = find_faces_of_photo(&state).await;
+            assert_eq!((t.completed_images, t.failed_images), (1, 0));
+            assert_eq!(
+                std::fs::read(&filed).unwrap(),
+                kept,
+                "the search left the file"
+            );
+
+            // The same faces as on the 8-bit picture, and the file's size.
+            let mut twin = crate::faces::read_faces(&eight, &state.models_dir()).unwrap();
+            twin.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let found: Vec<(f32, f32, f32, f32, u32, u32)> = sqlx::query_as(
+                "SELECT f.x, f.y, f.w, f.h, s.width, s.height FROM faces f
+                 JOIN face_scans s ON s.image_id = f.image_id ORDER BY f.x",
+            )
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+            assert_eq!(found.len(), twin.len());
+            assert!(!found.is_empty());
+            for (f, t) in found.iter().zip(&twin) {
+                assert_eq!((f.4, f.5), image::image_dimensions(&filed).unwrap());
+                for (a, b) in [(f.0, t.x), (f.1, t.y), (f.2, t.w), (f.3, t.h)] {
+                    assert!((a - b).abs() < 1e-5, "{a} {b}");
+                }
+            }
+
+            // Named, the face is a region of the file, which keeps what it had.
+            crate::people::add(&state.db, &[1], &["Mark".to_string()])
+                .await
+                .unwrap();
+            sqlx::query("UPDATE faces SET person_id = (SELECT id FROM people)")
+                .execute(&state.db)
+                .await
+                .unwrap();
+            crate::commands::retag_ids(&state, &[1]).await.unwrap();
+            let regions = crate::exif::read_face_regions(&filed).unwrap();
+            assert_eq!(
+                (regions.width, regions.height),
+                image::image_dimensions(&filed).unwrap()
+            );
+            assert_eq!(regions.faces.len(), found.len());
+            assert_eq!(regions.faces[0].name, "Mark");
+            assert!((regions.faces[0].x - found[0].0).abs() < 1e-4);
+            assert!((regions.faces[0].w - found[0].2).abs() < 1e-4);
+            assert_eq!(depth(&filed), 16);
+            assert!(deep(&filed) == before);
+            assert_eq!(profile_in(&filed), Some(crate::icc::srgb().to_vec()));
+            assert_eq!(
+                crate::faces::todo(&state.db, None).await.unwrap(),
+                Default::default()
+            );
+            state.db.close().await;
+        });
     }
 
     #[test]

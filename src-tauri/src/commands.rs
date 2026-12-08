@@ -185,6 +185,23 @@ pub async fn looks_like_negative(state: State<'_, AppState>, id: i64) -> CmdResu
     .map_err(err)
 }
 
+/// How many bits per channel the filed copy of a photo has, read from the header of
+/// the file, for the inspector. `None` for a photo that is not filed.
+#[tauri::command]
+pub async fn archive_depth(state: State<'_, AppState>, id: i64) -> CmdResult<Option<u8>> {
+    let Some(rel) = db::get_image(&state.db, id)
+        .await
+        .map_err(err)?
+        .and_then(|img| img.organized_path)
+    else {
+        return Ok(None);
+    };
+    let abs = state.output_dir().join(rel);
+    tauri::async_runtime::spawn_blocking(move || imaging::bits_per_channel(&abs).ok())
+        .await
+        .map_err(err)
+}
+
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
 
 #[tauri::command]

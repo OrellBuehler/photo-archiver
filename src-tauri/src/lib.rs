@@ -10,6 +10,7 @@ mod gazetteer;
 mod grouping;
 mod hash;
 mod heic;
+mod icc;
 mod imaging;
 mod matching;
 mod ml;
@@ -137,6 +138,7 @@ pub fn run() {
             commands::list_image_ids,
             commands::get_thumbnail,
             commands::looks_like_negative,
+            commands::archive_depth,
             commands::start_batch,
             commands::cancel_task,
             commands::list_tasks,

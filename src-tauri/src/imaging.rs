@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{
-    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Luma, Rgb, RgbImage,
+    DynamicImage, ExtendedColorType, GrayImage, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader, Limits, Luma, Pixel, Rgb, RgbImage,
 };
 use imageproc::distance_transform::Norm;
 use imageproc::geometric_transformations::{
@@ -16,8 +17,16 @@ use imageproc::region_labelling::{connected_components, Connectivity};
 use rayon::prelude::*;
 use tiff::encoder::colortype::RGB8;
 use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder};
+use tiff::tags::Tag;
 
 use crate::models::CropRect;
+
+mod deep;
+mod tone16;
+pub(crate) use deep::{
+    bits_per_channel, keeps_depth, on_photo, open_photo, open_photo_as, save_photo, Buf, Channel,
+    Photo, Rgb16Image,
+};
 
 const JPEG_QUALITY: u8 = 97;
 
@@ -69,13 +78,26 @@ impl ArchiveFormat {
     }
 }
 
-/// Decode any photo we take in. A HEIC is told by its content, since an iPhone
-/// photo is sometimes renamed.
+/// Decode any photo we take in, in sRGB: a colour profile the file declares is
+/// converted from (see `icc`). A HEIC is told by its content, since an iPhone
+/// photo is sometimes renamed, and is converted by its own decoder.
 pub(crate) fn open_image(path: &Path) -> Result<DynamicImage> {
     if crate::heic::is_heif(path) {
         return Ok(DynamicImage::ImageRgb8(crate::heic::decode(path)?));
     }
-    Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let png = reader.format() == Some(ImageFormat::Png);
+    // What `ImageReader::decode` does, with the profile read on the way.
+    let mut decoder = reader.into_decoder()?;
+    let mut limits = Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let mut profile = decoder.icc_profile().ok().flatten();
+    if profile.is_none() && png {
+        profile = crate::icc::png_chunks_profile(path);
+    }
+    let img = DynamicImage::from_decoder(decoder)?;
+    Ok(crate::icc::to_srgb(img, profile.as_deref()))
 }
 
 pub(crate) fn open_rgb(path: &Path) -> Result<RgbImage> {
@@ -106,9 +128,12 @@ pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
         .into_dimensions()?)
 }
 
+/// The photo as a JPEG, with the sRGB profile its numbers are in.
 pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY).write_image(
+    let mut encoder = JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY);
+    encoder.set_icc_profile(crate::icc::srgb().to_vec())?;
+    encoder.write_image(
         img.as_raw(),
         img.width(),
         img.height(),
@@ -120,27 +145,33 @@ pub(crate) fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>> {
 /// Deflate with a predictor: the predictor is what lets it shrink a photograph.
 fn encode_tiff(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    TiffEncoder::new(&mut buf)?
+    let mut tiff = TiffEncoder::new(&mut buf)?
         .with_compression(Compression::Deflate(DeflateLevel::Balanced))
-        .with_predictor(Predictor::Horizontal)
-        .write_image::<RGB8>(img.width(), img.height(), img.as_raw())?;
+        .with_predictor(Predictor::Horizontal);
+    let mut image = tiff.new_image::<RGB8>(img.width(), img.height())?;
+    image
+        .encoder()
+        .write_tag(Tag::IccProfile, crate::icc::srgb())?;
+    image.write_data(img.as_raw())?;
     Ok(buf.into_inner())
 }
 
 fn encode_png(img: &RgbImage) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive)
-        .write_image(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            ExtendedColorType::Rgb8,
-        )?;
+    let mut encoder =
+        PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive);
+    encoder.set_icc_profile(crate::icc::srgb().to_vec())?;
+    encoder.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        ExtendedColorType::Rgb8,
+    )?;
     Ok(buf)
 }
 
 /// Write the photo in the format its file name says: JPEG unless it ends in
-/// `.tif` or `.png`. All of it is 8-bit RGB.
+/// `.tif` or `.png`. All of it is 8-bit RGB, with an sRGB profile.
 pub(crate) fn save_rgb(img: &RgbImage, path: &Path) -> Result<()> {
     let bytes = match ArchiveFormat::of(path) {
         ArchiveFormat::Jpeg => encode_jpeg(img)?,
@@ -154,13 +185,24 @@ pub(crate) fn save_rgb(img: &RgbImage, path: &Path) -> Result<()> {
 // ─── Manual rotation (90° steps) ──────────────────────────────────────────────
 
 pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
-    let img = open_rgb(path)?;
-    let out = if clockwise {
-        image::imageops::rotate90(&img)
+    let out = on_photo!(open_photo(path)?, |img| if clockwise {
+        image::imageops::rotate90(img)
     } else {
-        image::imageops::rotate270(&img)
+        image::imageops::rotate270(img)
+    });
+    save_photo(&out, path)
+}
+
+/// Turn the photo `quarters` quarter turns clockwise, in place, keeping its depth.
+pub(crate) fn turn(path: &Path, quarters: usize) -> Result<()> {
+    let photo = open_photo(path)?;
+    let out = match quarters % 4 {
+        1 => on_photo!(photo, |img| image::imageops::rotate90(img)),
+        2 => on_photo!(photo, |img| image::imageops::rotate180(img)),
+        3 => on_photo!(photo, |img| image::imageops::rotate270(img)),
+        _ => return Ok(()),
     };
-    save_rgb(&out, path)
+    save_photo(&out, path)
 }
 
 // ─── EXIF auto-orientation (bake rotation into pixels, drop the tag) ──────────
@@ -172,26 +214,39 @@ pub fn orient(path: &Path) -> Result<()> {
     if o <= 1 {
         return Ok(());
     }
-    save_rgb(&apply_orientation(open_rgb(path)?, o), path)
+    let out = on_photo!(open_photo(path)?, |img| oriented(img, o)
+        .unwrap_or_else(|| img.clone()));
+    save_photo(&out, path)
 }
 
-/// The photo as it is shown: its pixels with the scanner's EXIF orientation applied.
+/// The photo as it is shown: its pixels with the scanner's EXIF orientation
+/// applied. 8 bits per channel; `open_oriented_photo` keeps a deeper photo's.
 pub(crate) fn open_oriented(path: &Path) -> Result<RgbImage> {
-    let img = open_rgb(path)?;
+    Ok(open_oriented_photo(path, false)?.into_eight())
+}
+
+/// `open_oriented`, keeping the depth of a photo with more than 8 bits if `deep`.
+pub(crate) fn open_oriented_photo(path: &Path, deep: bool) -> Result<Photo> {
+    let photo = open_photo_as(path, deep)?;
     Ok(match crate::exif::read_orientation(path) {
-        Some(o) => apply_orientation(img, o),
-        None => img,
+        Some(o) if o > 1 => on_photo!(photo, |img| oriented(img, o).unwrap_or_else(|| img.clone())),
+        _ => photo,
     })
 }
 
 /// The photo as it is shown, turned `turn` quarter turns clockwise.
 pub(crate) fn open_turned(path: &Path, turn: i64) -> Result<RgbImage> {
-    let img = open_oriented(path)?;
+    Ok(open_turned_photo(path, turn, false)?.into_eight())
+}
+
+/// `open_turned`, keeping the depth of a photo with more than 8 bits if `deep`.
+pub(crate) fn open_turned_photo(path: &Path, turn: i64, deep: bool) -> Result<Photo> {
+    let photo = open_oriented_photo(path, deep)?;
     Ok(match turn.rem_euclid(4) {
-        1 => image::imageops::rotate90(&img),
-        2 => image::imageops::rotate180(&img),
-        3 => image::imageops::rotate270(&img),
-        _ => img,
+        1 => on_photo!(photo, |img| image::imageops::rotate90(img)),
+        2 => on_photo!(photo, |img| image::imageops::rotate180(img)),
+        3 => on_photo!(photo, |img| image::imageops::rotate270(img)),
+        _ => photo,
     })
 }
 
@@ -204,37 +259,93 @@ pub(crate) fn displayable_turned(path: &Path, turn: i64) -> Result<Vec<u8>> {
     }
 }
 
-/// The pixels as they look with EXIF orientation `o` applied.
+/// The pixels as they look with EXIF orientation `o` applied; `None` for an
+/// orientation that moves nothing.
+fn oriented<T: Channel>(img: &Buf<T>, o: u16) -> Option<Buf<T>>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
+    use image::imageops::{flip_horizontal, flip_vertical, rotate180, rotate270, rotate90};
+    Some(match o {
+        2 => flip_horizontal(img),
+        3 => rotate180(img),
+        4 => flip_vertical(img),
+        5 => rotate90(&flip_horizontal(img)),
+        6 => rotate90(img),
+        7 => rotate270(&flip_horizontal(img)),
+        8 => rotate270(img),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
 fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
-    match o {
-        2 => image::imageops::flip_horizontal(&img),
-        3 => image::imageops::rotate180(&img),
-        4 => image::imageops::flip_vertical(&img),
-        5 => image::imageops::rotate90(&image::imageops::flip_horizontal(&img)),
-        6 => image::imageops::rotate90(&img),
-        7 => image::imageops::rotate270(&image::imageops::flip_horizontal(&img)),
-        8 => image::imageops::rotate270(&img),
-        _ => img,
-    }
+    oriented(&img, o).unwrap_or(img)
 }
 
 // ─── Auto-crop blank scan margins (white or dark) ─────────────────────────────
 
 pub fn crop(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
-    let (w, h) = img.dimensions();
-    if w < 16 || h < 16 {
+    let photo = open_photo(path)?;
+    let Some(cut) = plan_crop(&photo.gray8(), photo.dimensions()) else {
         return Ok(());
+    };
+    let out = on_photo!(photo, |img| cut_out(img, &cut));
+    save_photo(&out, path)
+}
+
+/// Where `crop` cuts.
+enum Cut {
+    /// Turn the print upright about its own centre, then cut `x, y, width, height`
+    /// out of the result. The bed around it is white or black.
+    Upright {
+        tilt: Tilt,
+        white_bg: bool,
+        rect: (u32, u32, u32, u32),
+    },
+    /// Cut `x, y, width, height` out of the scan.
+    Box { rect: (u32, u32, u32, u32) },
+}
+
+fn cut_out<T: Channel>(img: &Buf<T>, cut: &Cut) -> Buf<T>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
+    match cut {
+        Cut::Upright {
+            tilt: t,
+            white_bg,
+            rect: (x, y, w, h),
+        } => {
+            let fill = if *white_bg { T::MAX } else { T::narrow(0) };
+            let upright = warp::rotate(
+                img,
+                t.center,
+                -t.degrees.to_radians(),
+                Interpolation::Bilinear,
+                Border::Constant(Rgb([fill, fill, fill])),
+            );
+            image::imageops::crop_imm(&upright, *x, *y, *w, *h).to_image()
+        }
+        Cut::Box { rect: (x, y, w, h) } => {
+            image::imageops::crop_imm(img, *x, *y, *w, *h).to_image()
+        }
     }
-    let gray = image::imageops::grayscale(&img);
-    let blurred = imageproc::filter::gaussian_blur_f32(&gray, 1.5);
+}
+
+/// What to cut from a scan whose grey is `gray`, or `None` to leave it as it is.
+fn plan_crop(gray: &GrayImage, (w, h): (u32, u32)) -> Option<Cut> {
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let blurred = imageproc::filter::gaussian_blur_f32(gray, 1.5);
 
     // A flatbed margin is either bright (blank paper) or dark (scanner lid).
     // Read the background from a thin border frame; anything in between is not a
     // confident margin, so leave the image untouched.
     let bg = border_median_luma(&blurred);
     if bg < 190 && bg > 65 {
-        return Ok(());
+        return None;
     }
     const TOL: u8 = 28;
     let white_bg = bg >= 190;
@@ -258,9 +369,7 @@ pub fn crop(path: &Path) -> Result<()> {
     let mask = imageproc::morphology::close(&mask, Norm::LInf, 7);
 
     // Work with the single largest content region (the print), ignoring stray blobs.
-    let Some(blob) = largest_component(&mask) else {
-        return Ok(());
-    };
+    let blob = largest_component(&mask)?;
     let (minx, miny, maxx, maxy) = blob.bbox;
 
     // A little bed is kept around a print, so no edge of it is cut. A picture in a
@@ -275,27 +384,19 @@ pub fn crop(path: &Path) -> Result<()> {
             ((maxy as i64 + m).min(h as i64 - 1)) as u32,
         )
     } else {
-        trim_surround(&gray, bg, blob.bbox)
+        trim_surround(gray, bg, blob.bbox)
     };
     let cw = x1 - x0 + 1;
     let ch = y1 - y0 + 1;
 
     let area_ratio = (cw as f64 * ch as f64) / (w as f64 * h as f64);
     if !(0.03..=0.985).contains(&area_ratio) {
-        return Ok(());
+        return None;
     }
 
     // A print that lay crooked on the glass: turn it upright around its own
     // centre and cut along its edges, instead of keeping a box with bed wedges.
     if let Some(t) = print_tilt(&blob) {
-        let fill = if white_bg { 255 } else { 0 };
-        let upright = warp::rotate(
-            &img,
-            t.center,
-            -t.degrees.to_radians(),
-            Interpolation::Bilinear,
-            Border::Constant(Rgb([fill, fill, fill])),
-        );
         // A hair inside the outline, so no sliver of the bed is left.
         const INSET: f32 = 3.0;
         let (hw, hh) = (t.width / 2.0 - INSET, t.height / 2.0 - INSET);
@@ -304,15 +405,17 @@ pub fn crop(path: &Path) -> Result<()> {
         let rx1 = ((t.center.0 + hw).floor() as u32).min(w - 1);
         let ry1 = ((t.center.1 + hh).floor() as u32).min(h - 1);
         if rx1 > rx0 + 8 && ry1 > ry0 + 8 {
-            let cropped =
-                image::imageops::crop_imm(&upright, rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1)
-                    .to_image();
-            return save_rgb(&cropped, path);
+            return Some(Cut::Upright {
+                tilt: t,
+                white_bg,
+                rect: (rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1),
+            });
         }
     }
 
-    let cropped = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
-    save_rgb(&cropped, path)
+    Some(Cut::Box {
+        rect: (x0, y0, cw, ch),
+    })
 }
 
 /// Median luma of a thin frame around the image edges. The median stays correct
@@ -558,10 +661,18 @@ const MIN_TILT_LINES: usize = 8;
 const TILT_AGREEMENT: f64 = 0.6;
 
 pub fn deskew(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
-    let (w, h) = img.dimensions();
-    let gray = image::imageops::grayscale(&img);
-    let edges = imageproc::edges::canny(&gray, 50.0, 150.0);
+    let photo = open_photo(path)?;
+    let Some(median) = lean_of(&photo.gray8()) else {
+        return Ok(());
+    };
+    let out = on_photo!(photo, |img| levelled(img, median));
+    save_photo(&out, path)
+}
+
+/// How many degrees the lines of a photo whose grey is `gray` lean, if they agree
+/// on a lean that is worth turning by.
+fn lean_of(gray: &GrayImage) -> Option<f64> {
+    let edges = imageproc::edges::canny(gray, 50.0, 150.0);
     let lines = imageproc::hough::detect_lines(
         &edges,
         imageproc::hough::LineDetectionOptions {
@@ -570,7 +681,7 @@ pub fn deskew(path: &Path) -> Result<()> {
         },
     );
     if lines.is_empty() {
-        return Ok(());
+        return None;
     }
 
     let mut devs: Vec<f64> = Vec::new();
@@ -590,7 +701,7 @@ pub fn deskew(path: &Path) -> Result<()> {
     // pointing every which way, are just the picture — turning by their median
     // would rotate (and crop) a photo that was straight all along.
     if devs.len() < MIN_TILT_LINES {
-        return Ok(());
+        return None;
     }
     devs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = devs[devs.len() / 2];
@@ -598,27 +709,35 @@ pub fn deskew(path: &Path) -> Result<()> {
     if (agreeing as f64) < TILT_AGREEMENT * devs.len() as f64
         || !(0.5..=10.0).contains(&median.abs())
     {
-        return Ok(());
+        return None;
     }
+    Some(median)
+}
 
+/// The photo turned back by `median` degrees, cut to the largest upright
+/// rectangle that has no corner of the turn in it.
+fn levelled<T: Channel>(img: &Buf<T>, median: f64) -> Buf<T>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
+    let (w, h) = img.dimensions();
     let theta = (median * std::f64::consts::PI / 180.0) as f32;
     let rotated = rotate_about_center(
-        &img,
+        img,
         -theta,
         Interpolation::Bilinear,
-        Border::Constant(Rgb([0, 0, 0])),
+        Border::Constant(Rgb([T::narrow(0); 3])),
     );
 
     let (rw, rh) = largest_rotated_rect(w as f64, h as f64, median.to_radians().abs());
     let rw = (rw.floor() as u32).min(w);
     let rh = (rh.floor() as u32).min(h);
     if rw == 0 || rh == 0 {
-        return save_rgb(&rotated, path);
+        return rotated;
     }
     let x0 = (w - rw) / 2;
     let y0 = (h - rh) / 2;
-    let cropped = image::imageops::crop_imm(&rotated, x0, y0, rw, rh).to_image();
-    save_rgb(&cropped, path)
+    image::imageops::crop_imm(&rotated, x0, y0, rw, rh).to_image()
 }
 
 /// Largest axis-aligned rectangle that fits inside a w×h image rotated by `angle` (rad).
@@ -663,10 +782,16 @@ const EDGE_SLACK: f64 = 1e-6;
 /// leave empty corners in it, so the rectangle is first shrunk, if need be, until
 /// it lies wholly inside both: the result never has empty corners.
 pub fn crop_by_hand(path: &Path, degrees: f64, rect: CropRect) -> Result<()> {
-    save_rgb(&hand_crop(&open_oriented(path)?, degrees, rect)?, path)
+    let out = on_photo!(open_oriented_photo(path, true)?, |img| hand_crop(
+        img, degrees, rect
+    )?);
+    save_photo(&out, path)
 }
 
-fn hand_crop(img: &RgbImage, degrees: f64, rect: CropRect) -> Result<RgbImage> {
+fn hand_crop<T: Channel>(img: &Buf<T>, degrees: f64, rect: CropRect) -> Result<Buf<T>>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
     let valid = [degrees, rect.x, rect.y, rect.w, rect.h]
         .iter()
         .all(|v| v.is_finite())
@@ -701,7 +826,7 @@ fn hand_crop(img: &RgbImage, degrees: f64, rect: CropRect) -> Result<RgbImage> {
         * Projection::translate(cx, cy)
         * Projection::rotate(degrees.to_radians() as f32)
         * Projection::translate(-cx, -cy);
-    let mut out = RgbImage::new(cw, ch);
+    let mut out = Buf::<T>::new(cw, ch);
     warp::warp_into(
         img,
         turn,
@@ -756,10 +881,19 @@ fn fit_in_turned(rect: CropRect, w: f64, h: f64, degrees: f64) -> Option<(f64, f
 // ─── Dust / speck removal ─────────────────────────────────────────────────────
 
 pub fn remove_dust(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
-    let (w, h) = img.dimensions();
-    let gray = image::imageops::grayscale(&img);
-    let mean = imageproc::filter::box_filter(&gray, 5, 5);
+    let photo = open_photo(path)?;
+    let Some(dust) = dust_in(&photo.gray8()) else {
+        return Ok(());
+    };
+    let out = on_photo!(photo, |img| inpaint(img, &dust));
+    save_photo(&out, path)
+}
+
+/// The specks of dust in a photo whose grey is `gray`: small spots that are
+/// lighter or darker than their surroundings. `None` if there are none.
+fn dust_in(gray: &GrayImage) -> Option<GrayImage> {
+    let (w, h) = gray.dimensions();
+    let mean = imageproc::filter::box_filter(gray, 5, 5);
 
     let mut mask = GrayImage::new(w, h);
     for y in 0..h {
@@ -775,7 +909,7 @@ pub fn remove_dust(path: &Path) -> Result<()> {
     let labels = connected_components(&mask, Connectivity::Eight, Luma([0u8]));
     let max_label = labels.pixels().map(|p| p[0]).max().unwrap_or(0);
     if max_label == 0 {
-        return Ok(());
+        return None;
     }
     let mut sizes = vec![0u32; (max_label + 1) as usize];
     for p in labels.pixels() {
@@ -791,16 +925,14 @@ pub fn remove_dust(path: &Path) -> Result<()> {
             any = true;
         }
     }
-    if !any {
-        return Ok(());
-    }
-
-    let out = inpaint(&img, &dust);
-    save_rgb(&out, path)
+    any.then_some(dust)
 }
 
 /// Fill masked pixels by iteratively averaging known neighbours (boundary inward).
-fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
+fn inpaint<T: Channel>(img: &Buf<T>, mask: &GrayImage) -> Buf<T>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
     let (w, h) = img.dimensions();
     let mut out = img.clone();
     let mut todo: Vec<(u32, u32)> = mask
@@ -839,9 +971,9 @@ fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
                         continue;
                     }
                     let p = out.get_pixel(nx, ny);
-                    sum[0] += p[0] as u32;
-                    sum[1] += p[1] as u32;
-                    sum[2] += p[2] as u32;
+                    sum[0] += p[0].widen();
+                    sum[1] += p[1].widen();
+                    sum[2] += p[2].widen();
                     cnt += 1;
                 }
             }
@@ -853,9 +985,9 @@ fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
                 x,
                 y,
                 Rgb([
-                    (sum[0] / cnt) as u8,
-                    (sum[1] / cnt) as u8,
-                    (sum[2] / cnt) as u8,
+                    T::narrow(sum[0] / cnt),
+                    T::narrow(sum[1] / cnt),
+                    T::narrow(sum[2] / cnt),
                 ]),
             );
             filled[idx(x, y)] = true;
@@ -868,14 +1000,24 @@ fn inpaint(img: &RgbImage, mask: &GrayImage) -> RgbImage {
 // ─── Colour restoration (CLAHE on L, neutralise a/b, boost saturation) ────────
 
 pub fn restore_color(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
+    let out = match open_photo(path)? {
+        Photo::Eight(img) => restored(&img).map(Photo::Eight),
+        Photo::Sixteen(img) => tone16::restored(&img).map(Photo::Sixteen),
+    };
+    match out {
+        Some(out) => save_photo(&out, path),
+        None => Ok(()),
+    }
+}
+
+/// `restore_color` of a photo with 8 bits per channel.
+fn restored(img: &RgbImage) -> Option<RgbImage> {
     let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     let n = wu * hu;
     if n == 0 {
-        return Ok(());
+        return None;
     }
-
     let lin = srgb_lut();
     let lab: Vec<(u8, f32, f32)> = img
         .as_raw()
@@ -904,8 +1046,7 @@ pub fn restore_color(path: &Path) -> Result<()> {
         let (r2, g2, b2) = hsv_to_rgb(hh, (ss * 1.15).min(1.0), vv);
         px.copy_from_slice(&[to_u8(r2), to_u8(g2), to_u8(b2)]);
     });
-    let out = RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions");
-    save_rgb(&out, path)
+    Some(RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions"))
 }
 
 fn clahe(l: &[u8], w: usize, h: usize, tiles_x: usize, tiles_y: usize, clip_limit: f32) -> Vec<u8> {
@@ -1019,10 +1160,23 @@ pub(crate) fn srgb_lut() -> &'static [f32; 256] {
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
+/// sRGB level of a photo with 16 bits per channel → linear light, tabulated.
+pub(crate) fn srgb_lut16() -> &'static [f32] {
+    static LUT: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|i| srgb_to_linear(i as f32 / 65535.0))
+            .collect()
+    })
+}
+
 pub(crate) fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rl = lin[r as usize];
-    let gl = lin[g as usize];
-    let bl = lin[b as usize];
+    lab_of_light(lin[r as usize], lin[g as usize], lin[b as usize])
+}
+
+/// Lab of the colour with this linear light in sRGB (D65).
+#[inline]
+fn lab_of_light(rl: f32, gl: f32, bl: f32) -> (f32, f32, f32) {
     // sRGB -> XYZ (D65)
     let x = (rl * 0.4124 + gl * 0.3576 + bl * 0.1805) / 0.95047;
     let y = rl * 0.2126 + gl * 0.7152 + bl * 0.0722;
@@ -1114,6 +1268,13 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     };
     (r + m, g + m, b + m)
 }
+
+#[cfg(test)]
+mod deep_steps;
+#[cfg(test)]
+mod perf;
+#[cfg(test)]
+mod pins;
 
 #[cfg(test)]
 mod tests {

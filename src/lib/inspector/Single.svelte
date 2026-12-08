@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { store, type Meta, type MetaField } from '../store.svelte'
-  import { getImage, suggestNames } from '../api'
+  import { archiveDepth, getImage, suggestNames } from '../api'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
   import { MONTHS, STATUS, dateLabel, plural, type Image, type Suggestion } from '../types'
   import Icon from '../ui/Icon.svelte'
@@ -15,6 +15,25 @@
   import PrecisionPick from './PrecisionPick.svelte'
 
   let { image }: { image: Image } = $props()
+
+  // Bits per channel of the filed copy: said when it has more than a JPEG's 8.
+  let depth = $state<number | null>(null)
+  $effect(() => {
+    const id = image.id
+    void image.updated_at
+    void store.thumbVersion
+    depth = null
+    if (!image.organized_path) return
+    let live = true
+    archiveDepth(id)
+      .then((bits) => {
+        if (live) depth = bits
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  })
 
   const fromImage = () => ({
     title: image.title ?? '',
@@ -573,6 +592,10 @@
       {#if image.organized_path}
         <dt class="text-ink-faint">Archive</dt>
         <dd class="truncate text-ink select-text" title={image.organized_path}>{image.organized_path.replace(/^organized\//, '')}</dd>
+        {#if depth != null && depth > 8}
+          <dt class="text-ink-faint">Depth</dt>
+          <dd class="text-ink" title="Bits per colour channel of the copy in the archive. A JPEG has 8; the models work on 8, and a step that uses one writes an 8-bit copy.">{depth} bits per channel</dd>
+        {/if}
       {/if}
     </dl>
   </section>

@@ -26,6 +26,19 @@
 //! maths is written for light as `f32`, and the bytes only enter and leave
 //! through a table built from it.
 //!
+//! **16 bits per channel.** The dense parts of a negative are the bright parts of
+//! the scene, and they sit in a few levels of the scan; the power of 1/γ then
+//! spreads them over many levels of the positive. From a scan of 8 bits the
+//! neighbouring levels end up far apart, as steps and noise (the "noisy and a
+//! little cyan" highlights of a thin negative); from 16 bits there are levels
+//! between them. A scan that has 16 (and is filed as TIFF or PNG, see
+//! `imaging::deep`) takes `positive16` instead of `positive`: the same estimate,
+//! made on a small copy that is read at 16 bits, and the same curve, but the
+//! table has 65 536 entries per channel, indexed by the sample, and gives the
+//! sample of the result at 16 bits. `positive` is not touched, so an 8-bit scan
+//! comes out as it always did. Whether a scan looks like a negative is decided
+//! on 8 bits either way.
+//!
 //! The area around the film is made black: the light table and the clear border
 //! are brighter than the base and come out black by themselves, and the holder,
 //! which let no light through at all, would come out white; it is painted black
@@ -35,10 +48,12 @@
 use std::path::Path;
 
 use anyhow::{bail, Result};
-use image::{imageops, imageops::FilterType, RgbImage};
+use image::{imageops, imageops::FilterType, Pixel, Rgb, RgbImage};
 use rayon::prelude::*;
 
-use crate::imaging::{linear_to_srgb, open_rgb, save_rgb, srgb_lut};
+use crate::imaging::{
+    linear_to_srgb, open_photo, save_photo, srgb_lut, srgb_lut16, Buf, Channel, Photo, Rgb16Image,
+};
 
 /// The side of the copy that the statistics are taken from.
 const PROBE_SIDE: u32 = 320;
@@ -113,7 +128,11 @@ struct Estimate {
     holder: Option<Holder>,
 }
 
-fn probe(img: &RgbImage) -> RgbImage {
+/// A copy of the scan no longer than `PROBE_SIDE` on a side.
+fn probe<T: Channel>(img: &Buf<T>) -> Buf<T>
+where
+    Rgb<T>: Pixel<Subpixel = T>,
+{
     let (w, h) = img.dimensions();
     if w.max(h) <= PROBE_SIDE {
         return img.clone();
@@ -123,11 +142,35 @@ fn probe(img: &RgbImage) -> RgbImage {
     imageops::resize(img, size(w), size(h), FilterType::Triangle)
 }
 
-fn light_of(img: &RgbImage) -> Vec<[f32; 3]> {
-    let lin = srgb_lut();
-    img.pixels()
-        .map(|p| [lin[p[0] as usize], lin[p[1] as usize], lin[p[2] as usize]])
-        .collect()
+/// A small copy of a scan, as the light each pixel let through: all that the
+/// statistics of a scan are taken from.
+struct Small {
+    w: usize,
+    h: usize,
+    light: Vec<[f32; 3]>,
+}
+
+impl Small {
+    /// `lin` takes a level of the scan to its light.
+    fn of<T: Channel>(img: &Buf<T>, lin: &[f32]) -> Small
+    where
+        Rgb<T>: Pixel<Subpixel = T>,
+    {
+        let small = probe(img);
+        let light = small
+            .pixels()
+            .map(|p| p.0.map(|v| lin[v.widen() as usize]))
+            .collect();
+        Small {
+            w: small.width() as usize,
+            h: small.height() as usize,
+            light,
+        }
+    }
+
+    fn of_eight(img: &RgbImage) -> Small {
+        Small::of(img, srgb_lut())
+    }
 }
 
 fn quantile(v: &mut [f32], q: f32) -> f32 {
@@ -142,9 +185,9 @@ fn masked(p: &[f32; 3]) -> bool {
 
 /// The pixels of the copy that are film: neither holder nor light table, nor the
 /// blend of one of them with film that a smaller copy makes along its edge.
-fn film_light(small: &RgbImage) -> (Vec<[f32; 3]>, usize) {
-    let (w, h) = (small.width() as usize, small.height() as usize);
-    let light = light_of(small);
+fn film_light(small: &Small) -> (Vec<[f32; 3]>, usize) {
+    let (w, h) = (small.w, small.h);
+    let light = &small.light;
     let lin = srgb_lut();
     let (opaque, clear) = (lin[OPAQUE], lin[CLEAR]);
     let nothing: Vec<bool> = light
@@ -163,9 +206,8 @@ fn film_light(small: &RgbImage) -> (Vec<[f32; 3]>, usize) {
     (film, light.len())
 }
 
-fn estimate(img: &RgbImage) -> Option<Estimate> {
-    let small = probe(img);
-    let (film, total) = film_light(&small);
+fn estimate(small: &Small) -> Option<Estimate> {
+    let (film, total) = film_light(small);
     if (film.len() as f32) < MIN_FILM_SHARE * total as f32 {
         return None;
     }
@@ -199,17 +241,18 @@ fn estimate(img: &RgbImage) -> Option<Estimate> {
     };
     Some(Estimate {
         curve,
-        holder: holder_of(&small),
+        holder: holder_of(small),
     })
 }
 
 /// The pixels of the copy that no light came through and that reach the edge of
 /// the scan through others like them, grown by the width of the soft edge.
-fn holder_of(small: &RgbImage) -> Option<Holder> {
-    let (w, h) = (small.width() as usize, small.height() as usize);
+fn holder_of(small: &Small) -> Option<Holder> {
+    let (w, h) = (small.w, small.h);
     let lin = srgb_lut();
     let opaque = lin[OPAQUE];
-    let dark: Vec<bool> = light_of(small)
+    let dark: Vec<bool> = small
+        .light
         .iter()
         .map(|p| p.iter().all(|&v| v <= opaque))
         .collect();
@@ -270,7 +313,7 @@ fn encode(l: f32) -> u8 {
 /// The positive of a scanned negative, or `None` if the scan has no film picture
 /// to measure.
 pub fn positive(img: &RgbImage) -> Option<RgbImage> {
-    let est = estimate(img)?;
+    let est = estimate(&Small::of_eight(img))?;
     let lin = srgb_lut();
     let table: [[u8; 256]; 3] =
         std::array::from_fn(|c| std::array::from_fn(|v| encode(est.curve.positive(c, lin[v]))));
@@ -296,6 +339,44 @@ pub fn positive(img: &RgbImage) -> Option<RgbImage> {
     RgbImage::from_raw(w, h, out)
 }
 
+fn encode16(l: f32) -> u16 {
+    (linear_to_srgb(l.clamp(0.0, 1.0)) * 65535.0).round() as u16
+}
+
+/// `positive` of a scan with 16 bits per channel: measured on a small copy of it
+/// in 16 bits, and put through a table of 65 536 entries per channel, so that no
+/// level of the scan is merged with its neighbour before the film's curve has
+/// stretched it, which the shadows of a negative (its dense highlights) need.
+pub fn positive16(img: &Rgb16Image) -> Option<Rgb16Image> {
+    let lin = srgb_lut16();
+    let est = estimate(&Small::of(img, lin))?;
+    let table: [Vec<u16>; 3] = std::array::from_fn(|c| {
+        lin.par_iter()
+            .map(|&t| encode16(est.curve.positive(c, t)))
+            .collect()
+    });
+    let (w, h) = img.dimensions();
+    let mut out = vec![0u16; img.as_raw().len()];
+    out.par_chunks_exact_mut(3 * w as usize)
+        .zip(img.as_raw().par_chunks_exact(3 * w as usize))
+        .enumerate()
+        .for_each(|(y, (row, src))| {
+            for (x, (px, p)) in row.chunks_exact_mut(3).zip(src.chunks_exact(3)).enumerate() {
+                for c in 0..3 {
+                    px[c] = table[c][p[c] as usize];
+                }
+                if est
+                    .holder
+                    .as_ref()
+                    .is_some_and(|m| m.at(x as u32, y as u32, w, h))
+                {
+                    px.fill(0);
+                }
+            }
+        });
+    Rgb16Image::from_raw(w, h, out)
+}
+
 /// The base of a colour negative is at most this much blue and green, relative to
 /// red, in light: orange. (An old or weak mask is less so; a yellowed print is
 /// not orange enough.)
@@ -311,7 +392,7 @@ const NEGATIVE_SHARE: f32 = 0.6;
 /// scene is not either; a black-and-white negative is not told from a
 /// black-and-white print at all.
 pub fn looks_like_colour_negative(img: &RgbImage) -> bool {
-    let (film, total) = film_light(&probe(img));
+    let (film, total) = film_light(&Small::of_eight(img));
     if (film.len() as f32) < MIN_FILM_SHARE * total as f32 {
         return false;
     }
@@ -330,16 +411,19 @@ pub fn looks_like_colour_negative(img: &RgbImage) -> bool {
 
 /// Turn the negative at `path` into a positive.
 pub fn invert(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
-    match positive(&img) {
-        Some(out) => save_rgb(&out, path),
+    let out = match open_photo(path)? {
+        Photo::Eight(img) => positive(&img).map(Photo::Eight),
+        Photo::Sixteen(img) => positive16(&img).map(Photo::Sixteen),
+    };
+    match out {
+        Some(out) => save_photo(&out, path),
         None => bail!("There is no film picture in this scan to turn into a positive"),
     }
 }
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use crate::imaging::rgb_to_lab;
+    use crate::imaging::{open_rgb, rgb_to_lab};
     use image::Rgb;
 
     /// A kind of film: the slope of each dye layer, and the light the scanner lets
@@ -463,6 +547,40 @@ pub(crate) mod testing {
             frame: (outer + rebate, outer + rebate, fw, fh),
             film: (outer, outer, fw + 2 * rebate, fh + 2 * rebate),
         }
+    }
+
+    /// `scan` with 16 bits per channel, no grain and no soft edge: the 16-bit
+    /// `positive` photographed on `film`, with a rebate around it and `around`
+    /// around that. Gives the scan and where the frame is: x, y, width, height.
+    pub(crate) fn scan16(
+        positive: &Rgb16Image,
+        film: &Film,
+        around: Around,
+    ) -> (Rgb16Image, (u32, u32, u32, u32)) {
+        let (fw, fh) = positive.dimensions();
+        let rebate = fw / 12;
+        let outer = match around {
+            Around::Nothing => 0,
+            _ => fw / 10,
+        };
+        let (w, h) = (fw + 2 * (rebate + outer), fh + 2 * (rebate + outer));
+        let lin = srgb_lut16();
+        let inside = |lo: u32, v: u32, size: u32| v >= lo && v < lo + size;
+        let img = Rgb16Image::from_fn(w, h, |x, y| {
+            let t = if inside(outer + rebate, x, fw) && inside(outer + rebate, y, fh) {
+                let p = positive.get_pixel(x - outer - rebate, y - outer - rebate);
+                exposed(film, [0, 1, 2].map(|c| lin[p[c] as usize]))
+            } else if inside(outer, x, fw + 2 * rebate) && inside(outer, y, fh + 2 * rebate) {
+                film.scanned_base
+            } else {
+                match around {
+                    Around::Holder => [0.003; 3],
+                    _ => [1.0; 3],
+                }
+            };
+            Rgb([0, 1, 2].map(|c| (linear_to_srgb(t[c].clamp(0.0, 1.0)) * 65535.0).round() as u16))
+        });
+        (img, (outer + rebate, outer + rebate, fw, fh))
     }
 
     /// A strip of negatives: the frames of `positives` side by side with a gap of
@@ -659,6 +777,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use crate::imaging::save_rgb;
     use image::Rgb;
 
     #[test]
