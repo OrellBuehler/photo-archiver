@@ -191,16 +191,17 @@ footer a { color: var(--ink-dim); }
 
   <div class="split" style="margin-top:64px">
     <div>
-      <h2 style="font-size:28px">Ten steps, four recipes</h2>
+      <h2 style="font-size:28px">Eleven steps, four recipes</h2>
       <p class="sub">Recipes are bundles of steps: <b>Just file</b> copies photos into folders untouched, <b>Tidy</b> crops and straightens, <b>Restore</b> adds colour and dust, and <b>Everything</b> runs every step except colourizing. Or tick the steps yourself.</p>
       <ul class="checks">
-        <li><b>Crop borders</b> — trims the scanner margin and turns a crooked print upright</li>
+        <li><b>Crop borders</b> — trims the scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright</li>
         <li><b>Straighten</b> — levels photos whose lines clearly lean</li>
         <li><b>Restore colour</b> — lifts fading and removes colour casts</li>
         <li><b>Remove dust</b> — paints out specks and small scratches</li>
         <li><b>Auto-rotate</b> — applies the rotation the scanner recorded</li>
         <li><b>Smart orient, scan lines, faces, 4× upscale</b> <span class="tag">AI</span> — optional models that download once and then run offline</li>
         <li><b>Colourize black-and-white</b> <span class="tag">AI</span> — adds guessed colours to black-and-white prints, only when you tick it; the colours are a plausible guess, not the real ones</li>
+        <li><b>Invert negative</b> — turns a scan of a film negative into a positive, only when you tick it</li>
       </ul>
     </div>
     <img class="panel" src="assets/restore.webp" width="640" height="1664" alt="The Restore panel with the four recipes, the Restore recipe selected, and a checklist of steps" loading="lazy">
@@ -220,16 +221,28 @@ footer a { color: var(--ink-dim); }
   </div>
 
   <div style="margin-top:64px">
-    <h2 style="font-size:28px">Six AI models, downloaded once</h2>
+    <h2 style="font-size:28px">Film negatives and slides</h2>
+    <ul class="checks">
+      <li><b>Scan the film as it is,</b> in colour and without the scanner's own inversion, and tick <b>Invert negative</b>. It is not part of any recipe: every photo it is ticked for is inverted, negative or not</li>
+      <li><b>The orange of colour film is taken out.</b> The app reads the colour of the film from the clear border around the picture, or from the picture itself, and turns the picture over the way film responds to light, so greys stay grey. Black-and-white film stays neutral</li>
+      <li><b>A hint for colour negatives.</b> When the photo you picked looks like one, the Restore panel says so and offers to tick the step. Black-and-white negatives are not recognised</li>
+      <li><b>Slides and film frames in a dark mount</b> are cropped like prints on a white bed, and slides lying apart in a holder can be split like prints</li>
+    </ul>
+    <p class="credit">New and tested on sample images only. A strip of negatives is seen as one piece: mark each frame by hand with <kbd>S</kbd>, then invert. There are no film-stock profiles and no infrared dust removal.</p>
+  </div>
+
+  <div style="margin-top:64px">
+    <h2 style="font-size:28px">Seven AI models, downloaded once</h2>
     <p class="sub">The classic steps need none of them. A model downloads the first time a step needs it (Settings can fetch them all at once), then runs on your computer. They are the experimental part of the app.</p>
     <ul class="models">
       <li>Smart orient (ResNet-50)<span>~98 MB</span></li>
       <li>Scan-line removal (LaMa)<span>~206 MB</span></li>
       <li>Face detect (SCRFD)<span>~4 MB</span></li>
       <li>Face restore (GFPGAN)<span>~333 MB</span></li>
+      <li>Face recognition (ArcFace)<span>~14 MB</span></li>
       <li>Colourize (DeOldify)<span>~255 MB</span></li>
       <li>Enhance (Real-ESRGAN ×4)<span>~66 MB</span></li>
-      <li class="total">All six<span>about 1 GB</span></li>
+      <li class="total">All seven<span>about 1 GB</span></li>
     </ul>
   </div>
 </section>
@@ -266,7 +279,7 @@ footer a { color: var(--ink-dim); }
         <li><b>A batch option</b> in the Restore panel splits the clear cases and leaves the rest alone</li>
         <li><b>A split can be undone.</b> The scan file is never touched</li>
       </ul>
-      <p class="credit">Finding the prints is new and was tuned on sample scans. Where it misses, adjust the frames by hand; prints that touch with no gap between them cannot be told apart, so mark those yourself.</p>
+      <p class="credit">Finding the prints is new and was tuned on sample scans. Where it misses, adjust the frames by hand; prints that touch are told apart when one lies turned a little, or is clearly shorter or offset; prints of the same height lying flush stay one frame, so mark those yourself.</p>
     </div>
     <img src="assets/split.webp" width="1792" height="1664" alt="Split mode: a flatbed scan with four prints, each with a numbered frame, one of them selected, and a button to split into 4 photos" loading="lazy">
   </div>
@@ -303,7 +316,34 @@ footer a { color: var(--ink-dim); }
         <li><b>TIFF or PNG</b> lose nothing however many steps a photo goes through, but the files are several times bigger</li>
         <li><b>Settings → Archive copies → File type.</b> It applies to photos filed from now on; a button there converts the photos already in the archive</li>
         <li><b>The date and source path</b> stay in the file's metadata after every step, in all three formats</li>
+        <li><b>A 16-bit scan stays 16-bit</b> when the file type is TIFF or PNG, through filing, turning, cropping, straightening, dust removal, Restore colour and Invert negative. A faded print or a dense negative keeps smooth tones where 8 bits would show bands</li>
+        <li><b>The AI steps work in 8 bits,</b> so a photo they change goes back to 8 bits, and so does anything filed as JPEG</li>
+        <li><b>Colour profiles are honoured.</b> A scan tagged Adobe RGB, ProPhoto or with a scanner's own profile is converted to sRGB when it is opened, and every copy the app writes carries an sRGB profile</li>
       </ul>
+    </div>
+  </div>
+
+  <div class="split even" style="margin-top:64px">
+    <div>
+      <h2 style="font-size:28px">Say who, where and what</h2>
+      <ul class="checks">
+        <li><b>Captions</b> (<kbd>N</kbd>) — free text per photo, shown by photo libraries as the description</li>
+        <li><b>People</b> (<kbd>P</kbd>) — type names; ones you used before are offered. Click a name to rename that person on every photo</li>
+        <li><b>Places</b> (<kbd>L</kbd>) — free text, or pick from about 238,000 towns that come with the app, with their coordinates. Nothing is looked up online</li>
+        <li><b>The back of a print</b> — link a scan as the back of another and flip to it with <kbd>B</kbd>; a <code>_back</code> copy is filed next to the front</li>
+        <li><b>It travels in the file.</b> Caption, names, place and GPS position are written into the archive copy (EXIF and XMP), so a photo library such as Immich shows them</li>
+      </ul>
+    </div>
+    <div>
+      <h2 style="font-size:28px">Find faces, if you want it</h2>
+      <ul class="checks">
+        <li><b>Opt-in.</b> <b>Find faces</b> looks for the faces on filed photos, with two small models (18 MB) that run on your computer. Faces never leave it</li>
+        <li><b>Names are suggested, never added.</b> The People field offers who a face looks like; you accept it with a click or <kbd>Tab</kbd></li>
+        <li><b>Unnamed faces</b> groups faces that look alike, so one name covers a whole group</li>
+        <li><b>Click a face</b> in the large view (<kbd>F</kbd>) to name it. A named face is written into the file as a region that photo libraries read</li>
+        <li><b>Forget all faces</b> in Settings deletes everything that was found; the names on photos stay</li>
+      </ul>
+      <p class="credit">The face models are InsightFace's, which it makes available for non-commercial research purposes only. Use Find faces only if that suits you; nothing else in the app needs them.</p>
     </div>
   </div>
 
@@ -349,11 +389,16 @@ footer a { color: var(--ink-dim); }
       </ul>
     </div>
     <div class="grp">
-      <h3>Date</h3>
+      <h3>Date and describe</h3>
       <ul>
         <li>Type the date<span><kbd>D</kbd></span></li>
         <li>Save and go to the next photo<span><kbd>Enter</kbd></span></li>
         <li>Same date as the last photo<span><kbd>.</kbd></span></li>
+        <li>Write the caption<span><kbd>N</kbd></span></li>
+        <li>Type who is in the photo<span><kbd>P</kbd></span></li>
+        <li>Same people as the last photo<span><kbd>,</kbd></span></li>
+        <li>Type where it was taken<span><kbd>L</kbd></span></li>
+        <li>Same place as the last photo<span><kbd>Shift</kbd><kbd>L</kbd></span></li>
         <li>Around a year (also c1975, ~1975, 1975?)<span><kbd>ca 1975</kbd></span></li>
         <li>A whole decade (also 197x)<span><kbd>1970s</kbd></span></li>
       </ul>
@@ -375,6 +420,8 @@ footer a { color: var(--ink-dim); }
       <ul>
         <li>Hold to see the untouched scan<span><kbd>O</kbd></span></li>
         <li>Slide between scan and result<span><kbd>C</kbd></span></li>
+        <li>Flip to the back of a print<span><kbd>B</kbd></span></li>
+        <li>Show and name the faces<span><kbd>F</kbd></span></li>
         <li>Zoom in / out / fit<span><kbd>+</kbd><kbd>−</kbd><kbd>0</kbd></span></li>
         <li>Undo last step<span><kbd>Ctrl</kbd><kbd>Z</kbd></span></li>
         <li>Redo<span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Z</kbd></span></li>
