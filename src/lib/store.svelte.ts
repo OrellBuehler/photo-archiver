@@ -29,6 +29,7 @@ import {
   splitScan,
   startBatch,
   undoImage,
+  unnameFace,
   clearHistory,
   goToStep,
   getImage,
@@ -234,6 +235,8 @@ class AppStore {
 
   /// What the faces on the filed photos come to; null until asked for.
   faces = $state<FaceOverview | null>(null)
+  /// The large view outlines the faces of the photo.
+  showFaces = $state(false)
   /// The faces nobody has named, in groups that look like one person each; and the
   /// faces set aside. Null until worked out, and again whenever the faces change.
   faceGroups = $state<FaceGroup[] | null>(null)
@@ -844,10 +847,31 @@ class AppStore {
   /// Take up a name the faces of a photo suggested: the person is put on the
   /// photo and linked to that face.
   async acceptSuggestion(image: Image, suggestion: Suggestion) {
+    return this.nameOneFace(image, suggestion.face_id, suggestion.name)
+  }
+
+  /// Say that this face of the photo is `name`: the person is put on the photo and
+  /// linked to the face. Returns whether it worked.
+  async nameOneFace(image: Image, faceId: number, name: string) {
     try {
-      await this.refresh(await nameFace(image.id, suggestion.face_id, suggestion.name))
+      await this.refresh(await nameFace(image.id, faceId, name))
+      this.forgetFaceGroups()
+      return true
     } catch (e) {
       this.fail(e)
+      return false
+    }
+  }
+
+  /// Take the name off a face; the person stays on the photo.
+  async unnameOneFace(image: Image, faceId: number) {
+    try {
+      await unnameFace(image.id, faceId)
+      this.forgetFaceGroups()
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
     }
   }
 
@@ -1457,6 +1481,11 @@ class AppStore {
     } catch (e) {
       this.fail(e)
     }
+  }
+
+  toggleFaces() {
+    this.showFaces = !this.showFaces
+    if (this.showFaces) this.refreshFaces()
   }
 
   /// The groups of faces were made from faces that have changed since.

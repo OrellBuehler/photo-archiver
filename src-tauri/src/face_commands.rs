@@ -3,7 +3,7 @@
 use tauri::ipc::{Channel, Response};
 use tauri::State;
 
-use crate::faces::{self, Overview, Todo};
+use crate::faces::{self, Overview, PhotoFaces, Todo};
 use crate::grouping::{self, FaceGroup};
 use crate::matching::{self, Suggestion};
 use crate::models::{ImageRecord, ProgressEvent, TaskOut};
@@ -150,4 +150,11 @@ pub async fn name_faces(
         .map_err(err)?
         .ok_or("Task missing")?;
     Ok(task.into())
+}
+
+/// The faces of one photo, to draw on its archive copy: none when the photo was
+/// edited since they were found.
+#[tauri::command]
+pub async fn photo_faces(state: State<'_, AppState>, id: i64) -> CmdResult<PhotoFaces> {
+    faces::of_photo(&state.db, id).await.map_err(err)
 }

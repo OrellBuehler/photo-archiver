@@ -155,6 +155,15 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   grouping gives the same groups every time and prefers two groups for one person over one group with two people:
   a person across decades is often two or three groups, and naming them the same joins them. Two faces of one photo
   are never in a group together. Grouping 20,000 faces takes a few seconds.
+- **Naming a face in the large view:** on a photo that is filed, the face button in the toolbar (or <kbd>F</kbd>)
+  outlines the faces found on its archive copy, following the zoom and pan. Click one, type a name (or click the
+  one offered: a dashed *Rosa Bühler ?* when the face looks like someone named, or a name already on the photo that
+  no face is linked to) and <kbd>Enter</kbd>: the person is put on the photo, as in the People field, and linked to
+  that face, and the box moves on to the next unnamed one. Naming a face that has a name changes the link to the new
+  person; the old name stays on the photo until you take it off in the People field. *Remove the name* unlinks a
+  face and keeps the person on the photo, and *Not a person* sets it aside. Outlines are only drawn while they are in
+  the right place: a photo edited since its faces were found, or one never searched, shows a notice and *Look
+  again* or *Find faces* instead.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way
@@ -298,7 +307,7 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view (crop and split by hand), duplicates
+  lib/views/           grid, large view (crop and split by hand, face outlines), duplicates, unnamed faces
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles

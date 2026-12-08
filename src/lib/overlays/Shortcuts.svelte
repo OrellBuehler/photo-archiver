@@ -72,6 +72,7 @@
       items: [
         [['O'], 'Hold to see the untouched scan'],
         [['C'], 'Slide between scan and result'],
+        [['F'], 'Outline the faces: click one to say who it is'],
         [['+', '−', '0'], 'Zoom in / out / fit'],
         [['Ctrl', 'Z'], 'Undo last step'],
         [['Ctrl', 'Shift', 'Z'], 'Redo'],

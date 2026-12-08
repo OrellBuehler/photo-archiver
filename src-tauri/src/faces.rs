@@ -493,6 +493,78 @@ pub async fn unlink(pool: &SqlitePool, image_id: i64, face_id: i64) -> Result<()
     Ok(())
 }
 
+/// A face of a photo, as the large view draws it.
+#[derive(Debug, Serialize, PartialEq, sqlx::FromRow)]
+pub struct PhotoFace {
+    pub id: i64,
+    /// The box, in fractions of the archive copy.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Big and clear enough for names to go by.
+    pub usable: bool,
+    /// Set aside as not being a person.
+    pub ignored: bool,
+    /// The name linked to the face.
+    pub person: Option<String>,
+}
+
+/// What is known of the faces of one photo.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct PhotoFaces {
+    /// Whether its faces were looked for at all.
+    pub looked: bool,
+    /// Whether the photo is as it was when they were looked for. Only then are
+    /// the faces given: the boxes of an edited photo are in the wrong place.
+    pub fresh: bool,
+    /// The size in pixels of the picture the boxes are fractions of.
+    pub width: u32,
+    pub height: u32,
+    pub faces: Vec<PhotoFace>,
+}
+
+/// The faces of one photo that can be drawn on its archive copy, left to right.
+pub async fn of_photo(pool: &SqlitePool, image_id: i64) -> Result<PhotoFaces> {
+    let seen: Option<(String, u32, u32)> =
+        sqlx::query_as("SELECT token, width, height FROM face_scans WHERE image_id = ?")
+            .bind(image_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((seen, width, height)) = seen else {
+        return Ok(PhotoFaces {
+            looked: false,
+            fresh: false,
+            width: 0,
+            height: 0,
+            faces: Vec::new(),
+        });
+    };
+    if seen != token_of(pool, image_id).await? {
+        return Ok(PhotoFaces {
+            looked: true,
+            fresh: false,
+            width: 0,
+            height: 0,
+            faces: Vec::new(),
+        });
+    }
+    let faces: Vec<PhotoFace> = sqlx::query_as(
+        "SELECT f.id, f.x, f.y, f.w, f.h, f.usable, f.ignored, p.name AS person FROM faces f
+         LEFT JOIN people p ON p.id = f.person_id WHERE f.image_id = ? ORDER BY f.x, f.id",
+    )
+    .bind(image_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(PhotoFaces {
+        looked: true,
+        fresh: true,
+        width,
+        height,
+        faces,
+    })
+}
+
 /// Set these faces aside as not being a person, or take them back. Faces with a
 /// name are left as they are.
 pub async fn set_ignored(pool: &SqlitePool, ids: &[i64], ignored: bool) -> Result<()> {
@@ -906,6 +978,62 @@ mod tests {
                 .unwrap();
             crate::db::set_history_pos(&pool, two, 1).await.unwrap();
             assert_eq!(todo(&pool, None).await.unwrap(), Todo::default());
+        });
+    }
+
+    #[test]
+    fn the_faces_of_a_photo_are_given_only_while_it_is_as_it_was() {
+        let dir = scratch("faces_of_photo");
+        tauri::async_runtime::block_on(async {
+            let pool = crate::db::init_pool(&dir).await.unwrap();
+            let id = photo(&pool, "a.jpg", true).await;
+            crate::db::add_snapshot(&pool, id, 0, "base", "x")
+                .await
+                .unwrap();
+            let none = of_photo(&pool, id).await.unwrap();
+            assert_eq!(
+                (none.looked, none.fresh, none.faces.len()),
+                (false, false, 0)
+            );
+
+            let t = token_of(&pool, id).await.unwrap();
+            store(
+                &pool,
+                id,
+                &t,
+                (100, 80),
+                &[face(0.6, unit(1, 9, 0.0)), face(0.1, unit(0, 9, 0.0))],
+            )
+            .await
+            .unwrap();
+            crate::people::add(&pool, &[id], &["Rosa Bühler".to_string()])
+                .await
+                .unwrap();
+            let left: i64 = sqlx::query_scalar("SELECT id FROM faces ORDER BY x LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            link(&pool, id, left, "rosa bühler").await.unwrap();
+            let got = of_photo(&pool, id).await.unwrap();
+            assert_eq!((got.looked, got.fresh), (true, true));
+            assert_eq!((got.width, got.height), (100, 80));
+            // Left to right, with the name that is linked.
+            assert_eq!(got.faces.len(), 2);
+            assert_eq!(got.faces[0].id, left);
+            assert_eq!(got.faces[0].person.as_deref(), Some("Rosa Bühler"));
+            assert!(got.faces[0].x < got.faces[1].x);
+            assert_eq!(got.faces[1].person, None);
+
+            // Edited since: looked at, but nothing to draw until it is looked at again.
+            crate::db::add_snapshot(&pool, id, 1, "rotate_left", "y")
+                .await
+                .unwrap();
+            crate::db::set_history_pos(&pool, id, 1).await.unwrap();
+            let stale = of_photo(&pool, id).await.unwrap();
+            assert_eq!(
+                (stale.looked, stale.fresh, stale.faces.len()),
+                (true, false, 0)
+            );
         });
     }
 

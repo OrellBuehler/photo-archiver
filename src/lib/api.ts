@@ -17,6 +17,7 @@ import type {
   ImageTimeline,
   ModelEvent,
   ModelStatus,
+  PhotoFaces,
   ProgressEvent,
   Region,
   Rejoin,
@@ -139,3 +140,4 @@ export const ignoreFaces = (faces: number[], ignored: boolean) => invoke<void>('
 export function nameFaces(name: string, faces: number[], onEvent: Channel<ProgressEvent>) {
   return invoke<Task>('name_faces', { name, faces, onEvent })
 }
+export const photoFaces = (id: number) => invoke<PhotoFaces>('photo_faces', { id })

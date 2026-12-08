@@ -1,18 +1,16 @@
 <script lang="ts">
   import { store } from '../store.svelte'
-  import { MAX_NAME, cleanName, nameKey, suggest } from '../people'
+  import { cleanName, nameKey } from '../people'
   import { plural, type FaceGroup } from '../types'
   import FaceChip from '../ui/FaceChip.svelte'
   import Icon from '../ui/Icon.svelte'
+  import NameInput from '../ui/NameInput.svelte'
 
   let { group, aside = false }: { group: FaceGroup; aside?: boolean } = $props()
 
   const PREVIEW = 7
 
   let name = $state('')
-  let focused = $state(false)
-  let active = $state(-1)
-  let closed = $state(false)
   let open = $state(false)
   // Faces taken out of the group before it is named.
   let out = $state<Set<number>>(new Set())
@@ -20,7 +18,6 @@
   const kept = $derived(group.faces.filter((f) => !out.has(f)))
   const shown = $derived(open ? group.faces : group.faces.slice(0, PREVIEW))
   const clean = $derived(cleanName(name))
-  const options = $derived(focused && !closed && clean ? suggest(name, store.counts.people, []) : [])
   const same = $derived(clean ? store.counts.people.find((p) => nameKey(p.value) === nameKey(clean)) : undefined)
   const guess = $derived(group.guess && nameKey(group.guess.name) !== nameKey(clean) ? group.guess.name : null)
 
@@ -34,28 +31,6 @@
   async function apply(as = clean) {
     if (!as || kept.length === 0 || store.busy) return
     await store.nameFaceGroup(as, kept)
-  }
-
-  function onKey(e: KeyboardEvent) {
-    if (e.isComposing) return
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (!options.length) return
-      e.preventDefault()
-      if (e.key === 'ArrowDown') active = (active + 1) % options.length
-      else active = active <= 0 ? options.length - 1 : active - 1
-    } else if (e.key === 'Enter') {
-      e.preventDefault()
-      if (active >= 0 && options[active]) {
-        name = options[active]
-        active = -1
-      } else apply()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      if (options.length) closed = true
-      else if (name) name = ''
-      else (e.target as HTMLElement).blur()
-      active = -1
-    }
   }
 </script>
 
@@ -115,53 +90,7 @@
       <p class="text-[13px] font-medium text-ink">
         Who is this? <span class="font-normal text-ink-faint tabular-nums">· {plural(kept.length, 'photo')}</span>
       </p>
-      <div class="relative">
-        <input
-          class="input"
-          placeholder="Type a name"
-          aria-label="Who is this?"
-          maxlength={MAX_NAME}
-          autocomplete="off"
-          role="combobox"
-          aria-expanded={options.length > 0}
-          aria-controls="face-group-options-{group.id}"
-          aria-autocomplete="list"
-          bind:value={name}
-          onfocus={() => (focused = true)}
-          onblur={() => (focused = false)}
-          oninput={() => {
-            active = -1
-            closed = false
-          }}
-          onkeydown={onKey}
-        />
-        {#if options.length}
-          <ul
-            id="face-group-options-{group.id}"
-            role="listbox"
-            class="absolute top-full right-0 left-0 z-20 mt-1 max-h-48 overflow-y-auto rounded-[6px] border border-line bg-surface-2 p-1 shadow-[var(--shadow-lg)]"
-            onmousedown={(e) => e.preventDefault()}
-          >
-            {#each options as option, i (option)}
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <li
-                role="option"
-                aria-selected={i === active}
-                class="flex h-7 cursor-pointer items-center gap-2 rounded-[4px] px-2 text-[13px] {i === active ? 'bg-brand-soft text-brand' : 'text-ink-dim hover:bg-surface hover:text-ink'}"
-                onmouseenter={() => (active = i)}
-                onclick={() => {
-                  name = option
-                  active = -1
-                }}
-              >
-                <Icon name="user" size={13} class="shrink-0" />
-                <span class="min-w-0 flex-1 truncate">{option}</span>
-                <span class="text-[11px] text-ink-faint tabular-nums">{store.counts.people.find((p) => p.value === option)?.count ?? ''}</span>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
+      <NameInput bind:value={name} id="face-group-{group.id}" label="Who is this?" onsubmit={() => apply()} />
       {#if guess}
         <div>
           <button

@@ -182,6 +182,7 @@ pub fn run() {
             face_commands::get_face_crop,
             face_commands::ignore_faces,
             face_commands::name_faces,
+            face_commands::photo_faces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

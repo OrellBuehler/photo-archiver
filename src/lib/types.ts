@@ -330,6 +330,32 @@ export interface FaceGroup {
   guess: { name: string; score: number } | null
 }
 
+/// A face of a photo, as the large view draws it.
+export interface PhotoFace {
+  id: number
+  /// The box, in fractions of the archive copy.
+  x: number
+  y: number
+  w: number
+  h: number
+  /// Big and clear enough for names to go by.
+  usable: boolean
+  /// Set aside as not being a person.
+  ignored: boolean
+  /// The name linked to the face.
+  person: string | null
+}
+
+/// What is known of the faces of one photo. The faces are given only while the
+/// photo is as it was when they were found.
+export interface PhotoFaces {
+  looked: boolean
+  fresh: boolean
+  width: number
+  height: number
+  faces: PhotoFace[]
+}
+
 /// The photos to look at for faces: never looked at, and edited since.
 export interface FaceTodo {
   new: number[]
