@@ -134,10 +134,10 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   them, and emptying the position field takes it off all of them. <kbd>Shift</kbd>+<kbd>L</kbd> gives the
   photo the place of the photo before this one (the button says whose it was); <kbd>.</kbd> and <kbd>,</kbd>
   do not carry it. The sidebar lists the places with their photo counts, a click shows their photos, search
-  finds a place's name and its town, region and country, and tiles with a place carry a small pin. Select several photos to
-  put them all at one place (left empty, their places stay as they are) or to take the place off. *Rename
-  everywhere* spells a place differently on every photo; a spelling another place already has merges the two,
-  after asking. A place no photo is at any more is forgotten. Photos cut from a scan start with the scan's
+  finds a place's name and its town, region and country, and tiles with a place carry a small pin. Select
+  several photos to put them all at one place (left empty, their places stay as they are) or to take the place
+  off. *Rename everywhere* spells a place differently on every photo; a spelling another place already has
+  merges the two, after asking. A place no photo is at any more is forgotten. Photos cut from a scan start with the scan's
   place; the back of a print has none. No map and no lookup of coordinates from a name.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
