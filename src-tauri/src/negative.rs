@@ -26,6 +26,19 @@
 //! maths is written for light as `f32`, and the bytes only enter and leave
 //! through a table built from it.
 //!
+//! **16 bits per channel.** The dense parts of a negative are the bright parts of
+//! the scene, and they sit in a few levels of the scan; the power of 1/γ then
+//! spreads them over many levels of the positive. From a scan of 8 bits the
+//! neighbouring levels end up far apart, as steps and noise (the "noisy and a
+//! little cyan" highlights of a thin negative); from 16 bits there are levels
+//! between them. A scan that has 16 (and is filed as TIFF or PNG, see
+//! `imaging::deep`) takes `positive16` instead of `positive`: the same estimate,
+//! made on a small copy that is read at 16 bits, and the same curve, but the
+//! table has 65 536 entries per channel, indexed by the sample, and gives the
+//! sample of the result at 16 bits. `positive` is not touched, so an 8-bit scan
+//! comes out as it always did. Whether a scan looks like a negative is decided
+//! on 8 bits either way.
+//!
 //! The area around the film is made black: the light table and the clear border
 //! are brighter than the base and come out black by themselves, and the holder,
 //! which let no light through at all, would come out white; it is painted black

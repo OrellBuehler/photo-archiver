@@ -91,9 +91,11 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
   opening rounds off and a soft edge. Prints on a white scanner bed are cropped as before.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
   piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
-- Not done: film-stock profiles, dust removal by infrared, and anything beyond 8 bits per colour, so very
-  dense parts of a thin or underexposed negative come out noisy and a little cyan. A scan with no film picture in
-  it fails with a message instead of coming out wrong.
+- A scan with 16 bits per channel, filed as TIFF or PNG, is inverted in 16 bits (see *Archive format*). From an
+  8-bit scan, or with JPEG as the file type, the very dense parts of a thin or underexposed negative come out
+  noisy and a little cyan, because they hold only a few levels.
+- Not done: film-stock profiles and dust removal by infrared. A scan with no film picture in it fails with a
+  message instead of coming out wrong.
 
 ### Several photos on one scan
 
@@ -205,14 +207,31 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 | **PNG** | Lossless too, and opens everywhere. |
 
 - **Disk space.** TIFF and PNG files are several times the size of the JPEG (about 1.5× for a grainy print,
-  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format.
+  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format. A scan
+  with 16 bits makes files twice the size of its 8-bit version or more, as the extra bits are mostly the
+  scanner's noise, which does not compress.
 - **It applies to photos filed from now on.** Photos already in the archive keep their format, also when a
   date change moves them. *Convert N photos to …* in the same place writes them again in the chosen format
   from how they look now, removes the old file and keeps every step: older undo states stay as they were
   saved and are converted when you go back to them. It can be stopped, and converting to JPEG is the one way
   that loses quality. Your scans are never touched.
-- **Everything is 8-bit RGB**, in every format: a 16-bit scan is reduced to 8 bits when it is opened. TIFF and
-  PNG hold exactly what the JPEG would, without the compression loss.
+- **8 or 16 bits per channel.** A scan that has 16 (a scanner's TIFF or PNG, in colour or grey) keeps them in
+  the archive when the file type is TIFF or PNG. Filing, turning, *Crop borders*, *Straighten*, crop by hand,
+  *Remove dust*, *Restore colour* and *Invert negative* work on the 16-bit pixels, and so do undo, redo, *Start
+  over*, *Convert N photos to …* from TIFF to PNG and back, and refiling under another date. That is what a
+  faded print or a dense negative needs: it uses a small part of the levels, and *Restore colour* stretches that
+  part over the whole range, from thousands of levels where an 8-bit copy has a few dozen, so a sky stays smooth
+  instead of showing bands. Where a step has to decide something (where the print ends, how it is tilted, which
+  specks are dust) it looks at an 8-bit view of the photo, so it decides what it decides on an 8-bit copy. The
+  inspector adds a *Depth* line, *16 bits per channel*, to the *File* section of such a photo; an 8-bit one has
+  none. *Smart orient* only chooses the turn and keeps the depth.
+- **Where a photo goes back to 8 bits.** With JPEG as the file type, a 16-bit scan is reduced to 8 bits when it
+  is filed, and *Convert N photos to …* JPEG does the same to those already filed. With TIFF or PNG it is
+  reduced by *Remove scan lines*, *Restore faces* and *Colourize black-and-white* whenever they change the photo,
+  as the models see 8 bits; by *Upscale 4×*, which writes a separate 8-bit copy; and when it is cut out of a scan
+  with several photos, the cut-outs being 8-bit JPEGs. The thumbnails and the search for duplicates are made
+  from an 8-bit version, and the screen shows 8 bits. An 8-bit scan stays 8-bit and is handled as it always
+  was.
 - **Colour profiles.** The app works in sRGB. A scan that says it is in another profile (Adobe RGB, ProPhoto,
   Display P3, a scanner's own, a grey profile on a greyscale scan; in a JPEG, TIFF, PNG or WebP) is converted
   to sRGB when it is opened, so its colours come out as they were meant to; so does a PNG that only gives a
@@ -336,6 +355,7 @@ src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
+  imaging/deep.rs      photos with 16 bits per channel: reading, writing, what is kept and what is reduced
   icc.rs               colour profiles: scans converted to sRGB, the sRGB profile every copy carries
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
