@@ -27,12 +27,16 @@ import {
   goToStep,
   getImage,
   addPeople,
+  bulkSetPlace,
   linkBack,
   manualCrop,
   pairBacks,
+  movePlace,
   removePeople,
   renamePerson,
+  renamePlace,
   setPeople,
+  setPlace,
   unlinkBack,
   updateImage,
   updateSettings,
@@ -40,6 +44,7 @@ import {
 } from './api'
 import type { Precision } from './dates'
 import { cleanName, nameKey, withNames } from './people'
+import { cleanPlace, placeKey, placeOf } from './places'
 import { clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
@@ -56,6 +61,7 @@ import {
   type ImageFilters,
   type ModelDownload,
   type ModelEvent,
+  type PlaceInfo,
   type ProgressEvent,
   type Region,
   type Task,
@@ -68,6 +74,7 @@ const emptyCounts: FilterCounts = {
   steps: [],
   folders: [],
   people: [],
+  places: [],
   total: 0,
   split_scans: 0,
 }
@@ -76,7 +83,7 @@ const PAGE = 120
 
 export type View = 'grid' | 'loupe' | 'duplicates'
 export type InspectorTab = 'info' | 'restore'
-export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people'
+export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people' | 'place'
 
 export const SORTS = [
   { key: 'newest', label: 'Newest first' },
@@ -263,6 +270,7 @@ class AppStore {
       f.status != null ||
       f.folder != null ||
       f.person != null ||
+      f.place != null ||
       f.year_unknown ||
       !!f.split ||
       f.parent != null
@@ -281,6 +289,7 @@ class AppStore {
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
     if (f.folder) return f.folder
     if (f.person) return f.person
+    if (f.place) return f.place
     if (f.year_unknown) return 'Needs a date'
     if (f.decade != null) return `${f.decade}s`
     if (f.year != null) return f.month != null ? `${MONTHS[f.month]} ${f.year}` : String(f.year)
@@ -349,6 +358,10 @@ class AppStore {
 
   editPeople() {
     this.editField('people')
+  }
+
+  editPlace() {
+    this.editField('place')
   }
 
   // ── Feedback ────────────────────────────────────────────────────────────────
@@ -887,6 +900,97 @@ class AppStore {
       }
       if (this.filters.person && nameKey(this.filters.person) === nameKey(from)) {
         this.filters = { ...this.filters, person: r.name }
+      }
+      await this.refresh()
+      this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Make `place` where one photo was taken, or none. The photo stays in view
+  /// even if this takes it out of the place being shown.
+  async setPlace(image: Image, place: PlaceInfo | null) {
+    try {
+      const next = await setPlace(image.id, place)
+      await this.refresh(next)
+      return next
+    } catch (e) {
+      this.fail(e)
+      return null
+    }
+  }
+
+  /// Give a place another position, or none, on every photo there.
+  async movePlace(name: string, position: [number, number] | null) {
+    try {
+      const n = await movePlace(name, position)
+      await this.refresh()
+      this.toast(
+        position
+          ? `Moved ${name} on ${plural(n, 'photo')}`
+          : `Took the position of ${name} off ${plural(n, 'photo')}`,
+        'success',
+      )
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Make `place` where every target was taken, or none.
+  async setPlaceTargets(place: PlaceInfo | null) {
+    const ids = this.targetIds
+    if (!ids.length) return false
+    try {
+      await bulkSetPlace(ids, place)
+      await this.refresh()
+      this.toast(
+        place ? `Put ${plural(ids.length, 'photo')} at ${place.name}` : `Took the place off ${plural(ids.length, 'photo')}`,
+        'success',
+      )
+      return true
+    } catch (e) {
+      this.fail(e)
+      return false
+    }
+  }
+
+  /// Give the photo the place of the photo before this one, and say whose it was.
+  async samePlace() {
+    const image = this.focused
+    if (!image || this.selected.size > 1 || image.parts > 0) return
+    const prev = this.previousOf(image.id)
+    if (!prev) return this.toast('There is no photo before this one')
+    const from = prev.title ?? prev.scan_id ?? prev.filename
+    const place = placeOf(prev)
+    if (!place) return this.toast(`The photo before this one (${from}) has no place`)
+    if (image.place != null && placeKey(image.place) === placeKey(place.name)) {
+      return this.toast(`This photo is at ${place.name} already`)
+    }
+    await this.setPlace(image, place)
+    this.toast(`Put it at ${place.name}, like the photo before (${from})`, 'success')
+  }
+
+  /// Spell a place differently on every photo. A name another place has
+  /// already merges the two, after asking.
+  async renamePlace(from: string, to: string) {
+    const name = cleanPlace(to)
+    if (!name || name === from) return false
+    try {
+      let r = await renamePlace(from, name, false)
+      if (r.collides) {
+        const ok = await this.confirm({
+          title: `Merge ${from} into ${r.name}?`,
+          message: `${r.name} is a place you have already. Merging makes them one place, spelled “${name}”, on all its photos. ${from} has ${plural(r.photos, 'photo')}.`,
+          confirmLabel: 'Merge',
+        })
+        if (!ok) return false
+        r = await renamePlace(from, name, true)
+      }
+      if (this.filters.place && placeKey(this.filters.place) === placeKey(from)) {
+        this.filters = { ...this.filters, place: r.name }
       }
       await this.refresh()
       this.toast(r.merged ? `Merged into ${r.name}` : `Renamed to ${r.name}`, 'success')

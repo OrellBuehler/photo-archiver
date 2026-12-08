@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { peopleOn } from '../api'
+  import { peopleOn, placesOn } from '../api'
   import { store } from '../store.svelte'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
-  import { MONTHS, dateLabel } from '../types'
+  import { emptyDraft, readDraft } from '../places'
+  import { MONTHS, dateLabel, plural } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import PeopleField from './PeopleField.svelte'
+  import PlaceField from './PlaceField.svelte'
   import PrecisionPick from './PrecisionPick.svelte'
 
   const blank = () => ({ title: '', caption: '', year: '', precision: 'exact' as Precision, month: '', folder: '' })
@@ -13,6 +15,10 @@
   let captionEl = $state<HTMLTextAreaElement>()
   let adding = $state<string[]>([])
   let onThem = $state<{ value: string; count: number }[]>([])
+  let putting = $state(emptyDraft())
+  let puttingError = $state<string | null>(null)
+  let placedOn = $state<{ value: string; count: number }[]>([])
+  const placed = $derived(placedOn.reduce((n, p) => n + p.count, 0))
 
   const ids = $derived([...store.selected])
   // Two photos: the second, in the grid's order, is the back of the first, unless swapped.
@@ -58,6 +64,33 @@
     if (!adding.length) return
     if (await store.addPeopleTargets(adding)) adding = []
   }
+
+  async function putHere() {
+    if (!putting.name.trim()) return
+    const read = await readDraft(putting)
+    if ('error' in read) {
+      puttingError = read.error
+      return
+    }
+    puttingError = null
+    if (read.place && (await store.setPlaceTargets(read.place))) putting = emptyDraft()
+  }
+
+  async function takePlaceOff() {
+    if (await store.setPlaceTargets(null)) putting = emptyDraft()
+  }
+
+  // Where the selected photos were taken.
+  let askedPlaces = 0
+  $effect(() => {
+    void store.images
+    const mine = ++askedPlaces
+    placesOn(ids)
+      .then((found) => {
+        if (mine === askedPlaces) placedOn = found
+      })
+      .catch(() => {})
+  })
 
   // Who is on the selected photos, to take them off again.
   let asked = 0
@@ -253,6 +286,49 @@
           {/each}
         </div>
       </div>
+    {/if}
+  </section>
+
+  <section class="flex flex-col gap-2.5 border-b border-line px-3 py-4">
+    <div>
+      <h3 class="eyebrow">Place</h3>
+      <p class="mt-0.5 text-[11px] text-ink-faint">One place for all {ids.length}. Left empty, nothing changes.</p>
+    </div>
+    <PlaceField
+      label="Where they were taken"
+      bind:draft={putting}
+      error={puttingError}
+      oncommit={(enter) => enter && putHere()}
+      onescape={() => {
+        putting = emptyDraft()
+        puttingError = null
+        ;(document.activeElement as HTMLElement | null)?.blur()
+      }}
+      placeholder="Where were they taken?"
+    />
+    <button class="btn-sm justify-center" disabled={!putting.name.trim()} onclick={putHere}>
+      <Icon name="mapPin" size={13} />Put {ids.length} photos here
+    </button>
+    {#if placedOn.length}
+      <div class="flex flex-col gap-1">
+        <span class="eyebrow">Now</span>
+        <div class="flex flex-wrap gap-1">
+          {#each placedOn as p (p.value)}
+            <span class="inline-flex h-6 max-w-full items-center gap-1 rounded-full border border-line bg-surface-2 px-2.5 text-xs text-ink">
+              <span class="min-w-0 truncate">{p.value}</span>
+              <span class="text-ink-faint tabular-nums">{p.count}</span>
+            </span>
+          {/each}
+          {#if placed < ids.length}
+            <span class="inline-flex h-6 items-center gap-1 rounded-full border border-dashed border-line px-2.5 text-xs text-ink-faint">
+              no place <span class="tabular-nums">{ids.length - placed}</span>
+            </span>
+          {/if}
+        </div>
+      </div>
+      <button class="btn-sm justify-start" title="Take the place off {plural(placed, 'selected photo')}" onclick={takePlaceOff}>
+        <Icon name="x" size={13} />Take the place off
+      </button>
     {/if}
   </section>
 

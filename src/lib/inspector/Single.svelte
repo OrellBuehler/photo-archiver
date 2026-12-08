@@ -1,14 +1,17 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { store, type Meta, type MetaField } from '../store.svelte'
+  import { getImage } from '../api'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
   import { MONTHS, STATUS, dateLabel, plural, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import { nameKey } from '../people'
+  import { differs, draftOfPlace, placeKey, placeOf, readDraft, whereIs } from '../places'
   import History from './History.svelte'
   import PeopleField from './PeopleField.svelte'
+  import PlaceField from './PlaceField.svelte'
   import PrecisionPick from './PrecisionPick.svelte'
 
   let { image }: { image: Image } = $props()
@@ -38,6 +41,62 @@
   const beforeNew = $derived(
     !!before && before.people.some((p) => !people.some((q) => nameKey(q) === nameKey(p))),
   )
+
+  // The place is saved when the field is left or Enter is pressed.
+  const placeFromImage = () => draftOfPlace(placeOf(image))
+  let place = $state(placeFromImage())
+  let placeBase = placeFromImage()
+  let placeError = $state<string | null>(null)
+  let placeSaving = false
+  const savedPlace = $derived(placeOf(image))
+  const placeShared = $derived(
+    image.place ? (store.counts.places.find((p) => placeKey(p.value) === placeKey(image.place ?? ''))?.count ?? 0) : 0,
+  )
+  const beforePlace = $derived(before ? placeOf(before) : null)
+  const beforeNewPlace = $derived(!!beforePlace && (!image.place || placeKey(image.place) !== placeKey(beforePlace.name)))
+
+  function settlePlace(saved: Image | null) {
+    placeBase = draftOfPlace(saved ? placeOf(saved) : null)
+    place = draftOfPlace(saved ? placeOf(saved) : null)
+  }
+
+  async function commitPlace(advance = false) {
+    if (placeSaving) return
+    placeSaving = true
+    try {
+      if (differs(place, placeBase)) {
+        const read = await readDraft(place)
+        if ('error' in read) {
+          placeError = read.error
+          return
+        }
+        placeError = null
+        const was = placeOf(image)
+        if (read.place && was && read.place.lat == null && was.lat != null && placeKey(read.place.name) === placeKey(was.name)) {
+          await store.movePlace(was.name, null)
+          settlePlace(await getImage(image.id).catch(() => null))
+        } else {
+          const saved = await store.setPlace(image, read.place)
+          if (!saved) return
+          settlePlace(saved)
+        }
+      } else {
+        placeError = null
+      }
+      if (advance) {
+        store.refocus = 'place'
+        store.step(1)
+      }
+    } finally {
+      placeSaving = false
+    }
+  }
+
+  function leavePlace(el: HTMLElement | null) {
+    place = placeFromImage()
+    placeError = null
+    el?.blur()
+  }
 
   function changePeople(next: string[]) {
     people = next
@@ -88,6 +147,19 @@
     untrack(() => {
       if (JSON.stringify(form) === JSON.stringify(base)) form = next
       base = next
+    })
+  })
+
+  // Pick up a place set elsewhere (the batch panel, "same place as before").
+  $effect(() => {
+    void image.updated_at
+    void image.place
+    void image.place_lat
+    void image.place_lon
+    const next = placeFromImage()
+    untrack(() => {
+      if (!differs(place, placeBase)) place = next
+      placeBase = placeFromImage()
     })
   })
 
@@ -328,6 +400,32 @@
           <span class="kbd">,</span>
         </button>
       {/if}
+      <PlaceField
+        bind:input={inputs.place}
+        bind:draft={place}
+        saved={savedPlace}
+        shared={placeShared}
+        error={placeError}
+        oncommit={(enter) => commitPlace(enter)}
+        onescape={() => leavePlace(document.activeElement as HTMLElement | null)}
+        onrename={(from, to) => store.renamePlace(from, to)}
+      />
+      {#if before && beforePlace && beforeNewPlace}
+        <button
+          class="btn-sm h-auto justify-start gap-2 py-1.5 text-left whitespace-normal"
+          title="Give this photo the place of the photo before this one (Shift+L)"
+          onclick={() => store.samePlace()}
+        >
+          <Icon name="repeat" size={13} />
+          <span class="min-w-0 flex-1">
+            <span class="block">Same place as the photo before</span>
+            <span class="block truncate text-[11px] text-ink-faint">
+              {before.title ?? before.scan_id ?? before.filename} · {[beforePlace.name, whereIs(beforePlace)].filter(Boolean).join(', ')}
+            </span>
+          </span>
+          <span class="kbd">Shift</span><span class="kbd">L</span>
+        </button>
+      {/if}
       <label class="flex flex-col gap-1">
         <span class="eyebrow">Folder</span>
         <input
@@ -357,6 +455,10 @@
       <p class="-mt-1 text-[11px] leading-snug text-ink-faint">
         The caption goes into the archive copy, where photo libraries show it.
         <span class="kbd">Ctrl</span> <span class="kbd">Enter</span> saves it and moves on.
+      </p>
+      <p class="-mt-1 text-[11px] leading-snug text-ink-faint">
+        The place goes into the copy as its name and, with coordinates, as GPS. Type or paste them: 46.6242, 8.0414.
+        <span class="kbd">L</span> jumps to the field.
       </p>
       <p class="-mt-1 text-[11px] leading-snug text-ink-faint">
         Names go into the copy too, as tags. A comma or <span class="kbd">Enter</span> adds one; click a name to

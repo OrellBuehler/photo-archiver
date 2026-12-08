@@ -46,6 +46,17 @@
       ],
     },
     {
+      title: 'Place',
+      items: [
+        [['L'], 'Type where the photo was taken'],
+        [['Shift', 'L'], 'Same place as the photo before'],
+        [['↑', '↓'], 'Choose a known place or town'],
+        [['Enter'], 'Take the marked place · otherwise save and go to the next photo'],
+        [['Tab'], 'On to the coordinates: 46.6242, 8.0414'],
+        [['Esc'], 'Close the list / leave the field'],
+      ],
+    },
+    {
       title: 'Back of a print',
       items: [
         [['B'], 'See the back of the photo; again to go back to the front'],

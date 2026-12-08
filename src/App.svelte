@@ -126,6 +126,10 @@
     } else if (k === 'p') {
       e.preventDefault()
       store.editPeople()
+    } else if (k === 'l') {
+      e.preventDefault()
+      if (e.shiftKey) store.samePlace()
+      else store.editPlace()
     } else if (e.key === ',') {
       store.samePeople()
     } else if (e.key === '.') {
