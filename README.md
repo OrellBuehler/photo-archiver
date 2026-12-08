@@ -214,11 +214,17 @@ The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper 
 first start.
 
 Supported input formats: JPEG, PNG, TIFF, WebP, BMP, GIF and HEIC / HEIF (the format phones write).
-HEIC is read by a decoder built into the app, so there is nothing more to install on any system. It reads
-8-bit photos, which is what iPhones write by default; a 10-bit HEIC is reported as unreadable for that one
-photo, and a damaged file fails alone without stopping a folder scan. Photos in Display P3 are
-converted to sRGB, and rotation, mirroring and cropping stored in the file are applied. HEIC uses the HEVC
-video codec, which is covered by patents; the decoder does not come with a patent licence.
+HEIC is read by decoders built into the app, so there is nothing more to install on any system. 8-bit
+photos, which is what iPhones write by default, go through one decoder. 10-bit photos, which cameras and
+some phones write, go through a second, newer one and are reduced to 8-bit like every other photo here. HDR
+photos (HLG or PQ) are tone mapped to an ordinary picture: the white of a page stays near white and brighter
+light is folded into the rest of the range, so the result is flat compared with an HDR screen; a gain map
+or other HDR data in the file is not used. Only 10-bit photos have been tried; if the second decoder cannot
+read a photo, it is reported as unreadable for that one photo, with the advice to export it as JPEG or as an
+8-bit HEIC, and a damaged file fails alone without stopping a folder scan. Colours are converted to sRGB by
+the colour profile of the file (Display P3 on an iPhone) and, for 10-bit photos, by the colour space the
+file names (Display P3, Rec. 2020). Rotation, mirroring and cropping stored in the file are applied. HEIC
+uses the HEVC video codec, which is covered by patents; the decoders do not come with a patent licence.
 
 ## Keyboard
 
@@ -275,6 +281,7 @@ src-tauri/src/       Rust backend
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
   heic.rs              reads HEIC and HEIF photos (pure Rust)
+  tonemap.rs           10-bit and HDR colour down to 8-bit sRGB
   regions.rs           finds and cuts out the prints on a scan with several
   touching.rs          tells prints apart that lie against each other: outline steps, dark seams, borders
   split.rs             splits a scan into photos and rejoins them
