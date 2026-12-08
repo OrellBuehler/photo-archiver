@@ -249,7 +249,15 @@ export interface PipelineStep {
 // these are the optional clean-up steps on that copy, in run order.
 export const PIPELINE_STEPS: PipelineStep[] = [
   { key: 'orient', label: 'Auto-rotate', hint: 'Apply the rotation the scanner recorded', icon: 'rotateSquare' },
-  { key: 'crop', label: 'Crop borders', hint: 'Trim scan margins, level crooked prints', icon: 'crop' },
+  {
+    key: 'invert_negative',
+    label: 'Invert negative',
+    hint: 'Turn a film negative into a positive',
+    icon: 'contrast',
+    optIn: true,
+    note: 'For scans of film negatives only. Every photo it is ticked for is inverted, negative or not, so it is left out of the recipes. The orange of colour film is taken from the film around the picture, or from the picture itself.',
+  },
+  { key: 'crop', label: 'Crop borders', hint: 'Trim scan margins and mounts, level crooked prints', icon: 'crop' },
   { key: 'auto_orient', label: 'Smart orient', hint: 'Detect which way is up', icon: 'image', model: true, modelKey: 'resnet50' },
   { key: 'deskew', label: 'Straighten', hint: 'Level photos whose lines clearly lean', icon: 'scanLine' },
   { key: 'restore_color', label: 'Restore colour', hint: 'Fix fading and contrast', icon: 'palette' },

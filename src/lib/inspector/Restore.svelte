@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { listImageIds, listModels } from '../api'
+  import { listImageIds, listModels, looksLikeNegative } from '../api'
   import { store } from '../store.svelte'
   import { PIPELINE_STEPS, PRESETS, plural, stepModelKeys } from '../types'
   import type { ModelDownload, ModelStatus } from '../types'
@@ -35,6 +35,24 @@
   const single = $derived(!useView && targetCount === 1 ? (store.images.find((i) => i.id === store.targetIds[0]) ?? null) : null)
   const place = $derived(store.placeLabel + (store.filters.search ? ` matching “${store.filters.search}”` : ''))
 
+  // A hint when the photo looks like a colour negative; the step is still the user's to tick.
+  let negative = $state(false)
+  $effect(() => {
+    const id = single?.id
+    void single?.updated_at
+    negative = false
+    if (id == null) return
+    let live = true
+    looksLikeNegative(id)
+      .then((yes) => {
+        if (live) negative = yes
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  })
+
   function toggle(key: string) {
     const next = new Set(steps)
     if (next.has(key)) next.delete(key)
@@ -68,7 +86,8 @@
               (force
                 ? 'Every photo starts over from its scan — earlier steps, rotations and crops by hand are discarded.'
                 : 'Steps a photo already has are skipped, so this only does what is missing. The scans themselves are never modified.') +
-              (steps.has('colorize') ? ' Black-and-white photos get guessed colours; photos in colour are left as they are.' : ''),
+              (steps.has('colorize') ? ' Black-and-white photos get guessed colours; photos in colour are left as they are.' : '') +
+              (steps.has('invert_negative') ? ' Every photo is inverted, negative or not, so this is only for scans of negatives.' : ''),
             confirmLabel: 'Start',
           })
           if (!ok) return
@@ -149,6 +168,19 @@
         </button>
       </div>
     </section>
+
+    {#if negative && !steps.has('invert_negative') && !t}
+      <section class="px-3 pt-4">
+        <div class="pop flex items-start gap-2 rounded-[8px] border border-brand/40 bg-brand-soft/40 px-2.5 py-2">
+          <Icon name="contrast" size={15} class="mt-0.5 shrink-0 text-brand" />
+          <div class="min-w-0 flex-1">
+            <p class="text-xs font-medium text-ink">This looks like a colour negative</p>
+            <p class="mt-0.5 text-[11px] leading-snug text-ink-dim">Only a guess from its colours. Invert negative turns it into a positive.</p>
+            <button class="btn-sm mt-1.5" onclick={() => toggle('invert_negative')}>Tick Invert negative</button>
+          </div>
+        </div>
+      </section>
+    {/if}
 
     <section class="px-3 pt-5">
       <h3 class="eyebrow mb-2">Recipe</h3>
