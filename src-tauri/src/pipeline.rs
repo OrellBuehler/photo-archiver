@@ -11,7 +11,19 @@ use crate::models::{ImageRecord, ProgressEvent};
 use crate::state::AppState;
 use crate::{backs, db, imaging, organize, snapshots};
 
+/// Turns a film negative into a positive. Never part of a recipe: a print is
+/// not to be inverted by accident.
+pub const INVERT_NEGATIVE: &str = "invert_negative";
+
 /// Canonical execution order; requested steps run in this order regardless of input order.
+///
+/// `invert_negative` comes first among the steps that look at the picture. The
+/// crop assumes a margin that is white or black and a frame that is lighter than
+/// what is around it, which a negative is not: its film base is the lightest part
+/// of the scan. Turned into a positive first, the film border and the holder are
+/// black, and Crop borders trims it like the mount of a slide. The colour and
+/// dust steps and the models all expect a positive, and the base of the film,
+/// which is what the inversion measures the mask from, is still in the scan.
 ///
 /// `colorize` comes after everything that cleans the grey picture: its colours are
 /// guessed from lightness alone, so dust and scan lines would be painted too, and
@@ -21,6 +33,7 @@ use crate::{backs, db, imaging, organize, snapshots};
 pub const STEP_ORDER: &[&str] = &[
     "organize",
     "orient",
+    INVERT_NEGATIVE,
     "crop",
     "auto_orient",
     "deskew",
@@ -81,6 +94,7 @@ pub fn base_name(img: &ImageRecord) -> String {
 fn run_step_blocking(step: &str, path: &Path, model_dir: &Path, only_bw: bool) -> Result<bool> {
     match step {
         "orient" => imaging::orient(path).map(|_| true),
+        INVERT_NEGATIVE => crate::negative::invert(path).map(|_| true),
         "crop" => imaging::crop(path).map(|_| true),
         "deskew" => imaging::deskew(path).map(|_| true),
         "restore_color" => imaging::restore_color(path).map(|_| true),

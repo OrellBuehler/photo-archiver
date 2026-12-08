@@ -123,10 +123,15 @@ pub async fn get_image(state: State<'_, AppState>, id: i64) -> CmdResult<Option<
 
 #[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Response> {
+    thumbnail_bytes(state.inner(), id).await.map(Response::new)
+}
+
+/// The JPEG thumbnail of a photo, made if it is not on disk yet.
+async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
     if let Ok(bytes) = std::fs::read(&dest) {
-        return Ok(Response::new(bytes));
+        return Ok(bytes);
     }
 
     let img = db::get_image(&state.db, id)
@@ -137,16 +142,15 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     let size = state.thumbnail_size();
     // The back of a print is only ever its scan, turned the way it was turned.
     if img.back_of.is_some() {
-        let src = split::scan_path(&state, &img).await.map_err(err)?;
+        let src = split::scan_path(state, &img).await.map_err(err)?;
         let turn = img.turn;
         let _slot = state.thumb_slots.acquire().await.map_err(err)?;
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
+        return tauri::async_runtime::spawn_blocking(move || {
             thumbnails::ensure_back_thumbnail(&src, &dest, size, turn)
         })
         .await
         .map_err(err)?
-        .map_err(err)?;
-        return Ok(Response::new(bytes));
+        .map_err(err);
     }
     // Prefer the most-processed variant so the grid reflects pipeline results.
     let src = if let Some(p) = &img.enhanced_path {
@@ -154,18 +158,29 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
     } else if let Some(p) = &img.organized_path {
         output_dir.join(p)
     } else {
-        split::scan_path(&state, &img).await.map_err(err)?
+        split::scan_path(state, &img).await.map_err(err)?
     };
 
     let _slot = state.thumb_slots.acquire().await.map_err(err)?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        thumbnails::ensure_thumbnail(&src, &dest, size)
+    tauri::async_runtime::spawn_blocking(move || thumbnails::ensure_thumbnail(&src, &dest, size))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// Whether the photo as it is now looks like a colour negative: for a hint in the
+/// restore panel. It reads the thumbnail, so it is quick and sees what the grid
+/// shows (a negative that was turned into a positive is not one any more).
+#[tauri::command]
+pub async fn looks_like_negative(state: State<'_, AppState>, id: i64) -> CmdResult<bool> {
+    let bytes = thumbnail_bytes(state.inner(), id).await?;
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<bool> {
+        let img = image::load_from_memory(&bytes)?.into_rgb8();
+        Ok(crate::negative::looks_like_colour_negative(&img))
     })
     .await
     .map_err(err)?
-    .map_err(err)?;
-
-    Ok(Response::new(bytes))
+    .map_err(err)
 }
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
