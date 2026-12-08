@@ -22,6 +22,7 @@ use tiff::tags::Tag;
 use crate::models::CropRect;
 
 mod deep;
+mod tone16;
 pub(crate) use deep::{
     bits_per_channel, keeps_depth, on_photo, open_photo, open_photo_as, save_photo, Buf, Channel,
     Photo, Rgb16Image,
@@ -987,14 +988,24 @@ where
 // ─── Colour restoration (CLAHE on L, neutralise a/b, boost saturation) ────────
 
 pub fn restore_color(path: &Path) -> Result<()> {
-    let img = open_rgb(path)?;
+    let out = match open_photo(path)? {
+        Photo::Eight(img) => restored(&img).map(Photo::Eight),
+        Photo::Sixteen(img) => tone16::restored(&img).map(Photo::Sixteen),
+    };
+    match out {
+        Some(out) => save_photo(&out, path),
+        None => Ok(()),
+    }
+}
+
+/// `restore_color` of a photo with 8 bits per channel.
+fn restored(img: &RgbImage) -> Option<RgbImage> {
     let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     let n = wu * hu;
     if n == 0 {
-        return Ok(());
+        return None;
     }
-
     let lin = srgb_lut();
     let lab: Vec<(u8, f32, f32)> = img
         .as_raw()
@@ -1023,8 +1034,7 @@ pub fn restore_color(path: &Path) -> Result<()> {
         let (r2, g2, b2) = hsv_to_rgb(hh, (ss * 1.15).min(1.0), vv);
         px.copy_from_slice(&[to_u8(r2), to_u8(g2), to_u8(b2)]);
     });
-    let out = RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions");
-    save_rgb(&out, path)
+    Some(RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions"))
 }
 
 fn clahe(l: &[u8], w: usize, h: usize, tiles_x: usize, tiles_y: usize, clip_limit: f32) -> Vec<u8> {
@@ -1138,10 +1148,23 @@ pub(crate) fn srgb_lut() -> &'static [f32; 256] {
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
+/// sRGB level of a photo with 16 bits per channel → linear light, tabulated.
+pub(crate) fn srgb_lut16() -> &'static [f32] {
+    static LUT: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|i| srgb_to_linear(i as f32 / 65535.0))
+            .collect()
+    })
+}
+
 pub(crate) fn rgb_to_lab(lin: &[f32; 256], r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rl = lin[r as usize];
-    let gl = lin[g as usize];
-    let bl = lin[b as usize];
+    lab_of_light(lin[r as usize], lin[g as usize], lin[b as usize])
+}
+
+/// Lab of the colour with this linear light in sRGB (D65).
+#[inline]
+fn lab_of_light(rl: f32, gl: f32, bl: f32) -> (f32, f32, f32) {
     // sRGB -> XYZ (D65)
     let x = (rl * 0.4124 + gl * 0.3576 + bl * 0.1805) / 0.95047;
     let y = rl * 0.2126 + gl * 0.7152 + bl * 0.0722;

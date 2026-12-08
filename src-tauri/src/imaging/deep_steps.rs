@@ -235,3 +235,238 @@ fn a_photo_is_reduced_when_the_file_is_a_jpeg() {
     crop(&path).unwrap();
     assert_eq!(bits_per_channel(&path).unwrap(), 8);
 }
+
+/// A 16-bit photo that is a gradient from `from` to `to` that starts again every
+/// `period` rows, with the three channels a little apart: every row of a period is
+/// a level of its own, and every tile of the photo, if the tiles are one period
+/// tall, holds all the tones of it.
+fn faded_gradient(w: u32, h: u32, from: u16, to: u16, period: u32) -> Rgb16Image {
+    Rgb16Image::from_fn(w, h, |_, y| {
+        let v = from as f64 + (to - from) as f64 * (y % period) as f64 / (period - 1) as f64;
+        Rgb([
+            (v + 400.0).round() as u16,
+            (v * 0.98 + 200.0).round() as u16,
+            (v * 0.9 + 300.0).round() as u16,
+        ])
+    })
+}
+
+/// The values of one channel down the middle column, for the first `rows` rows, on
+/// the scale of 8 bits.
+fn down_the_middle(img: &Rgb16Image, channel: usize, rows: u32) -> Vec<f64> {
+    let x = img.width() / 2;
+    (0..rows)
+        .map(|y| img.get_pixel(x, y)[channel] as f64 / 257.0)
+        .collect()
+}
+
+fn distinct(values: &[f64]) -> usize {
+    let mut v: Vec<i64> = values.iter().map(|v| (v * 257.0).round() as i64).collect();
+    v.sort_unstable();
+    v.dedup();
+    v.len()
+}
+
+fn biggest_step(values: &[f64]) -> f64 {
+    values
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn restoring_a_faded_16_bit_photo_has_levels_where_the_8_bit_one_has_bands() {
+    // A sky that has faded into a tenth of the range, with the whole of it in
+    // every tile.
+    let faded = faded_gradient(96, 1920, 24_000, 31_000, 240);
+    let deep = through16("restore_gradient", "tif", &faded, restore_color);
+    let eight = super::pins::through("restore_gradient_8", &reduce(&faded), restore_color);
+    let eight = Rgb16Image::from_fn(eight.width(), eight.height(), |x, y| {
+        let p = eight.get_pixel(x, y);
+        Rgb(p.0.map(|v| v as u16 * 257))
+    });
+
+    for channel in 0..3 {
+        let (d, e) = (
+            down_the_middle(&deep, channel, 240),
+            down_the_middle(&eight, channel, 240),
+        );
+        println!(
+            "channel {channel}: 16-bit {} levels, biggest step {:.2}; 8-bit {} levels, biggest step {:.2}",
+            distinct(&d),
+            biggest_step(&d),
+            distinct(&e),
+            biggest_step(&e)
+        );
+        assert!(
+            distinct(&d) > 3 * distinct(&e),
+            "channel {channel}: {} levels against {}",
+            distinct(&d),
+            distinct(&e)
+        );
+        assert!(
+            biggest_step(&d) < 1.5 && biggest_step(&e) > 2.0 * biggest_step(&d),
+            "channel {channel}: the 16-bit steps are {:.2} levels at most, the 8-bit {:.2}",
+            biggest_step(&d),
+            biggest_step(&e)
+        );
+    }
+    // The contrast of a faded photo is brought back, as far as the 8-bit run
+    // brings it: the limit on the contrast is the same.
+    let spread = |img: &Rgb16Image| {
+        let g = down_the_middle(img, 1, 240);
+        g.iter().cloned().fold(0.0, f64::max) - g.iter().cloned().fold(255.0, f64::min)
+    };
+    println!(
+        "spread: {:.1} before, {:.1} at 16 bits, {:.1} at 8",
+        spread(&faded),
+        spread(&deep),
+        spread(&eight)
+    );
+    assert!(spread(&deep) > 2.0 * spread(&faded), "stretched");
+    assert!(
+        (spread(&deep) - spread(&eight)).abs() < 0.15 * spread(&eight),
+        "as far as the 8-bit run"
+    );
+}
+
+#[test]
+fn restoring_colour_of_a_16_bit_photo_is_the_restored_8_bit_photo_in_finer_levels() {
+    let eight = faded();
+    let deep = through16("restore_photo", "png", &deepen(&eight), restore_color);
+    let want = super::pins::through("restore_photo_8", &eight, restore_color);
+    let got = reduce(&deep);
+    let diffs: Vec<i32> = got
+        .as_raw()
+        .iter()
+        .zip(want.as_raw())
+        .map(|(a, b)| (*a as i32 - *b as i32).abs())
+        .collect();
+    let mean = diffs.iter().sum::<i32>() as f64 / diffs.len() as f64;
+    let over = diffs.iter().filter(|&&d| d > 6).count() as f64 / diffs.len() as f64;
+    println!(
+        "mean {mean:.2}, over 6: {over:.4}, max {}",
+        diffs.iter().max().unwrap()
+    );
+    assert!(mean < 1.5, "mean difference {mean}");
+    assert!(
+        over < 0.01,
+        "{over} of the samples are more than 6 levels away"
+    );
+}
+
+#[test]
+fn restoring_colour_keeps_the_colours_of_a_16_bit_photo() {
+    // A photo with no cast comes out without one, and a warm cast is taken off.
+    let plain = through16(
+        "restore_plain",
+        "tif",
+        &deepen(&scene(240, 180)),
+        restore_color,
+    );
+    let mean = |img: &Rgb16Image, c: usize| {
+        img.pixels().map(|p| p[c] as f64).sum::<f64>() / (img.width() * img.height()) as f64
+    };
+    let cast = through16("restore_cast", "tif", &deepen(&faded()), restore_color);
+    let before = deepen(&faded());
+    let warmth = |img: &Rgb16Image| mean(img, 0) - mean(img, 2);
+    assert!(
+        warmth(&cast).abs() < warmth(&before).abs(),
+        "the cast is {:.0} after, {:.0} before",
+        warmth(&cast),
+        warmth(&before)
+    );
+    assert!(
+        plain.pixels().any(|p| p[0] > 50_000),
+        "bright colours stay bright"
+    );
+}
+
+#[test]
+fn inverting_a_faded_16_bit_negative_has_levels_where_the_8_bit_one_has_bands() {
+    use crate::negative::testing::{scan16, Around, C41};
+    // A scene of a tenth of the range, the whole of it in each tile of the
+    // frame, photographed on colour film: the negative has a few dozen bytes
+    // for it.
+    let positive = faded_gradient(120, 960, 30_000, 38_000, 120);
+    let (scan, (fx, fy, fw, fh)) = scan16(&positive, &C41, Around::Holder);
+
+    let deep = through16("negative", "tif", &scan, crate::negative::invert);
+    let eight = super::pins::through("negative_8", &reduce(&scan), crate::negative::invert);
+    assert_eq!(deep.dimensions(), scan.dimensions());
+    let eight = Rgb16Image::from_fn(eight.width(), eight.height(), |x, y| {
+        Rgb(eight.get_pixel(x, y).0.map(|v| v as u16 * 257))
+    });
+
+    // Down the middle of the frame, over a stretch of 120 rows (a period).
+    let column = |img: &Rgb16Image, c: usize| -> Vec<f64> {
+        (0..120)
+            .map(|i| img.get_pixel(fx + fw / 2, fy + fh / 4 + i)[c] as f64 / 257.0)
+            .collect()
+    };
+    for c in 0..3 {
+        let (d, e) = (column(&deep, c), column(&eight, c));
+        println!(
+            "channel {c}: 16-bit {} levels, biggest step {:.2}; 8-bit {} levels, biggest step {:.2}",
+            distinct(&d),
+            biggest_step(&d),
+            distinct(&e),
+            biggest_step(&e)
+        );
+        assert!(
+            distinct(&d) > 3 * distinct(&e),
+            "channel {c}: {} levels against {}",
+            distinct(&d),
+            distinct(&e)
+        );
+        assert!(
+            biggest_step(&d) < 0.5 * biggest_step(&e),
+            "channel {c}: steps of {:.2} levels, against {:.2}",
+            biggest_step(&d),
+            biggest_step(&e)
+        );
+    }
+    // The film around the frame is black in both.
+    assert_eq!(deep.get_pixel(2, 2).0, [0, 0, 0]);
+}
+
+#[test]
+fn inverting_a_16_bit_negative_of_a_photograph_is_the_8_bit_inversion_in_finer_levels() {
+    use crate::negative::testing::{photo, scan16, Around, C41};
+    let positive = deepen(&photo("after-1.webp"));
+    let (scan, (fx, fy, fw, fh)) = scan16(&positive, &C41, Around::Holder);
+    let deep = through16("negative_photo", "png", &scan, crate::negative::invert);
+    let eight = super::pins::through("negative_photo_8", &reduce(&scan), crate::negative::invert);
+    let got = reduce(&deep);
+    let mut diffs = Vec::new();
+    for y in fy..fy + fh {
+        for x in fx..fx + fw {
+            for c in 0..3 {
+                diffs.push((got.get_pixel(x, y)[c] as i32 - eight.get_pixel(x, y)[c] as i32).abs());
+            }
+        }
+    }
+    let mean = diffs.iter().sum::<i32>() as f64 / diffs.len() as f64;
+    let over = diffs.iter().filter(|&&d| d > 8).count() as f64 / diffs.len() as f64;
+    println!(
+        "mean {mean:.2}, over 8: {over:.4}, max {}",
+        diffs.iter().max().unwrap()
+    );
+    assert!(mean < 2.0, "mean difference {mean}");
+    assert!(
+        over < 0.01,
+        "{over} of the samples are more than 8 levels away"
+    );
+}
+
+#[test]
+fn a_scan_with_no_film_picture_is_refused_at_16_bits_too() {
+    let grey = Rgb16Image::from_pixel(80, 60, Rgb([30_000; 3]));
+    let path = temp("steps_nofilm").join("photo.tif");
+    save_photo(&Photo::Sixteen(grey.clone()), &path).unwrap();
+    assert!(crate::negative::invert(&path).is_err());
+    assert!(
+        sixteen(open_photo(&path).unwrap()) == grey,
+        "left as it was"
+    );
+}
