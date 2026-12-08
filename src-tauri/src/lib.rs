@@ -26,6 +26,8 @@ mod snapshots;
 mod split;
 mod state;
 mod thumbnails;
+mod tonemap;
+mod touching;
 
 use std::collections::HashSet;
 use std::path::PathBuf;

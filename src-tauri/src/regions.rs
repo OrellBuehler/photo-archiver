@@ -9,11 +9,10 @@ use anyhow::{bail, Result};
 use image::{imageops, GrayImage, ImageBuffer, Luma, Rgb, RgbImage};
 use imageproc::distance_transform::Norm;
 use imageproc::geometric_transformations::{self as warp, Border, Interpolation, Projection};
-use imageproc::geometry::min_area_rect;
 use imageproc::region_labelling::{connected_components, Connectivity};
 
-use crate::imaging::{blob_of, rect_tilt};
 use crate::models::{Found, PartCut, Region};
+use crate::touching::{self, Lump, Sheet};
 
 /// The longer side of the copy that detection works on: small enough to be quick
 /// and to melt dust and film grain away, big enough to keep a gap between prints.
@@ -30,6 +29,10 @@ const SURE_FILL: f64 = 0.9;
 const SURE_ASPECT: f64 = 4.0;
 /// Longer and thinner than this is a strip of something, not a photo.
 const MAX_ASPECT: f64 = 6.0;
+/// A lump that is not a rectangle is opened this share of its short side to find a neck, …
+const NECK: f64 = 0.06;
+/// … and what comes out of it has to fill this much of its rectangle.
+const NECK_FILL: f64 = 0.85;
 /// The most photos taken from one scan.
 pub const MAX_PARTS: usize = 24;
 /// How much of the scanner bed is kept around a photo, as a share of its short side.
@@ -88,33 +91,31 @@ pub fn detect(img: &RgbImage) -> Vec<Found> {
     let mask = imageproc::morphology::open(&mask, Norm::LInf, 1);
     let mask = fill_enclosed(&mask);
 
-    let blobs = separate(&mask);
     let total = (nw * nh) as f64;
-    let (sx, sy) = (w as f64 / nw as f64, h as f64 / nh as f64);
+    let reach = (nw.min(nh) / 150).max(2);
+    let blobs = separate(&mask, reach, (MIN_AREA * total) as u32);
+    let sheet = Sheet {
+        min_side: 0.04 * nw.min(nh) as f32,
+        min_area: (MIN_AREA * total) as usize,
+    };
+    let back = (w as f64 / nw as f64, h as f64 / nh as f64);
     let mut found: Vec<Found> = Vec::new();
-    for (labels, label, area) in blobs {
-        let Some(blob) = blob_of(&labels, label, area) else {
+    for (labels, label, _) in blobs {
+        let Some(lump) = Lump::new(pixels_of(&labels, label)) else {
             continue;
         };
-        let t = rect_tilt(min_area_rect(&blob.outline));
-        // The corners are pixel centres, so the print is a pixel wider and taller.
-        let (rw, rh) = (t.width as f64 + 1.0, t.height as f64 + 1.0);
-        let (long, short) = (rw.max(rh), rw.min(rh));
-        let share = area as f64 / total;
-        if share < MIN_AREA || long / short > MAX_ASPECT || short < 0.04 * nw.min(nh) as f64 {
-            continue;
+        for lump in necks(lump, total) {
+            // Prints found by a step in the outline are only offered: a photo
+            // with a part as light as the bed can show that too, and the batch
+            // acts unasked.
+            let pieces = touching::split(lump, &sheet);
+            let sure = pieces.len() == 1;
+            found.extend(
+                pieces
+                    .iter()
+                    .filter_map(|p| found_of(p, sure, (nw, nh), w, back)),
+            );
         }
-        let fill = area as f64 / (rw * rh);
-        found.push(Found {
-            region: Region {
-                x: (t.center.0 as f64 + 0.5) * sx / w as f64,
-                y: (t.center.1 as f64 + 0.5) * sy / w as f64,
-                w: rw * sx / w as f64,
-                h: rh * sx / w as f64,
-                angle: t.degrees as f64,
-            },
-            confident: share >= SURE_AREA && fill >= SURE_FILL && long / short <= SURE_ASPECT,
-        });
     }
     found.sort_by(|a, b| {
         b.region
@@ -213,12 +214,12 @@ fn fill_enclosed(mask: &GrayImage) -> GrayImage {
 type Labels = ImageBuffer<Luma<u32>, Vec<u32>>;
 
 /// The shapes of a mask as separately labelled pieces: `(labels, label, area)`
-/// for each piece big enough not to be dust. Prints joined by something thin (a
-/// hair, a bit of tape) are told apart: the thin part is opened away, and what
-/// remains grows back into the mask, each piece only up to where the next begins.
-fn separate(mask: &GrayImage) -> Vec<(Labels, u32, u32)> {
+/// for each piece of at least `least` pixels. Prints joined by something thin (a
+/// hair, a bit of tape) are told apart: what is thinner than `2 * reach` is opened
+/// away, and what remains grows back into the mask, each piece only up to where
+/// the next begins.
+fn separate(mask: &GrayImage, reach: u32, least: u32) -> Vec<(Labels, u32, u32)> {
     let (w, h) = mask.dimensions();
-    let reach = (w.min(h) / 150).max(2);
     let seeds = connected_components(
         &imageproc::morphology::open(mask, Norm::LInf, reach as u8),
         Connectivity::Eight,
@@ -254,11 +255,90 @@ fn separate(mask: &GrayImage) -> Vec<(Labels, u32, u32)> {
     let top = grown.pixels().map(|p| p[0]).max().unwrap_or(0) as usize;
     let mut areas = vec![0u32; top + 1];
     grown.pixels().for_each(|p| areas[p[0] as usize] += 1);
-    let least = (MIN_AREA * w as f64 * h as f64) as u32;
     (1..=top as u32)
         .filter(|&l| areas[l as usize] >= least)
         .map(|l| (grown.clone(), l, areas[l as usize]))
         .collect()
+}
+
+/// The pixels of one label of a labelled mask.
+fn pixels_of(labels: &Labels, label: u32) -> Vec<(i32, i32)> {
+    labels
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p[0] == label)
+        .map(|(x, y, _)| (x as i32, y as i32))
+        .collect()
+}
+
+/// A lump that is not shaped like a print, taken apart where it is narrow:
+/// prints that meet along a short stretch only, such as two turned a little that
+/// touch at a corner. `separate` opens away what is thinner than a few pixels;
+/// this opens further, in proportion to the lump. Rectangles are left alone.
+fn necks(lump: Lump, total: f64) -> Vec<Lump> {
+    if lump.fill() as f64 >= SURE_FILL {
+        return vec![lump];
+    }
+    let short = lump.tilt.width.min(lump.tilt.height) + 1.0;
+    let reach = ((short * NECK as f32).round() as u32).clamp(3, 30);
+    let pad = reach as i32 + 2;
+    let (x0, y0) = (
+        lump.pixels.iter().map(|p| p.0).min().unwrap_or(0) - pad,
+        lump.pixels.iter().map(|p| p.1).min().unwrap_or(0) - pad,
+    );
+    let (x1, y1) = (
+        lump.pixels.iter().map(|p| p.0).max().unwrap_or(0) + pad,
+        lump.pixels.iter().map(|p| p.1).max().unwrap_or(0) + pad,
+    );
+    let mut mask = GrayImage::new((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
+    for &(x, y) in &lump.pixels {
+        mask.put_pixel((x - x0) as u32, (y - y0) as u32, Luma([255]));
+    }
+    let parts = separate(&mask, reach, (MIN_AREA * total) as u32);
+    if parts.len() < 2 {
+        return vec![lump];
+    }
+    let pieces: Vec<Lump> = parts
+        .iter()
+        .filter_map(|(labels, label, _)| {
+            let pixels = pixels_of(labels, *label)
+                .into_iter()
+                .map(|(x, y)| (x + x0, y + y0))
+                .collect();
+            Lump::new(pixels)
+        })
+        .collect();
+    // What comes out has to be more like prints than what went in.
+    if pieces.len() < 2 || pieces.iter().any(|p| (p.fill() as f64) < NECK_FILL) {
+        return vec![lump];
+    }
+    pieces
+}
+
+/// A print from a lump, in the scan's units: `back` is how many pixels of the
+/// scan one pixel of the working copy stands for, `w` the scan's width. `sure`
+/// is whether nothing but the lump's own shape speaks for it.
+fn found_of(lump: &Lump, sure: bool, work: (u32, u32), w: u32, back: (f64, f64)) -> Option<Found> {
+    let (nw, nh) = work;
+    let t = &lump.tilt;
+    // The corners are pixel centres, so the print is a pixel wider and taller.
+    let (rw, rh) = (t.width as f64 + 1.0, t.height as f64 + 1.0);
+    let (long, short) = (rw.max(rh), rw.min(rh));
+    let area = lump.pixels.len() as f64;
+    let share = area / (nw * nh) as f64;
+    if share < MIN_AREA || long / short > MAX_ASPECT || short < 0.04 * nw.min(nh) as f64 {
+        return None;
+    }
+    let fill = area / (rw * rh);
+    Some(Found {
+        region: Region {
+            x: (t.center.0 as f64 + 0.5) * back.0 / w as f64,
+            y: (t.center.1 as f64 + 0.5) * back.1 / w as f64,
+            w: rw * back.0 / w as f64,
+            h: rh * back.0 / w as f64,
+            angle: t.degrees as f64,
+        },
+        confident: sure && share >= SURE_AREA && fill >= SURE_FILL && long / short <= SURE_ASPECT,
+    })
 }
 
 /// Left to right along rows, rows from top to bottom: the order people read a
@@ -442,6 +522,8 @@ pub fn cut(img: &RgbImage, part: &PartCut) -> Result<RgbImage> {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use image::{Rgb, RgbImage};
+    use std::path::Path;
+    use std::sync::OnceLock;
 
     /// A bit of deterministic noise in −1.0..1.0.
     fn noise(x: i64, y: i64, seed: i64) -> f64 {
@@ -502,6 +584,194 @@ pub(crate) mod fixtures {
         let bytes = crate::imaging::encode_jpeg(&img).unwrap();
         image::load_from_memory(&bytes).unwrap().to_rgb8()
     }
+
+    /// What is in a print.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Look {
+        /// Soft colour waves, a different set for every print.
+        Waves,
+        /// Sky over land, the horizon this share of the way down.
+        Horizon(f64),
+        /// A pale wall with a darker door in the right 45%.
+        Door,
+        /// Two wall tones that meet in a vertical line, a third of the way in.
+        Corner,
+        /// A pale sky with a thin dark pole across it, this share of the way in.
+        Pole(f64),
+        /// Venetian blinds: thin dark lines down the picture, evenly spaced.
+        Blinds,
+        /// A real photograph, from `docs/assets`, stretched over the print.
+        Sample(&'static str),
+        /// The same, with its black and white points stretched as a conversion
+        /// of a negative would leave it (see `negative::testing::photo`).
+        Levelled(&'static str),
+    }
+
+    /// One print on a sheet: where it lies, what it shows, and how its paper looks.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Spec {
+        pub(crate) at: Print,
+        pub(crate) look: Look,
+        /// A white paper border this many pixels wide around the picture.
+        pub(crate) border: f64,
+        /// The edge of the paper is a little darker than the picture, this many pixels wide.
+        pub(crate) rim: f64,
+    }
+
+    pub(crate) fn spec(at: Print) -> Spec {
+        Spec {
+            at,
+            look: Look::Waves,
+            border: 0.0,
+            rim: 0.0,
+        }
+    }
+
+    fn picture(u: f64, v: f64, pw: f64, ph: f64, look: Look, i: usize, dark_bed: bool) -> [f64; 3] {
+        let (fu, fv) = (u / pw + 0.5, v / ph + 0.5);
+        match look {
+            Look::Waves => texture(u, v, i, dark_bed),
+            Look::Horizon(at) => {
+                let t = ((fv - at) * ph / 2.5).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                let sky = [205.0 + 30.0 * (1.0 - fv), 220.0 + 15.0 * (1.0 - fv), 245.0];
+                let land = [
+                    70.0 + 20.0 * (u / 23.0).sin(),
+                    85.0 + 18.0 * (v / 17.0).cos(),
+                    55.0,
+                ];
+                [0, 1, 2].map(|c| sky[c] * (1.0 - t) + land[c] * t)
+            }
+            Look::Door => {
+                let t = ((fu - 0.55) * pw / 2.5).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                let wall = [196.0 + 8.0 * (v / 31.0).sin(), 188.0, 170.0];
+                let door = [58.0, 44.0 + 6.0 * (v / 19.0).cos(), 36.0];
+                [0, 1, 2].map(|c| wall[c] * (1.0 - t) + door[c] * t)
+            }
+            Look::Pole(at) => {
+                let near = (u - (at - 0.5) * pw).abs();
+                let sky = [196.0 + 20.0 * (1.0 - fv), 214.0 + 12.0 * (1.0 - fv), 238.0];
+                let k = if near < 1.6 { 0.35 } else { 1.0 };
+                sky.map(|c| c * k)
+            }
+            Look::Blinds => {
+                let near = (u.rem_euclid(18.0) - 9.0).abs();
+                let base = [150.0 + 10.0 * (v / 37.0).sin(), 140.0, 120.0];
+                base.map(|c| if near < 1.5 { c * 0.4 } else { c })
+            }
+            Look::Corner => {
+                let t = ((fu - 0.33) * pw / 2.5).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                let lit = [176.0 + 6.0 * (v / 27.0).sin(), 160.0, 138.0];
+                let shade = [118.0, 108.0 + 5.0 * (v / 21.0).cos(), 96.0];
+                [0, 1, 2].map(|c| lit[c] * (1.0 - t) + shade[c] * t)
+            }
+            Look::Sample(name) => lookup(asset(name), fu, fv),
+            Look::Levelled(name) => lookup(levelled(name), fu, fv),
+        }
+    }
+
+    fn lookup(img: &RgbImage, fu: f64, fv: f64) -> [f64; 3] {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (x, y) = (
+            (fu * w as f64 - 0.5).clamp(0.0, (w - 1) as f64),
+            (fv * h as f64 - 0.5).clamp(0.0, (h - 1) as f64),
+        );
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (x - x0 as f64, y - y0 as f64);
+        let at = |x: usize, y: usize| img.get_pixel(x as u32, y as u32).0;
+        let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        [0, 1, 2].map(|k| {
+            let top = a[k] as f64 * (1.0 - tx) + b[k] as f64 * tx;
+            let bottom = c[k] as f64 * (1.0 - tx) + d[k] as f64 * tx;
+            top * (1.0 - ty) + bottom * ty
+        })
+    }
+
+    /// The photographs of `docs/assets` that scenes are made of, read once.
+    const ASSETS: [&str; 6] = [
+        "after-1.webp",
+        "after-2.webp",
+        "after-3.webp",
+        "before-1.webp",
+        "before-2.webp",
+        "before-3.webp",
+    ];
+
+    pub(crate) fn asset(name: &str) -> &'static RgbImage {
+        static READ: OnceLock<Vec<RgbImage>> = OnceLock::new();
+        let read = READ.get_or_init(|| {
+            ASSETS
+                .iter()
+                .map(|name| {
+                    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../docs/assets")
+                        .join(name);
+                    crate::imaging::open_rgb(&path).unwrap()
+                })
+                .collect()
+        });
+        &read[ASSETS.iter().position(|a| *a == name).unwrap()]
+    }
+
+    fn levelled(name: &str) -> &'static RgbImage {
+        static READ: OnceLock<Vec<RgbImage>> = OnceLock::new();
+        let read = READ.get_or_init(|| {
+            ASSETS[..3]
+                .iter()
+                .map(|name| crate::negative::testing::photo(name))
+                .collect()
+        });
+        &read[ASSETS.iter().position(|a| *a == name).unwrap()]
+    }
+
+    /// Like `sheet`, with prints that can show other things, have a white
+    /// border and a darker rim.
+    pub(crate) fn sheet_of(w: u32, h: u32, bed: u8, prints: &[Spec]) -> RgbImage {
+        let dark_bed = bed < 128;
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            let (xf, yf) = (x as f64, y as f64);
+            let hit = prints.iter().enumerate().find_map(|(i, s)| {
+                let (cx, cy, pw, ph, deg) = s.at;
+                let (sin, cos) = deg.to_radians().sin_cos();
+                let (dx, dy) = (xf - cx, yf - cy);
+                let (u, v) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+                (u.abs() <= pw / 2.0 && v.abs() <= ph / 2.0).then_some((u, v, i))
+            });
+            let grain = noise(x as i64, y as i64, 7) * 5.0;
+            let rgb = match hit {
+                Some((u, v, i)) => {
+                    let s = &prints[i];
+                    let (pw, ph) = (s.at.2, s.at.3);
+                    let edge = (pw / 2.0 - u.abs()).min(ph / 2.0 - v.abs());
+                    if edge < s.border {
+                        [244.0, 243.0, 238.0]
+                    } else {
+                        let (iw, ih) = (pw - 2.0 * s.border, ph - 2.0 * s.border);
+                        let mut c = picture(u, v, iw, ih, s.look, i, dark_bed);
+                        let inside = edge - s.border;
+                        if s.rim > 0.0 && edge < s.rim + s.border {
+                            let k = 0.55 + 0.45 * (inside / s.rim).clamp(0.0, 1.0);
+                            c = c.map(|v| v * k);
+                        }
+                        c
+                    }
+                }
+                None => {
+                    let shade =
+                        ((xf / w as f64 - 0.5).powi(2) + (yf / h as f64 - 0.5).powi(2)) * 14.0;
+                    let b = if dark_bed {
+                        bed as f64 + shade * 0.5
+                    } else {
+                        bed as f64 - shade
+                    };
+                    [b, b, b - 2.0]
+                }
+            };
+            Rgb(rgb.map(|c| (c + grain).clamp(0.0, 255.0) as u8))
+        });
+        let bytes = crate::imaging::encode_jpeg(&img).unwrap();
+        image::load_from_memory(&bytes).unwrap().to_rgb8()
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +798,11 @@ mod tests {
     /// `want` against what was found, in any order: middles within 1% of the
     /// scan's width, sides within 2%, turns within 1.5°.
     fn assert_found(got: &[Found], width: u32, want: &[Print]) {
+        assert_regions(got, width, want, true);
+    }
+
+    /// The same, with every one of them sure or none.
+    fn assert_regions(got: &[Found], width: u32, want: &[Print], sure: bool) {
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for p in want {
             let r = expect(width, *p);
@@ -548,7 +823,7 @@ mod tests {
                 "size of {p:?}: {g:?}"
             );
             assert!((g.angle - r.angle).abs() < 1.5, "turn of {p:?}: {g:?}");
-            assert!(best.confident, "{p:?} should be sure: {g:?}");
+            assert_eq!(best.confident, sure, "{p:?}: {g:?}");
         }
     }
 
@@ -928,5 +1203,389 @@ mod tests {
             cw.abs_diff(560 + margin) < 25 && ch.abs_diff(420 + margin) < 25,
             "{cw}x{ch}"
         );
+    }
+
+    /// A print whose paper edge is a little darker than its picture, as the
+    /// edge of a print is where it lies against the next one.
+    fn edged(at: Print) -> Spec {
+        Spec {
+            rim: 1.5,
+            ..spec(at)
+        }
+    }
+
+    const BEDS: [u8; 2] = [250, 8];
+
+    /// A print of `pw` x `ph` turned `deg` clockwise, its lower left corner at `corner`.
+    fn turned_at(corner: (f64, f64), pw: f64, ph: f64, deg: f64) -> Print {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        (
+            corner.0 + pw / 2.0 * cos + ph / 2.0 * sin,
+            corner.1 - (-pw / 2.0 * sin + ph / 2.0 * cos),
+            pw,
+            ph,
+            deg,
+        )
+    }
+
+    fn bordered(at: Print) -> Spec {
+        Spec {
+            border: 13.0,
+            ..spec(at)
+        }
+    }
+
+    #[test]
+    fn prints_of_one_height_stay_one_however_the_seam_looks() {
+        // A rectangle is one print. Nothing inside it tells two prints from one
+        // photo with a horizon, a door or a dark line in it, and a photo cut in
+        // two without being asked is worse than two prints left together: that
+        // is for the user to mark by hand.
+        let flush = [
+            (252.0, 240.0, 360.0, 264.0, 0.0),
+            (612.0, 240.0, 360.0, 264.0, 0.0),
+        ];
+        let (sin, cos) = 3f64.to_radians().sin_cos();
+        let a = (300.0, 252.0, 360.0, 264.0, 3.0);
+        let turned = [a, (a.0 + 360.0 * cos, a.1 + 360.0 * sin, 360.0, 264.0, 3.0)];
+        for bed in BEDS {
+            for prints in [flush, turned] {
+                for make in [spec, edged] {
+                    let specs: Vec<Spec> = prints.iter().map(|&p| make(p)).collect();
+                    let got = found(&sheet_of(900, 540, bed, &specs));
+                    assert_eq!(got.len(), 1, "{got:#?}");
+                    assert!(got[0].confident);
+                }
+            }
+        }
+        // Against a black bed the white borders side by side are a bright band.
+        let specs: Vec<Spec> = flush.iter().map(|&p| bordered(p)).collect();
+        let got = found(&sheet_of(900, 480, 8, &specs));
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert!(got[0].confident);
+    }
+
+    #[test]
+    fn white_borders_against_a_white_bed_keep_the_pictures_apart() {
+        let prints = [
+            (252.0, 240.0, 360.0, 264.0, 0.0),
+            (612.0, 240.0, 360.0, 264.0, 0.0),
+        ];
+        let specs: Vec<Spec> = prints.iter().map(|&p| bordered(p)).collect();
+        let got = found(&sheet_of(900, 480, 250, &specs));
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(got.iter().all(|f| f.confident));
+    }
+
+    #[test]
+    fn a_shorter_print_against_another_is_cut_where_the_outline_steps() {
+        // The second is shorter, top to top: an L. No line is needed to see it.
+        let l = [
+            (252.0, 240.0, 360.0, 264.0, 0.0),
+            (600.0, 198.0, 336.0, 180.0, 0.0),
+        ];
+        for bed in BEDS {
+            let specs: Vec<Spec> = l.iter().map(|&p| spec(p)).collect();
+            let img = sheet_of(900, 480, bed, &specs);
+            assert_regions(&found(&img), 900, &l, false);
+        }
+    }
+
+    #[test]
+    fn a_print_lying_lower_against_another_is_cut_where_the_outline_steps() {
+        let stair = [
+            (252.0, 240.0, 360.0, 264.0, 0.0),
+            (600.0, 336.0, 336.0, 336.0, 0.0),
+        ];
+        for bed in BEDS {
+            let specs: Vec<Spec> = stair.iter().map(|&p| spec(p)).collect();
+            let img = sheet_of(900, 540, bed, &specs);
+            assert_regions(&found(&img), 900, &stair, false);
+        }
+    }
+
+    #[test]
+    fn a_print_turned_a_little_against_the_side_of_another_is_found_whole() {
+        // Four degrees, its lower left corner on the other's right edge: they
+        // meet in a point, and the pieces are plain prints.
+        let prints = [
+            (252.0, 240.0, 360.0, 264.0, 0.0),
+            turned_at((432.0, 300.0), 336.0, 264.0, 4.0),
+        ];
+        for bed in BEDS {
+            let specs: Vec<Spec> = prints.iter().map(|&p| edged(p)).collect();
+            let img = sheet_of(900, 540, bed, &specs);
+            assert_found(&found(&img), 900, &prints);
+        }
+    }
+
+    /// A print of 540 x 384 with a dark edge and `look` in it, on a 900 x 600 scan.
+    fn one_with(look: Look, bed: u8) -> Vec<Found> {
+        let at: Print = (450.0, 300.0, 540.0, 384.0, 0.0);
+        found(&sheet_of(
+            900,
+            600,
+            bed,
+            &[Spec {
+                look,
+                rim: 1.5,
+                ..spec(at)
+            }],
+        ))
+    }
+
+    #[test]
+    fn a_strong_edge_inside_one_photo_is_not_a_seam() {
+        // On a black bed all of the print is found, and whole.
+        for look in [
+            Look::Horizon(0.5),
+            Look::Horizon(0.3),
+            Look::Door,
+            Look::Corner,
+            Look::Pole(0.5),
+            Look::Pole(0.33),
+            Look::Blinds,
+        ] {
+            assert_found(
+                &one_with(look, 8),
+                900,
+                &[(450.0, 300.0, 540.0, 384.0, 0.0)],
+            );
+        }
+    }
+
+    #[test]
+    fn a_strong_edge_inside_one_photo_on_a_white_bed_is_not_a_seam_either() {
+        // Where the picture is as light as the bed, part of it is lost to the
+        // bed. What is left is still one photo.
+        for look in [
+            Look::Horizon(0.3),
+            Look::Door,
+            Look::Corner,
+            Look::Pole(0.33),
+            Look::Blinds,
+        ] {
+            let got = one_with(look, 250);
+            assert_eq!(got.len(), 1, "{got:#?}");
+            assert!(got[0].confident, "{got:#?}");
+        }
+    }
+
+    #[test]
+    fn photos_with_strong_edges_among_others_are_all_still_sure() {
+        let at: [Print; 3] = [
+            (252.0, 228.0, 312.0, 216.0, 4.0),
+            (678.0, 252.0, 228.0, 324.0, -6.5),
+            (420.0, 606.0, 360.0, 240.0, 1.5),
+        ];
+        let looks = [Look::Horizon(0.5), Look::Door, Look::Corner];
+        for bed in BEDS {
+            let specs: Vec<Spec> = at
+                .iter()
+                .zip(looks)
+                .map(|(&at, look)| Spec {
+                    look,
+                    rim: 1.5,
+                    ..spec(at)
+                })
+                .collect();
+            let img = sheet_of(900, 840, bed, &specs);
+            let got = found(&img);
+            if bed < 128 {
+                assert_found(&got, 900, &at);
+            } else {
+                // The sky of the first is as light as the bed.
+                assert_eq!(got.len(), 3, "{got:#?}");
+                assert!(got.iter().all(|f| f.confident), "{got:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_corner_does_not_cut_a_photo_in_two() {
+        // A corner of the picture as pale as the bed, notched out of the lump.
+        let at: Print = (450.0, 300.0, 540.0, 384.0, 0.0);
+        let mut img = sheet_of(900, 600, 250, &[spec(at)]);
+        for y in 108..151 {
+            for x in 180..312 {
+                img.put_pixel(x, y, Rgb([249, 249, 247]));
+            }
+        }
+        assert_found(&found(&img), 900, &[at]);
+    }
+
+    // ─── Real photographs ─────────────────────────────────────────────────────
+    //
+    // Scenes made of synthetic pictures misled the detection once: a line or an
+    // edge that looks like a seam is all over real photographs.
+
+    const PHOTOS: [&str; 3] = ["after-1.webp", "after-2.webp", "after-3.webp"];
+
+    fn shot(name: &'static str, at: Print) -> Spec {
+        Spec {
+            look: Look::Sample(name),
+            ..spec(at)
+        }
+    }
+
+    /// The height of a print of the photo's own shape, `pw` wide.
+    fn height_for(name: &str, pw: f64) -> f64 {
+        let img = asset(name);
+        (pw * img.height() as f64 / img.width() as f64).round()
+    }
+
+    #[test]
+    fn a_real_photo_alone_is_one_region() {
+        // On scans of two sizes, as wide as 55% of the scan; the small ones are
+        // also tried askew, with the picture stretched to 3 : 2 and with its
+        // levels stretched, as the photos of a negative are.
+        for name in PHOTOS {
+            for bed in BEDS {
+                let native = |pw: f64| (pw, height_for(name, pw));
+                let wide = |pw: f64| (pw, (pw / 1.5).round());
+                let cases: [(u32, (f64, f64), f64, bool); 6] = [
+                    (360, native(198.0), 0.0, false),
+                    (360, native(198.0), 5.0, false),
+                    (360, wide(198.0), 0.0, false),
+                    (360, native(198.0), 0.0, true),
+                    (360, wide(198.0), 0.0, true),
+                    (640, native(352.0), 0.0, false),
+                ];
+                for (width, (pw, ph), deg, levels) in cases {
+                    let h = ph as u32 + width / 5;
+                    let at = (width as f64 / 2.0, h as f64 / 2.0, pw, ph, deg);
+                    let look = if levels {
+                        Look::Levelled(name)
+                    } else {
+                        Look::Sample(name)
+                    };
+                    let spec = Spec { look, ..spec(at) };
+                    let got = found(&sheet_of(width, h, bed, &[spec]));
+                    // The sky of the first, with its levels stretched, is as white
+                    // as a white bed: found whole, but not trusted.
+                    let sure = !(levels && bed > 128 && name == PHOTOS[0]);
+                    assert_regions(&got, width, &[at], sure);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_scans_of_a_tilted_print_are_one_region() {
+        for name in ["before-1.webp", "before-2.webp", "before-3.webp"] {
+            let scan = asset(name);
+            for w in [450, 900] {
+                let h = (w as f64 * scan.height() as f64 / scan.width() as f64).round() as u32;
+                let img = imageops::resize(scan, w, h, imageops::FilterType::Triangle);
+                let got = found(&img);
+                assert_eq!(got.len(), 1, "{name} at {w}: {got:#?}");
+                assert!(got[0].confident, "{name} at {w}: {got:#?}");
+                assert!(got[0].region.w > 0.7, "{name} at {w}: {got:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn real_photos_with_gaps_are_one_region_each() {
+        for bed in BEDS {
+            // A row of three, 40 apart.
+            for row in [PHOTOS, [PHOTOS[2], PHOTOS[0], PHOTOS[1]]] {
+                let prints: Vec<(&str, Print)> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| {
+                        let at = (
+                            170.0 + 300.0 * i as f64,
+                            180.0,
+                            260.0,
+                            height_for(name, 260.0),
+                            0.0,
+                        );
+                        (name, at)
+                    })
+                    .collect();
+                let specs: Vec<Spec> = prints.iter().map(|&(n, at)| shot(n, at)).collect();
+                let at: Vec<Print> = prints.iter().map(|p| p.1).collect();
+                assert_found(&found(&sheet_of(940, 360, bed, &specs)), 940, &at);
+            }
+            // Two by two.
+            let names = [PHOTOS[0], PHOTOS[1], PHOTOS[2], PHOTOS[0]];
+            let at: Vec<Print> = names
+                .iter()
+                .enumerate()
+                .map(|(i, &name)| {
+                    let (col, row) = ((i % 2) as f64, (i / 2) as f64);
+                    (
+                        170.0 + 300.0 * col,
+                        170.0 + 300.0 * row,
+                        260.0,
+                        height_for(name, 260.0),
+                        0.0,
+                    )
+                })
+                .collect();
+            let specs: Vec<Spec> = names.iter().zip(&at).map(|(&n, &at)| shot(n, at)).collect();
+            assert_found(&found(&sheet_of(640, 640, bed, &specs)), 640, &at);
+        }
+        // A row of three stretched to 3 : 2, their levels stretched, on a black
+        // bed: the photos of a roll of slides.
+        let at: Vec<Print> = (0..3)
+            .map(|i| (170.0 + 300.0 * i as f64, 180.0, 260.0, 173.0, 0.0))
+            .collect();
+        let specs: Vec<Spec> = PHOTOS
+            .iter()
+            .zip(&at)
+            .map(|(&name, &at)| Spec {
+                look: Look::Levelled(name),
+                ..spec(at)
+            })
+            .collect();
+        assert_found(&found(&sheet_of(940, 360, 8, &specs)), 940, &at);
+    }
+
+    #[test]
+    fn real_prints_of_about_one_height_that_touch_stay_one() {
+        // The same height, and a seventh shorter: still a rectangle, so one print.
+        for bed in BEDS {
+            for h2 in [264.0, 224.0] {
+                let specs = [
+                    shot(PHOTOS[0], (252.0, 240.0, 360.0, 264.0, 0.0)),
+                    shot(PHOTOS[2], (582.0, 108.0 + h2 / 2.0, 300.0, h2, 0.0)),
+                ];
+                let got = found(&sheet_of(900, 480, bed, &specs));
+                assert_eq!(got.len(), 1, "{h2}: {got:#?}");
+                assert!(got[0].confident);
+            }
+        }
+    }
+
+    #[test]
+    fn real_prints_much_shorter_than_the_next_are_cut_where_the_outline_steps() {
+        for bed in BEDS {
+            for top in [true, false] {
+                let at = [
+                    (252.0, 240.0, 360.0, 264.0, 0.0),
+                    (582.0, if top { 192.0 } else { 288.0 }, 300.0, 168.0, 0.0),
+                ];
+                let specs = [shot(PHOTOS[0], at[0]), shot(PHOTOS[2], at[1])];
+                let got = found(&sheet_of(900, 480, bed, &specs));
+                assert_regions(&got, 900, &at, false);
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_print_turned_against_another_is_found_whole() {
+        for bed in BEDS {
+            for deg in [12.0, 25.0] {
+                let at = [
+                    (252.0, 240.0, 360.0, 264.0, 0.0),
+                    turned_at((432.0, 300.0), 264.0, 264.0, deg),
+                ];
+                let specs = [shot(PHOTOS[0], at[0]), shot(PHOTOS[2], at[1])];
+                let got = found(&sheet_of(900, 540, bed, &specs));
+                assert_found(&got, 900, &at);
+            }
+        }
     }
 }

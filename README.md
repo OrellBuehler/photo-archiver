@@ -126,8 +126,16 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 - *Split scans with several photos* (restore panel, or right-click on a selection) does it in a batch, only for
   scans where it clearly finds two or more whole prints. The rest are left alone, and it can be stopped.
 - *Undo the split* removes the photos and puts the scan back in the inbox, asking first if some were already
-  worked on. The scan file is never touched. Prints that touch with no gap between them cannot be told apart:
-  mark those by hand.
+  worked on. The scan file is never touched.
+- **Prints that touch.** Prints with a gap between them, even a thin one, are told apart for sure, and so are
+  two that meet only at a corner or along a short stretch because one lies turned a little. A print that is
+  clearly shorter than the one next to it, or lies clearly offset from it (a fifth of its height or more),
+  makes a step in the outline; that is offered as dashed frames, so check them before splitting, and the
+  batch leaves such a scan alone. That works for a pair; a longer row of different heights may stay one
+  dashed frame. Prints of about the same height that lie flush stay one frame, whatever the seam between
+  them looks like: nothing inside a rectangle tells two prints from one photo with a horizon, a door or a
+  dark line in it, and cutting a photo in two unasked is worse than leaving two together. Mark those by
+  hand.
 
 ### Organize
 
@@ -373,11 +381,17 @@ The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper 
 first start.
 
 Supported input formats: JPEG, PNG, TIFF, WebP, BMP, GIF and HEIC / HEIF (the format phones write).
-HEIC is read by a decoder built into the app, so there is nothing more to install on any system. It reads
-8-bit photos, which is what iPhones write by default; a 10-bit HEIC is reported as unreadable for that one
-photo, and a damaged file fails alone without stopping a folder scan. Photos in Display P3 are
-converted to sRGB, and rotation, mirroring and cropping stored in the file are applied. HEIC uses the HEVC
-video codec, which is covered by patents; the decoder does not come with a patent licence.
+HEIC is read by decoders built into the app, so there is nothing more to install on any system. 8-bit
+photos, which is what iPhones write by default, go through one decoder. 10-bit photos, which cameras and
+some phones write, go through a second, newer one and are reduced to 8-bit like every other photo here. HDR
+photos (HLG or PQ) are tone mapped to an ordinary picture: the white of a page stays near white and brighter
+light is folded into the rest of the range, so the result is flat compared with an HDR screen; a gain map
+or other HDR data in the file is not used. Only 10-bit photos have been tried; if the second decoder cannot
+read a photo, it is reported as unreadable for that one photo, with the advice to export it as JPEG or as an
+8-bit HEIC, and a damaged file fails alone without stopping a folder scan. Colours are converted to sRGB by
+the colour profile of the file (Display P3 on an iPhone) and, for 10-bit photos, by the colour space the
+file names (Display P3, Rec. 2020). Rotation, mirroring and cropping stored in the file are applied. HEIC
+uses the HEVC video codec, which is covered by patents; the decoders do not come with a patent licence.
 
 ## Keyboard
 
@@ -439,7 +453,9 @@ src-tauri/src/       Rust backend
   icc.rs               colour profiles: scans converted to sRGB, the sRGB profile every copy carries
   exif.rs              writes the date, caption, names, place and face regions into the archive copy, in place
   heic.rs              reads HEIC and HEIF photos (pure Rust)
+  tonemap.rs           10-bit and HDR colour down to 8-bit sRGB
   regions.rs           finds and cuts out the prints on a scan with several
+  touching.rs          tells prints apart that lie against each other, by the steps in their outline
   split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, colours, upscale, face recognition
   faces.rs             finds faces, lines them up for the network, stores them and knows when they are out of date
