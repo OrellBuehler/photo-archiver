@@ -2231,6 +2231,138 @@ mod tests {
     }
 
     #[test]
+    fn a_place_and_named_faces_share_one_file_and_clearing_either_leaves_the_other() {
+        for format in ALL {
+            let dir = scratch("exif_place_and_regions");
+            let path = filed(&dir, format);
+            let bare = pixel_bytes(&path);
+            let chalet = Place {
+                city: Some("Interlaken".into()),
+                state: Some("Bern".into()),
+                country: Some("Schweiz".into()),
+                ..at("Chalet Meier", 46.6863, 7.8632)
+            };
+            let in_the_file = |what: &str| {
+                near(gps(&path), (46.6863, 7.8632), what);
+                assert!(ifd0_tags(&path).contains(&GPS_INFO), "{what}");
+                let xmp = xmp_of(&path);
+                assert_eq!(xmp.len(), 1, "{what}");
+                for expected in [
+                    "<Iptc4xmpCore:Location>Chalet Meier</Iptc4xmpCore:Location>",
+                    "<photoshop:City>Interlaken</photoshop:City>",
+                    "<photoshop:Country>Schweiz</photoshop:Country>",
+                ] {
+                    assert!(xmp[0].contains(expected), "{what}: {expected}");
+                }
+            };
+
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&chalet),
+                Some(&regions()),
+            );
+            let what = format!("{format:?}");
+            in_the_file(&what);
+            let got = read_face_regions(&path).unwrap();
+            assert!(close(&got, &regions()), "{what}: {got:?}");
+            let packet = &xmp_of(&path)[0];
+            assert!(packet.contains("<rdf:li>Rosa Bühler</rdf:li>"), "{what}");
+            assert!(packet.contains(">Haus</rdf:li>"), "{what}");
+            assert_eq!(pixel_bytes(&path), bare, "{what} pixels");
+            // What exiftool, which photo libraries follow, makes of the same file.
+            if let Some(info) = exiftool_regions(&path) {
+                assert_eq!(info["RegionList"].as_array().unwrap().len(), 2, "{what}");
+            }
+            let seen = std::process::Command::new("exiftool")
+                .args(["-json", "-n", "-GPSLatitude", "-GPSLongitude", "-City"])
+                .arg(&path)
+                .output()
+                .ok()
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+            if let Some(seen) = seen {
+                let number = |k: &str| seen[0][k].as_f64().unwrap();
+                assert!((number("GPSLatitude") - 46.6863).abs() < 1e-5, "{what}");
+                assert!((number("GPSLongitude") - 7.8632).abs() < 1e-5, "{what}");
+                assert_eq!(seen[0]["City"], "Interlaken", "{what}");
+            }
+
+            // The faces go (a crop moved them): the place and its GPS stay.
+            write_provenance(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&chalet),
+            );
+            assert_eq!(read_face_regions(&path), None, "{what} without faces");
+            in_the_file(&format!("{what} without faces"));
+
+            // Both again, then the place goes: the faces stay and no trace of the place does.
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&chalet),
+                Some(&regions()),
+            );
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                None,
+                Some(&regions()),
+            );
+            let got = read_face_regions(&path).unwrap();
+            assert!(close(&got, &regions()), "{what} without place: {got:?}");
+            assert_eq!(gps(&path), None, "{what} without place");
+            assert!(!ifd0_tags(&path).contains(&GPS_INFO), "{what}");
+            let packet = &xmp_of(&path)[0];
+            for gone in ["Iptc4xmpCore", "photoshop", "Interlaken"] {
+                assert!(!packet.contains(gone), "{what}: {gone}");
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(6).any(|w| w == b"WGS-84"),
+                "{what}: GPS datum left"
+            );
+
+            // A place without a position is only in the XMP, next to the faces.
+            let oma = Place {
+                name: "Bei Oma".into(),
+                ..Default::default()
+            };
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&oma),
+                Some(&regions()),
+            );
+            assert_eq!(gps(&path), None, "{what} name only");
+            assert!(close(&read_face_regions(&path).unwrap(), &regions()));
+            assert!(xmp_of(&path)[0].contains("<Iptc4xmpCore:Location>Bei Oma<"));
+
+            // Neither: no packet and no GPS, and the pixels never moved.
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[], None);
+            assert!(xmp_of(&path).is_empty(), "{what}");
+            assert_eq!(gps(&path), None, "{what}");
+            assert_eq!(pixel_bytes(&path), bare, "{what} pixels at the end");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn regions_do_not_go_into_xmp_somebody_else_wrote() {
         let dir = scratch("exif_regions_foreign");
         let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";

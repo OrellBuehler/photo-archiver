@@ -2709,6 +2709,181 @@ mod tests {
     }
 
     #[test]
+    fn a_place_and_named_faces_are_in_one_file_and_each_survives_the_other_changing() {
+        use crate::exif::read_face_regions;
+        use crate::places::Place;
+        for format in [ArchiveFormat::Jpeg, ArchiveFormat::Tiff, ArchiveFormat::Png] {
+            let ext = format.ext();
+            let root: PathBuf =
+                std::env::temp_dir().join(format!("pa_placefaces_{ext}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            tauri::async_runtime::block_on(async {
+                use crate::negative::testing::*;
+                let positive = photo("after-1.webp");
+                let negative = scan(&positive, &C41, Around::Holder, true);
+                let state = setup_with(&root, 1, &negative.img).await;
+                set_format(&state, format);
+                let out = state.output_dir();
+                let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+                let june = PhotoDate::new(Some(1978), Some(6), Precision::Exact);
+                db::update_image_meta(&state.db, 1, june, None, None)
+                    .await
+                    .unwrap();
+                restore(&state, &["organize"], false).await;
+                let rel = get().await.organized_path.unwrap();
+                let file = out.join(&rel);
+                let size = pixels(&state, &rel).dimensions();
+                let faces_in = || read_face_regions(&file).map(|r| r.faces.len());
+                let here = |lat: f64, lon: f64| near_gps(&file, lat, lon);
+
+                let face = |x: f32, e: [f32; 4]| crate::faces::NewFace {
+                    x,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    score: 0.9,
+                    usable: true,
+                    embedding: e.to_vec(),
+                    crop: None,
+                };
+                let token = crate::faces::token_of(&state.db, 1).await.unwrap();
+                crate::faces::store(
+                    &state.db,
+                    1,
+                    &token,
+                    size,
+                    &[
+                        face(0.1, [1.0, 0.0, 0.0, 0.0]),
+                        face(0.6, [0.0, 1.0, 0.0, 0.0]),
+                    ],
+                )
+                .await
+                .unwrap();
+                let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM faces ORDER BY x")
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+                crate::people::set(&state.db, 1, &["Anna".to_string(), "Hans".to_string()])
+                    .await
+                    .unwrap();
+                for (id, who) in ids.iter().zip(["anna", "hans"]) {
+                    crate::faces::link(&state.db, 1, *id, who).await.unwrap();
+                }
+
+                // The place goes in next to the faces, in the same file.
+                let bern = Place {
+                    city: Some("Bern".into()),
+                    country: Some("Switzerland".into()),
+                    lat: Some(46.948),
+                    lon: Some(7.4474),
+                    ..place_named("Bern")
+                };
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(46.948, 7.4474);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern"));
+                assert_eq!(keywords(&file).as_deref(), Some("Anna;Hans"));
+
+                // No place any more: the faces stay, nothing of the place does.
+                crate::commands::put_at(&state, &[1], None).await.unwrap();
+                assert_eq!(faces_in(), Some(2));
+                assert_eq!((gps_of(&file), location_of(&file)), (None, None));
+                crate::commands::put_at(&state, &[1], Some(&bern))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(46.948, 7.4474);
+
+                // A crop moves the faces away from their boxes; the place stays.
+                let hand = CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                };
+                crate::commands::crop_one(&state, 1, 0.0, hand)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), None);
+                here(46.948, 7.4474);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern"));
+                // Moving the place on the cropped photo does not bring the boxes back.
+                let moved = Place {
+                    lat: Some(47.0),
+                    lon: Some(8.0),
+                    ..bern.clone()
+                };
+                crate::commands::put_at(&state, &[1], Some(&moved))
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), None);
+                here(47.0, 8.0);
+                // Undone, both are there.
+                crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(47.0, 8.0);
+
+                // Turning a film negative into a positive counts as moving the faces:
+                // they are looked for again, and the place is not affected.
+                restore(&state, &["organize", INVERT_NEGATIVE], false).await;
+                assert_eq!(faces_in(), None);
+                assert!(crate::faces::regions_of(&state.db, 1)
+                    .await
+                    .unwrap()
+                    .is_none());
+                here(47.0, 8.0);
+                assert_eq!(keywords(&file).as_deref(), Some("Anna;Hans"));
+                crate::commands::go_to_snapshot(&state, 1, |_| 0)
+                    .await
+                    .unwrap();
+                assert_eq!(faces_in(), Some(2));
+                here(47.0, 8.0);
+
+                // A new date moves the file and a renamed place is spelt anew in it,
+                // faces and all.
+                db::update_image_meta(
+                    &state.db,
+                    1,
+                    PhotoDate::new(Some(1980), None, Precision::Circa),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let moved_rel = refile(&state, &get().await, false).await.unwrap().unwrap();
+                assert!(moved_rel.contains("1980"));
+                let file = out.join(&moved_rel);
+                let r = crate::places::rename(&state.db, "bern", "Bern, Schweiz", false)
+                    .await
+                    .unwrap();
+                assert!(!r.collides);
+                refile(&state, &get().await, true).await.unwrap();
+                assert_eq!(location_of(&file).as_deref(), Some("Bern, Schweiz"));
+                assert_eq!(read_face_regions(&file).map(|r| r.faces.len()), Some(2));
+
+                // Forgetting the faces takes the regions out and leaves the place.
+                let all = crate::faces::named_photos(&state.db).await.unwrap();
+                crate::faces::forget_all(&state.db).await.unwrap();
+                crate::commands::retag_ids(&state, &all).await.unwrap();
+                assert_eq!(read_face_regions(&file), None);
+                near_gps(&file, 47.0, 8.0);
+                assert_eq!(location_of(&file).as_deref(), Some("Bern, Schweiz"));
+                state.db.close().await;
+            });
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn near_gps(path: &Path, lat: f64, lon: f64) {
+        let (a, b) = gps_of(path).expect("a position");
+        assert!((a - lat).abs() < 1e-6 && (b - lon).abs() < 1e-6, "{a}, {b}");
+    }
+
+    #[test]
     fn naming_a_group_puts_the_person_on_every_photo_and_into_its_file() {
         let root: PathBuf = std::env::temp_dir().join(format!("pa_naming_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

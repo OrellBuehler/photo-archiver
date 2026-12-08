@@ -175,7 +175,8 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   kept but never used to suggest a name. **Cropping, turning, undoing or starting a photo over moves its faces**:
   the photo then counts as *edited since*, its boxes are never drawn or written anywhere, and the next *Find faces*
   looks again and hands what was learnt about a face (a name linked to it) on to the same face. A step that moves
-  nothing, such as *Restore colour*, does not matter. **Everything stays on this computer**: faces and their numbers
+  nothing, such as *Restore colour*, does not matter; *Invert negative* does, as faces found on a negative are
+  not those of the positive. **Everything stays on this computer**: faces and their numbers
   live in the library's database next to the photos' records and are never sent anywhere. A small picture of each
   face is kept there as well, to show the groups. Neither the numbers nor the pictures are ever written into a
   photo; what is written, once a face has a name, is its box and the name (*Where the faces go*, below).
@@ -296,8 +297,13 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   off, a new date, another archive format and a step that moves nothing (*Restore colour*) write them again.
   **Cropping, turning or any step that moves the picture takes them out**, because the boxes would be in the wrong
   place; *Find faces* then writes them again, on the new picture, for the faces that keep their name, and undoing
-  back to the picture the faces were found on brings them back. They are only written into XMP this app wrote
-  itself: a file with XMP from another program is left as it is. *Forget all faces* takes them out of the files.
+  back to the picture the faces were found on brings them back. *Invert negative* counts as such a step although
+  it moves nothing: a face looked for on the film is not the face on the positive, so look for the faces after
+  inverting. They are only written into XMP this app wrote itself: a file with XMP from another program is left as
+  it is. *Forget all faces* takes them out of the files.
+- **A place and named faces on one photo** go into the same file together: the place's EXIF GPS and its location
+  properties, and the face regions in the same XMP packet as the names. Changing or clearing the place leaves the
+  regions where they are, and the regions going out (a crop, *Forget all faces*) leaves the place and its GPS.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next

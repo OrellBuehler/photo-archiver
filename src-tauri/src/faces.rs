@@ -42,7 +42,9 @@ const SAME_FACE: f32 = 0.75;
 
 /// Edits that leave every pixel where it was: a photo that only had these done
 /// since its faces were found still has them where they were. Any other step is
-/// taken to move the picture, so a new kind of step is safe by default.
+/// taken to move the picture, so a new kind of step is safe by default. Turning a
+/// film negative into a positive is not one of them: it leaves every pixel where
+/// it was, but a face found on the negative is not the face of the positive.
 const IN_PLACE: &[&str] = &[
     "restore_color",
     "remove_dust",
@@ -1017,7 +1019,14 @@ mod tests {
         );
         assert_ne!(token(&[base.clone(), crop, colour, turn]), cropped);
         // A step that nobody listed counts as moving the picture.
-        assert_ne!(token(&[base, (5, "flatten".into(), 1)]), filed);
+        assert_ne!(token(&[base.clone(), (5, "flatten".into(), 1)]), filed);
+        let inverted = (6, crate::pipeline::INVERT_NEGATIVE.to_string(), 1);
+        assert_ne!(
+            token(&[base, inverted]),
+            filed,
+            "the faces found on a negative are not looked up on the positive"
+        );
+        assert!(!keeps_faces(crate::pipeline::INVERT_NEGATIVE));
         assert_eq!(token(&[]), "1:");
     }
 
