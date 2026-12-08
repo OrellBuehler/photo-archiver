@@ -277,7 +277,7 @@ pub(crate) mod testing {
         })
     }
 
-    pub(crate) fn temp(name: &str) -> std::path::PathBuf {
+    pub(crate) fn temp(name: &str) -> crate::faces::Scratch {
         crate::icc::testing::temp_dir(name)
     }
 }

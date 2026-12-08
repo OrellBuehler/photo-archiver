@@ -511,6 +511,29 @@ pub(crate) mod testing {
             .ok()
     }
 
+    /// The segments a JPEG has before its image data, by what they hold: `jfif`,
+    /// `exif`, `xmp`, `icc` (one entry per segment, so a profile in two segments
+    /// is two) or `other`.
+    pub(crate) fn jpeg_segments(path: &Path) -> Vec<&'static str> {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xd8]), "not a JPEG");
+        let mut kinds = Vec::new();
+        let mut at = 2;
+        while at + 4 <= bytes.len() && bytes[at] == 0xff && bytes[at + 1] != 0xda {
+            let end = at + 2 + u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            let data = &bytes[at + 4..end];
+            kinds.push(match bytes[at + 1] {
+                0xe0 => "jfif",
+                0xe1 if data.starts_with(b"Exif\0\0") => "exif",
+                0xe1 if data.starts_with(b"http://ns.adobe.com/xap/1.0/\0") => "xmp",
+                0xe2 if data.starts_with(b"ICC_PROFILE\0") => "icc",
+                _ => "other",
+            });
+            at = end;
+        }
+        kinds
+    }
+
     /// The PNG with chunks added right after its header.
     pub(crate) fn add_png_chunks(path: &Path, chunks: &[(&[u8; 4], Vec<u8>)]) {
         let png = std::fs::read(path).unwrap();
@@ -526,11 +549,8 @@ pub(crate) mod testing {
         std::fs::write(path, out).unwrap();
     }
 
-    pub(crate) fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pa_icc_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    pub(crate) fn temp_dir(name: &str) -> crate::faces::Scratch {
+        crate::faces::Scratch::new(&format!("icc_{name}"))
     }
 }
 
@@ -568,7 +588,6 @@ mod tests {
                 assert!(tile_error(&shown, &truth) <= slack, "{name} in {file}");
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Red of sRGB is `0.7149` of the red of Adobe RGB, which has the same red
@@ -582,7 +601,6 @@ mod tests {
         let read = open_rgb(&path).unwrap();
         let p = read.get_pixel(60, 60);
         assert!(p[0] >= 253 && p[1] <= 2 && p[2] <= 2, "{p:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn srgb_encode(light: f64) -> f64 {
@@ -618,7 +636,6 @@ mod tests {
             // Not what a reader that ignores the profile makes of it.
             assert!(read.get_pixel(40, 30)[0] > plain(&path).get_pixel(40, 30)[0] + 10);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An sRGB profile is told by what it does, so another vendor's, with a table
@@ -665,7 +682,6 @@ mod tests {
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A profile that cannot be used does not fail the photo: it is taken as sRGB.
@@ -697,7 +713,6 @@ mod tests {
         let grey = GrayImage::from_fn(120, 120, |x, _| Luma([x as u8]));
         let path = write_grey(&dir, "grey.png", &grey, Some(&adobe));
         assert!(open_rgb(&path).unwrap() == plain(&path));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a PNG with no profile says in its `gAMA`, `cHRM` and `sRGB` chunks.
@@ -756,7 +771,6 @@ mod tests {
         let icc = ColorProfile::new_adobe_rgb().encode().unwrap();
         let read = load("h.png", &adobe, &[gama(100000)], Some(&icc));
         assert!(tile_error(&read, &truth) <= 4);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Pixels with an alpha channel, and 16 bits to the sample, are converted too.
@@ -844,7 +858,6 @@ mod tests {
                 assert!(open_rgb(&path).unwrap() == pixels, "{format:?} pixels");
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A JPEG holds a profile of more than 64 KiB in several segments; a scanner's
@@ -859,7 +872,6 @@ mod tests {
         let path = write_tagged(&dir, "big.jpg", &in_profile(&truth, &adobe), Some(&icc));
         assert_eq!(profile_in(&path), Some(icc));
         assert!(tile_error(&open_rgb(&path).unwrap(), &truth) <= 4);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whatever carries a picture to the screen or cuts it out of a scan has the
@@ -870,7 +882,6 @@ mod tests {
         let path = dir.join("m.jpg");
         std::fs::write(&path, crate::imaging::encode_jpeg(&tiles()).unwrap()).unwrap();
         assert_eq!(profile_in(&path).as_deref(), Some(srgb()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

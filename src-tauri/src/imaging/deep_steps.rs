@@ -35,7 +35,8 @@ fn through16(
     img: &Rgb16Image,
     step: impl FnOnce(&Path) -> Result<()>,
 ) -> Rgb16Image {
-    let path = temp(&format!("steps_{name}")).join(format!("photo.{ext}"));
+    let dir = temp(&format!("steps_{name}"));
+    let path = dir.join(format!("photo.{ext}"));
     save_photo(&Photo::Sixteen(img.clone()), &path).unwrap();
     step(&path).unwrap();
     assert_eq!(bits_per_channel(&path).unwrap(), 16, "{name}: {ext}");
@@ -113,7 +114,8 @@ fn the_photo_is_shown_turned_without_losing_depth() {
     use little_exif::exif_tag::ExifTag;
     use little_exif::metadata::Metadata;
     let img = deepen(&scene(61, 43));
-    let path = temp("steps_shown").join("photo.tif");
+    let dir = temp("steps_shown");
+    let path = dir.join("photo.tif");
     save_photo(&Photo::Sixteen(img.clone()), &path).unwrap();
     let mut md = Metadata::new_from_path(&path).unwrap();
     md.set_tag(ExifTag::Orientation(vec![6]));
@@ -225,7 +227,8 @@ fn dust_is_taken_out_of_a_16_bit_photo() {
 #[test]
 fn a_photo_is_reduced_when_the_file_is_a_jpeg() {
     let img = deepen(&faded());
-    let path = temp("steps_jpeg").join("photo.jpg");
+    let dir = temp("steps_jpeg");
+    let path = dir.join("photo.jpg");
     save_photo(&Photo::Sixteen(img.clone()), &path).unwrap();
     assert_eq!(bits_per_channel(&path).unwrap(), 8);
     assert!(matches!(open_photo(&path).unwrap(), Photo::Eight(_)));
@@ -460,7 +463,8 @@ fn inverting_a_16_bit_negative_of_a_photograph_is_the_8_bit_inversion_in_finer_l
 #[test]
 fn a_scan_with_no_film_picture_is_refused_at_16_bits_too() {
     let grey = Rgb16Image::from_pixel(80, 60, Rgb([30_000; 3]));
-    let path = temp("steps_nofilm").join("photo.tif");
+    let dir = temp("steps_nofilm");
+    let path = dir.join("photo.tif");
     save_photo(&Photo::Sixteen(grey.clone()), &path).unwrap();
     assert!(crate::negative::invert(&path).is_err());
     assert!(

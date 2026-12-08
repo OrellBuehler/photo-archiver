@@ -332,9 +332,7 @@ mod tests {
     #[test]
     fn the_back_of_a_16_bit_print_keeps_its_bits_where_the_format_does() {
         use crate::imaging::{bits_per_channel, open_photo, save_photo, Photo, Rgb16Image};
-        let dir = std::env::temp_dir().join(format!("pa_org_back16_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::faces::Scratch::new("org_back16");
         let img = Rgb16Image::from_fn(40, 30, |x, y| {
             image::Rgb([
                 x as u16 * 1500 + 7,
@@ -609,6 +607,5 @@ mod tests {
             let turned = image::imageops::rotate270(&open_rgb(&back).unwrap());
             assert!(tile_error(&turned, &truth) <= 6, "{name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

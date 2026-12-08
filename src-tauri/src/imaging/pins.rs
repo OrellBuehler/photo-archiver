@@ -97,24 +97,17 @@ pub(super) fn scene(w: u32, h: u32) -> RgbImage {
     })
 }
 
-pub(super) fn temp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("pa_pins");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
-}
-
 /// Run `step` on `img` filed as `<name>.png` and read the result back.
 pub(super) fn through(
     name: &str,
     img: &RgbImage,
     step: impl FnOnce(&Path) -> Result<()>,
 ) -> RgbImage {
-    let path = temp(&format!("{name}.png"));
+    let dir = crate::faces::Scratch::new(&format!("pins_{name}"));
+    let path = dir.join("photo.png");
     save_rgb(img, &path).unwrap();
     step(&path).unwrap();
-    let out = open_rgb(&path).unwrap();
-    let _ = std::fs::remove_file(&path);
-    out
+    open_rgb(&path).unwrap()
 }
 
 /// A print on white paper with a margin, and specks of dust on it.
@@ -184,14 +177,14 @@ fn rotating_and_orienting_move_pixels_and_change_none() {
         );
     }
     for turn in 1..=3 {
-        let path = temp("turned.png");
+        let dir = crate::faces::Scratch::new("pins_turned");
+        let path = dir.join("photo.png");
         save_rgb(&img, &path).unwrap();
         pinned(
             &format!("turned {turn}"),
             Kind::Exact,
             &open_turned(&path, turn).unwrap(),
         );
-        let _ = std::fs::remove_file(&path);
     }
 }
 
