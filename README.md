@@ -112,12 +112,14 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 - *Undo the split* removes the photos and puts the scan back in the inbox, asking first if some were already
   worked on. The scan file is never touched.
 - **Prints that touch.** Prints with a gap between them, even a thin one, are told apart for sure, and so are
-  two that meet only at a corner because one lies turned a little. With no gap at all, they are still found
-  separately when something shows where one ends: a darker edge or shadow line down the seam, white borders
-  side by side, or one print smaller or lying offset so that the outline steps. Those are offered as dashed
-  frames, so check them before splitting, and the batch leaves such a scan alone. Prints that lie flush with
-  nothing between them cannot be told from one photo with an edge in it (a horizon, a door), so they stay one
-  frame: mark those by hand.
+  two that meet only at a corner or along a short stretch because one lies turned a little. A print that is
+  clearly shorter than the one next to it, or lies clearly offset from it (a fifth of its height or more),
+  makes a step in the outline; that is offered as dashed frames, so check them before splitting, and the
+  batch leaves such a scan alone. That works for a pair; a longer row of different heights may stay one
+  dashed frame. Prints of about the same height that lie flush stay one frame, whatever the seam between
+  them looks like: nothing inside a rectangle tells two prints from one photo with a horizon, a door or a
+  dark line in it, and cutting a photo in two unasked is worse than leaving two together. Mark those by
+  hand.
 
 ### Organize
 
@@ -307,7 +309,7 @@ src-tauri/src/       Rust backend
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   tonemap.rs           10-bit and HDR colour down to 8-bit sRGB
   regions.rs           finds and cuts out the prints on a scan with several
-  touching.rs          tells prints apart that lie against each other: outline steps, dark seams, borders
+  touching.rs          tells prints apart that lie against each other, by the steps in their outline
   split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness

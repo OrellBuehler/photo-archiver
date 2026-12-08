@@ -943,10 +943,10 @@ mod tests {
                     ..spec(at)
                 })
                 .collect();
-            // Two prints against each other, each with the dark edge of its paper.
+            // Two prints against each other, the second a third shorter.
             let pair = [
                 (400.0, 300.0, 400.0, 300.0, 0.0),
-                (800.0, 300.0, 400.0, 300.0, 0.0),
+                (800.0, 250.0, 400.0, 200.0, 0.0),
             ]
             .map(|at| Spec {
                 rim: 2.0,
