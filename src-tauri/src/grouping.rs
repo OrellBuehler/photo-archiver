@@ -692,11 +692,8 @@ mod tests {
         assert_eq!(group(&one), [[0]]);
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("pa_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> crate::faces::Scratch {
+        crate::faces::Scratch::new(name)
     }
 
     /// A filed photo whose faces were looked at: one face for each embedding.
