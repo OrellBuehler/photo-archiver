@@ -27,6 +27,8 @@ const XP_SUBJECT: u16 = 0x9c9f;
 const XMP_TIFF_TAG: u16 = 0x02bc;
 const XMP_JPEG_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const XMP_PNG_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+/// What an XMP packet may be for the JPEG segment that holds it to fit.
+const XMP_MAX: usize = 0xffff - XMP_JPEG_HEADER.len() - 2;
 /// Tells the XMP packets this app wrote from those another program did: only
 /// its own are ever replaced or removed.
 const XMP_OWNER: &str = "x:xmptk=\"Photo Archiver\"";
@@ -61,6 +63,72 @@ fn xmp_list(property: &str, kind: &str, items: impl IntoIterator<Item = String>)
     format!("<{property}><rdf:{kind}>{items}</rdf:{kind}></{property}>\n")
 }
 
+/// Where the faces of a photo are, as the photo is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceRegions {
+    /// The size in pixels of the picture the boxes are fractions of, as it is
+    /// shown (turned the way its EXIF says).
+    pub width: u32,
+    pub height: u32,
+    pub faces: Vec<FaceRegion>,
+}
+
+/// A named face: its box as fractions of the picture, from the top left corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceRegion {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+const MWG_NAMESPACES: &str = " xmlns:mwg-rs=\"http://www.metadataworkinggroup.com/schemas/regions/\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\"";
+
+fn escape_attribute(text: &str) -> String {
+    escape_xml(text)
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The faces as the Metadata Working Group writes them (`mwg-rs:Regions`, read by
+/// digiKam, Immich, Lightroom and exiftool): the centre and size of each box as
+/// fractions of the picture, the name, and the size of the picture they apply to.
+fn mwg_regions(regions: &FaceRegions) -> String {
+    let faces: String = regions
+        .faces
+        .iter()
+        .map(|f| {
+            format!(
+                "<rdf:li><rdf:Description mwg-rs:Name=\"{}\" mwg-rs:Type=\"Face\">\
+                 <mwg-rs:Area stArea:x=\"{:.5}\" stArea:y=\"{:.5}\" stArea:w=\"{:.5}\" stArea:h=\"{:.5}\" stArea:unit=\"normalized\"/>\
+                 </rdf:Description></rdf:li>",
+                escape_attribute(&f.name),
+                f.x + f.w / 2.0,
+                f.y + f.h / 2.0,
+                f.w,
+                f.h
+            )
+        })
+        .collect();
+    format!(
+        "<mwg-rs:Regions rdf:parseType=\"Resource\">\
+         <mwg-rs:AppliedToDimensions stDim:w=\"{}\" stDim:h=\"{}\" stDim:unit=\"pixel\"/>\
+         <mwg-rs:RegionList><rdf:Bag>{faces}</rdf:Bag></mwg-rs:RegionList>\
+         </mwg-rs:Regions>\n",
+        regions.width, regions.height
+    )
+}
+
+/// The size a file's picture is shown at, turned the way its EXIF says.
+fn shown_size(path: &Path) -> Option<(u32, u32)> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    Some(match read_orientation(path) {
+        Some(5..=8) => (h, w),
+        _ => (w, h),
+    })
+}
+
 /// An XMP packet with the caption as `dc:description`, the property photo
 /// libraries read as a photo's description, and the people as
 ///  - `dc:subject`, the keywords almost every program reads (Windows and Apple
@@ -68,8 +136,10 @@ fn xmp_list(property: &str, kind: &str, items: impl IntoIterator<Item = String>)
 ///  - `Iptc4xmpExt:PersonInImage`, the property made for the people in a photo,
 ///  - `digiKam:TagsList`, the tags Immich imports (it does not read `dc:subject`).
 ///
+/// With `regions`, where the named faces are (see `mwg_regions`).
+///
 /// A tag list is a path, so a `/` in a name must not be one there.
-fn xmp_packet(caption: Option<&str>, people: &[String]) -> Vec<u8> {
+fn xmp_packet(caption: Option<&str>, people: &[String], regions: Option<&FaceRegions>) -> Vec<u8> {
     let mut namespaces = String::from(" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
     let mut props = String::new();
     if let Some(caption) = caption {
@@ -89,6 +159,10 @@ fn xmp_packet(caption: Option<&str>, people: &[String]) -> Vec<u8> {
             "Seq",
             names().map(|n| n.replace('/', "\u{2215}")),
         ));
+    }
+    if let Some(regions) = regions {
+        namespaces.push_str(MWG_NAMESPACES);
+        props.push_str(&mwg_regions(regions));
     }
     format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
@@ -341,6 +415,22 @@ pub fn write_provenance(
     caption: Option<&str>,
     people: &[String],
 ) {
+    write_provenance_with(path, source, date, caption, people, None);
+}
+
+/// `write_provenance`, with the named faces of the photo written as MWG face
+/// regions in the XMP packet. They are only written when the picture in the file
+/// is the size they apply to; a file that changed under them gets none. Regions
+/// that were in the file are always replaced, so a call without them takes them
+/// out: that is what a photo that was turned or cropped needs.
+pub fn write_provenance_with(
+    path: &Path,
+    source: &str,
+    date: PhotoDate,
+    caption: Option<&str>,
+    people: &[String],
+    regions: Option<&FaceRegions>,
+) {
     use little_exif::exif_tag::ExifTag;
     use little_exif::ifd::ExifTagGroup;
     use little_exif::metadata::Metadata;
@@ -365,7 +455,14 @@ pub fn write_provenance(
                 .starts_with(b"Photo Archiver")
         });
     md.set_tag(ExifTag::UnknownSTRING(note.clone(), DOCUMENT_NAME, group));
-    let xmp = (caption.is_some() || !people.is_empty()).then(|| xmp_packet(caption, people));
+    let regions =
+        regions.filter(|r| !r.faces.is_empty() && shown_size(path) == Some((r.width, r.height)));
+    let mut xmp = (caption.is_some() || !people.is_empty() || regions.is_some())
+        .then(|| xmp_packet(caption, people, regions));
+    // A packet that does not fit its segment is left without the regions.
+    if xmp.as_ref().is_some_and(|p| p.len() > XMP_MAX) && regions.is_some() {
+        xmp = Some(xmp_packet(caption, people, None));
+    }
     if people.is_empty() {
         if ours {
             md.remove_tag(unknown_bytes(XP_KEYWORDS));
@@ -522,6 +619,56 @@ pub fn read_caption(path: &Path) -> Option<String> {
         ::exif::Value::Ascii(v) => real_description(v.first()?),
         _ => None,
     }
+}
+
+/// The face regions in the XMP of a file, read without the code that writes them.
+#[cfg(test)]
+pub(crate) fn read_face_regions(path: &Path) -> Option<FaceRegions> {
+    let bytes = std::fs::read(path).unwrap();
+    let find = |from: usize, needle: &str| {
+        bytes[from..]
+            .windows(needle.len())
+            .position(|w| w == needle.as_bytes())
+            .map(|p| p + from)
+    };
+    let attribute = |text: &str, name: &str| {
+        let at = text.find(&format!("{name}=\""))? + name.len() + 2;
+        let value = &text[at..at + text[at..].find('"')?];
+        Some(
+            value
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        )
+    };
+    let start = find(0, "<mwg-rs:Regions")?;
+    let end = find(start, "</mwg-rs:Regions>")?;
+    let text = String::from_utf8(bytes[start..end].to_vec()).unwrap();
+    let number = |t: &str, name: &str| attribute(t, name).unwrap().parse::<f32>().unwrap();
+    let faces = text
+        .split("<rdf:li>")
+        .skip(1)
+        .map(|li| {
+            let (w, h) = (number(li, "stArea:w"), number(li, "stArea:h"));
+            assert_eq!(attribute(li, "mwg-rs:Type").as_deref(), Some("Face"));
+            assert_eq!(attribute(li, "stArea:unit").as_deref(), Some("normalized"));
+            FaceRegion {
+                name: attribute(li, "mwg-rs:Name").unwrap(),
+                x: number(li, "stArea:x") - w / 2.0,
+                y: number(li, "stArea:y") - h / 2.0,
+                w,
+                h,
+            }
+        })
+        .collect();
+    assert_eq!(attribute(&text, "stDim:unit").as_deref(), Some("pixel"));
+    Some(FaceRegions {
+        width: attribute(&text, "stDim:w")?.parse().unwrap(),
+        height: attribute(&text, "stDim:h")?.parse().unwrap(),
+        faces,
+    })
 }
 
 #[cfg(test)]
@@ -1174,6 +1321,7 @@ mod tests {
         let packet = String::from_utf8(xmp_packet(
             Some("a & b < c > \"d\" 'e'\u{0}\u{7}\u{ffff}\tf"),
             &[],
+            None,
         ))
         .unwrap();
         assert!(
@@ -1245,6 +1393,244 @@ mod tests {
         let tif = dir.join("scan.tif");
         crate::imaging::save_rgb(&photo(), &tif).unwrap();
         assert_eq!(read_caption(&tif), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    fn regions() -> FaceRegions {
+        FaceRegions {
+            width: 70,
+            height: 50,
+            faces: vec![
+                FaceRegion {
+                    name: "Rosa Bühler".to_string(),
+                    x: 0.125,
+                    y: 0.25,
+                    w: 0.25,
+                    h: 0.5,
+                },
+                FaceRegion {
+                    name: "O\"Neil <&> 'x'".to_string(),
+                    x: 0.625,
+                    y: 0.125,
+                    w: 0.125,
+                    h: 0.25,
+                },
+            ],
+        }
+    }
+
+    fn close(a: &FaceRegions, b: &FaceRegions) -> bool {
+        let near = |p: f32, q: f32| (p - q).abs() < 1e-4;
+        (a.width, a.height) == (b.width, b.height)
+            && a.faces.len() == b.faces.len()
+            && a.faces.iter().zip(&b.faces).all(|(f, g)| {
+                f.name == g.name
+                    && near(f.x, g.x)
+                    && near(f.y, g.y)
+                    && near(f.w, g.w)
+                    && near(f.h, g.h)
+            })
+    }
+
+    fn who() -> Vec<String> {
+        names(&["Rosa Bühler", "O\"Neil <&> 'x'"])
+    }
+
+    #[test]
+    fn named_faces_are_written_as_mwg_regions_in_every_format_and_the_pixels_stay() {
+        for format in ALL {
+            let dir = scratch("exif_regions");
+            let path = filed(&dir, format);
+            let bare = pixel_bytes(&path);
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&regions()),
+            );
+            assert_eq!(pixel_bytes(&path), bare, "{format:?}");
+            assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
+            let got = read_face_regions(&path).unwrap();
+            assert!(close(&got, &regions()), "{format:?}: {got:?}");
+            // The people and the caption are where they were.
+            let packet = &xmp_of(&path)[0];
+            assert!(packet.contains("<rdf:li>Rosa Bühler</rdf:li>"), "{packet}");
+            assert!(packet.contains(">Haus</rdf:li>"), "{packet}");
+            // The same photo with the regions only changed: written again in place.
+            let mut moved = regions();
+            moved.faces.truncate(1);
+            moved.faces[0].x = 0.5;
+            write_provenance_with(
+                &path,
+                "1978/a.jpg",
+                circa(),
+                Some("Haus"),
+                &who(),
+                Some(&moved),
+            );
+            assert_eq!(pixel_bytes(&path), bare, "{format:?}");
+            assert!(
+                close(&read_face_regions(&path).unwrap(), &moved),
+                "{format:?}"
+            );
+            assert_eq!(xmp_of(&path).len(), 1, "{format:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// What exiftool, which reads MWG regions the way photo libraries do, makes of a
+    /// file. Nothing when it is not installed.
+    fn exiftool_regions(path: &Path) -> Option<serde_json::Value> {
+        let out = std::process::Command::new("exiftool")
+            .args(["-json", "-struct", "-RegionInfo"])
+            .arg(path)
+            .output()
+            .ok()?;
+        let mut json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some(json[0]["RegionInfo"].take())
+    }
+
+    #[test]
+    fn exiftool_reads_the_regions_the_way_photo_libraries_do() {
+        let mut checked = 0;
+        for format in ALL {
+            let dir = scratch("exif_regions_exiftool");
+            let path = filed(&dir, format);
+            write_provenance_with(&path, "1978/a.jpg", circa(), None, &who(), Some(&regions()));
+            if let Some(info) = exiftool_regions(&path) {
+                checked += 1;
+                let number = |v: &serde_json::Value| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|t| t.parse().ok()))
+                        .unwrap()
+                };
+                assert_eq!(
+                    number(&info["AppliedToDimensions"]["W"]),
+                    70.0,
+                    "{format:?}"
+                );
+                assert_eq!(
+                    number(&info["AppliedToDimensions"]["H"]),
+                    50.0,
+                    "{format:?}"
+                );
+                assert_eq!(info["AppliedToDimensions"]["Unit"], "pixel", "{format:?}");
+                let list = info["RegionList"].as_array().unwrap();
+                assert_eq!(list.len(), 2, "{format:?}");
+                let [rosa, neil] = [&list[0], &list[1]];
+                assert_eq!(rosa["Name"], "Rosa Bühler");
+                assert_eq!(neil["Name"], "O\"Neil <&> 'x'");
+                assert_eq!(rosa["Type"], "Face");
+                let area = |r: &serde_json::Value, k: &str| number(&r["Area"][k]);
+                // The middle of the box and its size, from the top left corner.
+                assert!((area(rosa, "X") - 0.25).abs() < 1e-4, "{format:?}");
+                assert!((area(rosa, "Y") - 0.5).abs() < 1e-4);
+                assert!((area(rosa, "W") - 0.25).abs() < 1e-4);
+                assert!((area(rosa, "H") - 0.5).abs() < 1e-4);
+                assert_eq!(rosa["Area"]["Unit"], "normalized");
+                assert!((area(neil, "X") - 0.6875).abs() < 1e-4);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        eprintln!("regions checked with exiftool in {checked} of 3 formats");
+    }
+
+    #[test]
+    fn regions_are_replaced_on_every_write_and_gone_without_them() {
+        for format in ALL {
+            let dir = scratch("exif_regions_gone");
+            let path = filed(&dir, format);
+            write_provenance_with(&path, "1978/a.jpg", circa(), None, &who(), Some(&regions()));
+            assert!(read_face_regions(&path).is_some());
+            // A photo that was turned or cropped is written without them.
+            write_provenance(&path, "1978/a.jpg", circa(), None, &who());
+            assert_eq!(read_face_regions(&path), None, "{format:?}");
+            assert!(xmp_of(&path)[0].contains("<rdf:li>Rosa Bühler</rdf:li>"));
+            assert!(!xmp_of(&path)[0].contains("mwg-rs"));
+            // No faces to write is no regions, not an empty list.
+            let none = FaceRegions {
+                faces: Vec::new(),
+                ..regions()
+            };
+            write_provenance_with(&path, "1978/a.jpg", circa(), None, &who(), Some(&none));
+            assert!(!xmp_of(&path)[0].contains("mwg-rs"), "{format:?}");
+            // Even a photo with no people and no caption has no packet left.
+            write_provenance_with(&path, "1978/a.jpg", circa(), None, &[], Some(&regions()));
+            assert!(read_face_regions(&path).is_some());
+            write_provenance(&path, "1978/a.jpg", circa(), None, &[]);
+            assert!(xmp_of(&path).is_empty(), "{format:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn regions_are_only_written_for_the_picture_they_are_fractions_of() {
+        let dir = scratch("exif_regions_size");
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        let wrong = FaceRegions {
+            width: 50,
+            height: 70,
+            ..regions()
+        };
+        write_provenance_with(&path, "a.jpg", circa(), None, &who(), Some(&wrong));
+        assert_eq!(read_face_regions(&path), None);
+
+        // A picture that is turned by its EXIF is shown the other way round.
+        let mut md = Metadata::new_from_path(&path).unwrap();
+        md.set_tag(ExifTag::Orientation(vec![6]));
+        md.write_to_file(&path).unwrap();
+        write_provenance_with(&path, "a.jpg", circa(), None, &who(), Some(&regions()));
+        assert_eq!(read_face_regions(&path), None);
+        write_provenance_with(&path, "a.jpg", circa(), None, &who(), Some(&wrong));
+        assert!(close(&read_face_regions(&path).unwrap(), &wrong));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn regions_are_left_out_rather_than_the_packet_not_fitting() {
+        let dir = scratch("exif_regions_full");
+        let who: Vec<String> = (0..crate::people::MAX_PER_PHOTO)
+            .map(|n| format!("{n:02}{}", "&".repeat(crate::people::MAX_NAME - 2)))
+            .collect();
+        let caption = "&".repeat(crate::db::MAX_CAPTION);
+        let many = FaceRegions {
+            faces: who
+                .iter()
+                .map(|name| FaceRegion {
+                    name: name.clone(),
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.1,
+                    h: 0.1,
+                })
+                .collect(),
+            ..regions()
+        };
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        write_provenance_with(&path, "a.jpg", circa(), Some(&caption), &who, Some(&many));
+        assert_eq!(xmp_of(&path).len(), 1);
+        assert_eq!(read_face_regions(&path), None);
+        assert!(xmp_of(&path)[0].contains("digiKam:TagsList"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn regions_do_not_go_into_xmp_somebody_else_wrote() {
+        let dir = scratch("exif_regions_foreign");
+        let foreign = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Other\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        let path = filed(&dir, ArchiveFormat::Jpeg);
+        let mut jpg = std::fs::read(&path).unwrap();
+        let at = scan_jpeg(&jpg).unwrap().insert_at;
+        let mut segment = vec![0xff, 0xe1];
+        let len = XMP_JPEG_HEADER.len() + foreign.len() + 2;
+        segment.extend_from_slice(&(len as u16).to_be_bytes());
+        segment.extend_from_slice(XMP_JPEG_HEADER);
+        segment.extend_from_slice(foreign.as_bytes());
+        jpg.splice(at..at, segment);
+        std::fs::write(&path, jpg).unwrap();
+        write_provenance_with(&path, "a.jpg", circa(), None, &who(), Some(&regions()));
+        assert_eq!(xmp_of(&path), [foreign]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

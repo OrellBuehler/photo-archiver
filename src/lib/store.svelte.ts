@@ -1467,7 +1467,7 @@ class AppStore {
     const ok = await this.confirm({
       title: 'Forget all faces?',
       message:
-        'Every face, every number kept to recognise it and every small picture of a face is deleted from the library. The people named on your photos stay, and the faces can be looked for again.',
+        'Every face, every number kept to recognise it and every small picture of a face is deleted from the library, and the boxes of named faces are taken out of the archive copies. The people named on your photos stay, and the faces can be looked for again.',
       confirmLabel: 'Forget all faces',
       danger: true,
     })

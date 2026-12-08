@@ -405,14 +405,11 @@ async fn name_one(state: &AppState, name: &str, image: i64, face: i64) -> Result
         seen == Some(fresh),
         "The photo was edited since its faces were found"
     );
-    let before = commands::tagged(state, &[image])
-        .await
-        .map_err(|e| anyhow!(e))?;
     people::add(&state.db, &[image], &[name.to_string()]).await?;
     faces::link(&state.db, image, face, name).await?;
     // The photo is the task's no more, so that its archive copy can be written.
     state.release(image);
-    commands::refile_ids(state, &[image], &before)
+    commands::retag_ids(state, &[image])
         .await
         .map_err(|e| anyhow!(e))
 }

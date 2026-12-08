@@ -565,6 +565,47 @@ pub async fn of_photo(pool: &SqlitePool, image_id: i64) -> Result<PhotoFaces> {
     })
 }
 
+/// Where the named faces of a photo are, to be written into its archive copy: only
+/// while the photo is as it was when its faces were found, and nothing when no
+/// face has a name. Boxes of an edited photo would be in the wrong place.
+pub async fn regions_of(
+    pool: &SqlitePool,
+    image_id: i64,
+) -> Result<Option<crate::exif::FaceRegions>> {
+    let scan: Option<(String, u32, u32)> =
+        sqlx::query_as("SELECT token, width, height FROM face_scans WHERE image_id = ?")
+            .bind(image_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((seen, width, height)) = scan else {
+        return Ok(None);
+    };
+    let rows: Vec<(f32, f32, f32, f32, String)> = sqlx::query_as(
+        "SELECT f.x, f.y, f.w, f.h, p.name FROM faces f JOIN people p ON p.id = f.person_id
+         WHERE f.image_id = ? ORDER BY f.x, f.id",
+    )
+    .bind(image_id)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() || seen != token_of(pool, image_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(crate::exif::FaceRegions {
+        width,
+        height,
+        faces: rows
+            .into_iter()
+            .map(|(x, y, w, h, name)| crate::exif::FaceRegion { name, x, y, w, h })
+            .collect(),
+    }))
+}
+
+/// Whether a restore step leaves every pixel where it was, so that the faces of a
+/// photo are still where they were found after it.
+pub fn keeps_faces(step: &str) -> bool {
+    IN_PLACE.contains(&step)
+}
+
 /// Set these faces aside as not being a person, or take them back. Faces with a
 /// name are left as they are.
 pub async fn set_ignored(pool: &SqlitePool, ids: &[i64], ignored: bool) -> Result<()> {
@@ -609,6 +650,15 @@ pub async fn forget_photo(conn: &mut SqliteConnection, image_id: i64) -> Result<
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// The photos with a named face: their archive copies may hold its region.
+pub async fn named_photos(pool: &SqlitePool) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT image_id FROM faces WHERE person_id IS NOT NULL ORDER BY image_id",
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Delete every face and every embedding, and that photos were looked at. The
@@ -702,7 +752,26 @@ pub async fn scan_photo(state: &AppState, id: i64) -> Result<usize> {
         Ok::<_, anyhow::Error>((img.dimensions(), read_faces(&img, &models)?))
     })
     .await??;
-    store(&state.db, id, &token, size, &faces).await
+    let named = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM faces WHERE image_id = ? AND person_id IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+    };
+    let had = named().await?;
+    let found = store(&state.db, id, &token, size, &faces).await?;
+    // Names that carried over to the faces found now are written as their regions
+    // again, and the regions of faces that did not are taken out.
+    if had > 0 || named().await? > 0 {
+        if let Some(img) = crate::db::get_image(&state.db, id).await? {
+            if let Err(e) = crate::pipeline::refile(state, &img, true).await {
+                log::warn!("face regions of image {id} not written: {e}");
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -1024,6 +1093,19 @@ mod tests {
             assert!(got.faces[0].x < got.faces[1].x);
             assert_eq!(got.faces[1].person, None);
 
+            // Only the face with a name goes into the file, as the middle of its box.
+            let wanted = regions_of(&pool, id).await.unwrap().unwrap();
+            assert_eq!((wanted.width, wanted.height), (100, 80));
+            assert_eq!(wanted.faces.len(), 1);
+            assert_eq!(wanted.faces[0].name, "Rosa Bühler");
+            assert_eq!(
+                (wanted.faces[0].x, wanted.faces[0].w),
+                (got.faces[0].x, got.faces[0].w)
+            );
+            unlink(&pool, id, left).await.unwrap();
+            assert_eq!(regions_of(&pool, id).await.unwrap(), None);
+            link(&pool, id, left, "rosa bühler").await.unwrap();
+
             // Edited since: looked at, but nothing to draw until it is looked at again.
             crate::db::add_snapshot(&pool, id, 1, "rotate_left", "y")
                 .await
@@ -1034,6 +1116,22 @@ mod tests {
                 (stale.looked, stale.fresh, stale.faces.len()),
                 (true, false, 0)
             );
+            assert_eq!(regions_of(&pool, id).await.unwrap(), None);
+            // Undone, the faces are where they were.
+            crate::db::set_history_pos(&pool, id, 0).await.unwrap();
+            assert!(regions_of(&pool, id).await.unwrap().is_some());
+            // A step that moves nothing leaves them there.
+            sqlx::query("DELETE FROM image_snapshots WHERE image_id = ? AND seq = 1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            crate::db::add_snapshot(&pool, id, 1, "restore_color", "z")
+                .await
+                .unwrap();
+            crate::db::set_history_pos(&pool, id, 1).await.unwrap();
+            assert!(regions_of(&pool, id).await.unwrap().is_some());
+            assert!(keeps_faces("restore_color") && !keeps_faces("rotate_left"));
         });
     }
 

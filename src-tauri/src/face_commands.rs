@@ -29,10 +29,14 @@ pub async fn faces_todo(state: State<'_, AppState>, ids: Option<Vec<i64>>) -> Cm
     faces::todo(&state.db, ids.as_deref()).await.map_err(err)
 }
 
-/// Delete every face and every embedding. The names on photos stay.
+/// Delete every face and every embedding, and take the face regions out of the
+/// archive copies they were written into. The names on photos stay.
 #[tauri::command]
 pub async fn forget_faces(state: State<'_, AppState>) -> CmdResult<u64> {
-    faces::forget_all(&state.db).await.map_err(err)
+    let named = faces::named_photos(&state.db).await.map_err(err)?;
+    let n = faces::forget_all(&state.db).await.map_err(err)?;
+    commands::retag_ids(state.inner(), &named).await?;
+    Ok(n)
 }
 
 /// The names the faces of a photo suggest, the surest first.
@@ -42,7 +46,8 @@ pub async fn suggest_names(state: State<'_, AppState>, id: i64) -> CmdResult<Vec
 }
 
 /// Say that this face of a photo is `name`: the person is put on the photo, if
-/// they are not on it yet, and linked to the face.
+/// they are not on it yet, and linked to the face. The photo's archive copy says
+/// so, with the face as a region.
 #[tauri::command]
 pub async fn name_face(
     state: State<'_, AppState>,
@@ -50,14 +55,13 @@ pub async fn name_face(
     face_id: i64,
     name: String,
 ) -> CmdResult<ImageRecord> {
-    let before = commands::tagged(state.inner(), &[id]).await?;
     people::add(&state.db, &[id], std::slice::from_ref(&name))
         .await
         .map_err(err)?;
     faces::link(&state.db, id, face_id, &name)
         .await
         .map_err(err)?;
-    commands::refile_ids(state.inner(), &[id], &before).await?;
+    commands::retag_ids(state.inner(), &[id]).await?;
     db::get_image(&state.db, id)
         .await
         .map_err(err)?
@@ -67,7 +71,8 @@ pub async fn name_face(
 /// Take the name off a face. The person stays on the photo.
 #[tauri::command]
 pub async fn unname_face(state: State<'_, AppState>, id: i64, face_id: i64) -> CmdResult<()> {
-    faces::unlink(&state.db, id, face_id).await.map_err(err)
+    faces::unlink(&state.db, id, face_id).await.map_err(err)?;
+    commands::retag_ids(state.inner(), &[id]).await
 }
 
 /// The faces nobody has named, in groups that look like one person each, the

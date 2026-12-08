@@ -209,7 +209,7 @@
       </div>
       <div class="mt-2.5 flex items-center gap-3 border-t border-line/70 pt-2.5">
         <p class="min-w-0 flex-1 text-[11px] leading-snug text-ink-dim">
-          Everything stays on this computer. The numbers that tell faces apart, and a small picture of each face, are kept in the library only; they are never sent anywhere or written into a photo.
+          Everything stays on this computer. The numbers that tell faces apart, and a small picture of each face, are kept in the library only; they are never sent anywhere or written into a photo. Only a named face’s box and its name are written into the archive copy.
         </p>
         <button class="btn-danger shrink-0" disabled={store.busy || !store.faces?.faces} onclick={() => store.forgetAllFaces()}>
           <Icon name="trash" size={12} />Forget all faces

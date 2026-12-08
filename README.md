@@ -131,10 +131,11 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   the photo then counts as *edited since*, its boxes are never drawn or written anywhere, and the next *Find faces*
   looks again and hands what was learnt about a face (a name linked to it) on to the same face. A step that moves
   nothing, such as *Restore colour*, does not matter. **Everything stays on this computer**: faces and their numbers
-  live in the library's database next to the photos' records, are never sent anywhere and are never written into
-  a photo. A small picture of each face is kept as well, to show the groups. *Settings → People and faces → Forget
-  all faces* deletes every face, number and picture; the names on photos stay. Removing a photo deletes its faces
-  with it.
+  live in the library's database next to the photos' records and are never sent anywhere. A small picture of each
+  face is kept there as well, to show the groups. Neither the numbers nor the pictures are ever written into a
+  photo; what is written, once a face has a name, is its box and the name (*Where the faces go*, below).
+  *Settings → People and faces → Forget all faces* deletes every face, number and picture and takes the boxes out
+  of the archive copies again; the names on photos stay. Removing a photo deletes its faces with it.
 - **Suggested names:** once faces have been found, the People field offers who a face on the photo looks like, as a
   dashed pill with a face mark and a question mark (*Rosa Bühler ?*). It is never added on its own: click it or press
   <kbd>Tab</kbd> to add the name (which also links the name to that face), <kbd>Esc</kbd> or its cross dismisses
@@ -226,7 +227,19 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   photo), `digiKam:TagsList` (what Immich imports as tags; it reads neither of the others) and the UTF-16 tag
   `XPKeywords`, which Windows Explorer shows as *Tags*. A name with a `/` is written with `∕` in the tag list,
   where a slash would make a sub-tag. Taking a name off, or renaming it, rewrites the file the same way; with
-  nobody left, the app's own entries are removed. No face regions are written.
+  nobody left, the app's own entries are removed.
+- **Where the faces go.** A face that has a name is also written into the archive copy as a face region, in the
+  XMP of the same file and, like the names, without touching the pixels: the Metadata Working Group's
+  `mwg-rs:Regions`, which digiKam, Immich, Lightroom and exiftool read. Each region has the name, the type
+  *Face*, the middle of its box and its size as fractions of the picture, and the size in pixels of the picture
+  they apply to; the picture is taken as it is shown, turned the way its EXIF says. Faces nobody named, faces set
+  aside, the numbers that tell faces apart and the small face pictures are never written. The regions are in the
+  coordinates of the archive copy as it is now and are kept true. Naming a face, renaming a person, taking a name
+  off, a new date, another archive format and a step that moves nothing (*Restore colour*) write them again.
+  **Cropping, turning or any step that moves the picture takes them out**, because the boxes would be in the wrong
+  place; *Find faces* then writes them again, on the new picture, for the faces that keep their name, and undoing
+  back to the picture the faces were found on brings them back. They are only written into XMP this app wrote
+  itself: a file with XMP from another program is left as it is. *Forget all faces* takes them out of the files.
 - **Where the source path goes.** The source path, and `circa 1975` or `1970s` for a rough date, are in EXIF
   `DocumentName`, so they never mix into the caption. A photo with no caption keeps them in
   `ImageDescription`, as before. Files filed by an earlier version keep that older layout until their next
@@ -313,6 +326,7 @@ src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
+  exif.rs              writes the date, caption, names and face regions into the archive copy, in place
   heic.rs              reads HEIC and HEIF photos (pure Rust)
   regions.rs           finds and cuts out the prints on a scan with several
   split.rs             splits a scan into photos and rejoins them
