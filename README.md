@@ -42,7 +42,8 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Step | What it does |
 | --- | --- |
 | Auto-rotate | Applies the rotation the scanner recorded in EXIF |
-| Crop borders | Trims the white or black scanner margin and turns a crooked print upright |
+| Invert negative | Turns a scan of a film negative into a positive; optional, never part of a recipe |
+| Crop borders | Trims the white or black scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright |
 | Straighten | Levels photos whose lines clearly lean |
 | Restore colour | Lifts fading and removes colour casts (CLAHE + white balance) |
 | Remove dust | Paints out specks and small scratches |
@@ -70,6 +71,29 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   [FaceFusion](https://github.com/facefusion/facefusion-assets).
 
 <img src="docs/assets/crop.webp" width="560" alt="Cropping and straightening by hand in the large view: a crop frame, a straighten slider, a level-a-line button and a shape menu">
+
+### Film negatives and slides
+
+Scan the film as it is, in colour and without the scanner's own inversion, and tick *Invert negative*.
+
+- It finds the colour of the film itself, the orange of a colour negative, from the clear border around the
+  picture or, when the scan has none, from the picture. It takes that out of each colour, turns the picture
+  over the way film responds to light (not as 255 minus the value), and sets the black and white points of each
+  colour, so the orange cast is gone and greys stay grey. Black-and-white film is turned over the same way and
+  stays neutral.
+- The holder, the border of the film and the light table around the picture come out black, so *Crop borders*
+  can cut them away. That is why the step runs before the crop, and right after *Auto-rotate*.
+- It is ticked by hand and is not part of any recipe, *Everything* included: every photo it is ticked for is
+  inverted, negative or not. When the one photo you have picked looks like a colour negative, the restore panel
+  says so and offers to tick the step. That is a guess from the colours only; black-and-white negatives are not
+  recognised, and nothing is skipped for you in a batch, so pick the negatives yourself.
+- *Crop borders* also trims a slide or a film frame lying in a dark mount: the black surround, the corners the
+  opening rounds off and a soft edge. Prints on a white scanner bed are cropped as before.
+- Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
+  piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
+- Not done: film-stock profiles, dust removal by infrared, and anything beyond 8 bits per colour, so very
+  dense parts of a thin or underexposed negative come out noisy and a little cyan. A scan with no film picture in
+  it fails with a message instead of coming out wrong.
 
 ### Several photos on one scan
 
@@ -273,6 +297,7 @@ src-tauri/src/       Rust backend
   split.rs             splits a scan into photos and rejoins them
   ml.rs                ONNX models: orient, scan lines, faces, colours, upscale
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
+  negative.rs          turns film negatives into positives, tells colour negatives from other scans
   snapshots.rs         per-photo undo/redo stack
   organize.rs          archive layout and moves
   db.rs                SQLite library (sqlx)
