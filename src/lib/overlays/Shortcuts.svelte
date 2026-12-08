@@ -42,7 +42,8 @@
         [[','], 'In the field: add the name · otherwise the same people as the photo before'],
         [['↑', '↓'], 'Choose a known name'],
         [['Backspace'], 'On an empty line: take off the last name'],
-        [['Esc'], 'Close the names / leave the field'],
+        [['Tab'], 'Add the suggested name (a dashed pill) · otherwise next field'],
+        [['Esc'], 'Close the names / dismiss suggestions / leave the field'],
       ],
     },
     {

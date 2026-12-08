@@ -110,7 +110,7 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 - **People:** <kbd>P</kbd> jumps to *People* under the caption. Type a name and press <kbd>Enter</kbd> or a
   comma; <kbd>Backspace</kbd> on an empty line takes the last one off, <kbd>↑</kbd> <kbd>↓</kbd> choose from the
   names you used before (the most photographed first) and <kbd>Esc</kbd> closes them. <kbd>Enter</kbd> on an
-  empty line moves to the next photo. Names are free text, with no face recognition. What you type is the same
+  empty line moves to the next photo. Names are free text (the app can suggest some, see below). What you type is the same
   person as an earlier entry when it differs only in case, spaces or the way an umlaut is encoded:
   `rosa bühler`, `Rosa  Bühler ` and `ROSA BÜHLER` are one person, shown as first typed; `Rosa Buehler` is
   another (`ß` counts as `ss`). A name cannot contain a comma or semicolon, and a photo holds at most 30. <kbd>,</kbd>
@@ -134,6 +134,14 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   live in the library's database next to the photos' records, are never sent anywhere and are never written into
   a photo. *Settings → People and faces → Forget all faces* deletes every face and every number; the names on
   photos stay. Removing a photo deletes its faces with it.
+- **Suggested names:** once faces have been found, the People field offers who a face on the photo looks like, as a
+  dashed pill with a face mark and a question mark (*Rosa Bühler ?*). It is never added on its own: click it or press
+  <kbd>Tab</kbd> to add the name (which also links the name to that face), <kbd>Esc</kbd> or its cross dismisses
+  it. The app learns only from faces it can be sure of: one you named (by accepting a suggestion, or by naming a group
+  of faces) and the only usable face of a photo that has exactly one name. A name is suggested when the face is
+  clearly more like one person's faces than like anyone else's; photos edited since their faces were found, faces
+  too small to go by and names the photo already has get no suggestion. Taking a person off a photo takes the link
+  to their face with it (the face stays), and renaming a person to a name that exists merges what is known about them.
 - **Backs of prints:** scanned the back of a print too, with a date or a note on it? Link the two scans and the
   back is kept with its print. Select both and choose *Second is the back of the first* (right-click, or
   *Link as the back* in the inspector, where a swap button turns them round if you picked them the wrong way

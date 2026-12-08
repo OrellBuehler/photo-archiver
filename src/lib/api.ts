@@ -20,6 +20,7 @@ import type {
   Region,
   Rejoin,
   Renamed,
+  Suggestion,
   Task,
 } from './types'
 
@@ -127,3 +128,7 @@ export function downloadModels(keys: string[] | null, onEvent: Channel<ModelEven
 export const faceOverview = () => invoke<FaceOverview>('face_overview')
 export const facesTodo = (ids: number[] | null) => invoke<FaceTodo>('faces_todo', { ids })
 export const forgetFaces = () => invoke<number>('forget_faces')
+export const suggestNames = (id: number) => invoke<Suggestion[]>('suggest_names', { id })
+export const nameFace = (id: number, faceId: number, name: string) =>
+  invoke<Image>('name_face', { id, faceId, name })
+export const unnameFace = (id: number, faceId: number) => invoke<void>('unname_face', { id, faceId })

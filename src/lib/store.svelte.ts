@@ -33,6 +33,7 @@ import {
   addPeople,
   linkBack,
   manualCrop,
+  nameFace,
   pairBacks,
   removePeople,
   renamePerson,
@@ -65,6 +66,7 @@ import {
   type ModelEvent,
   type ProgressEvent,
   type Region,
+  type Suggestion,
   type Task,
 } from './types'
 
@@ -824,6 +826,16 @@ class AppStore {
     try {
       await setPeople(image.id, names)
       await this.refresh({ ...image, people: names })
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Take up a name the faces of a photo suggested: the person is put on the
+  /// photo and linked to that face.
+  async acceptSuggestion(image: Image, suggestion: Suggestion) {
+    try {
+      await this.refresh(await nameFace(image.id, suggestion.face_id, suggestion.name))
     } catch (e) {
       this.fail(e)
     }

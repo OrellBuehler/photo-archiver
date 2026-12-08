@@ -309,6 +309,13 @@ export interface FaceOverview {
   ignored: number
 }
 
+/// A name a photo's faces suggest: the face is like faces linked to that person.
+export interface Suggestion {
+  face_id: number
+  name: string
+  score: number
+}
+
 /// The photos to look at for faces: never looked at, and edited since.
 export interface FaceTodo {
   new: number[]

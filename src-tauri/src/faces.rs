@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use image::{Rgb, RgbImage};
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -197,7 +197,7 @@ pub fn from_blob(blob: &[u8]) -> Vec<f32> {
 /// history states that moved the picture (and the first one, the filed copy),
 /// up to where the photo is. Ids are never reused, so undoing a crop, doing a
 /// different one or filing the photo again all give another token.
-fn fold_token(states: &[(i64, String, i64)]) -> String {
+pub(crate) fn fold_token(states: &[(i64, String, i64)]) -> String {
     let ids: Vec<String> = states
         .iter()
         .filter(|(_, label, seq)| *seq == 0 || !IN_PLACE.contains(&label.as_str()))
@@ -225,7 +225,7 @@ pub async fn token_of(pool: &SqlitePool, id: i64) -> Result<String> {
     Ok(fold_token(&states))
 }
 
-async fn tokens(pool: &SqlitePool) -> Result<HashMap<i64, String>> {
+pub(crate) async fn tokens(pool: &SqlitePool) -> Result<HashMap<i64, String>> {
     let rows: Vec<(i64, i64, String, i64)> =
         sqlx::query_as(concat!(states!(), " ORDER BY s.image_id, s.seq"))
             .fetch_all(pool)
@@ -403,6 +403,36 @@ pub async fn store(
     Ok(faces.len())
 }
 
+/// Link a face of the photo `image_id` to a person who is on it: this face is that
+/// person. It also undoes setting the face aside as not a person.
+pub async fn link(pool: &SqlitePool, image_id: i64, face_id: i64, name: &str) -> Result<()> {
+    let linked = sqlx::query(
+        "UPDATE faces SET person_id = p.id, ignored = 0 FROM people p
+         WHERE faces.id = ? AND faces.image_id = ? AND p.key = ? AND EXISTS
+           (SELECT 1 FROM image_people ip WHERE ip.image_id = faces.image_id AND ip.person_id = p.id)",
+    )
+    .bind(face_id)
+    .bind(image_id)
+    .bind(crate::people::key(name))
+    .execute(pool)
+    .await?;
+    ensure!(
+        linked.rows_affected() == 1,
+        "That face is not on this photo, or the person is not"
+    );
+    Ok(())
+}
+
+/// Take the name off a face of the photo `image_id`. The person stays on the photo.
+pub async fn unlink(pool: &SqlitePool, image_id: i64, face_id: i64) -> Result<()> {
+    sqlx::query("UPDATE faces SET person_id = NULL WHERE id = ? AND image_id = ?")
+        .bind(face_id)
+        .bind(image_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// A face keeps its name only while the name is still on its photo: take a person
 /// off a photo and the link to the face goes with it. The face itself stays.
 pub async fn tidy(conn: &mut SqliteConnection) -> Result<()> {
@@ -444,7 +474,7 @@ pub async fn forget_all(pool: &SqlitePool) -> Result<u64> {
 
 /// The faces in a picture, each lined up and run through the recognition model.
 /// A face the model fails on is left out rather than failing the whole picture.
-fn read_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<NewFace>> {
+pub(crate) fn read_faces(img: &RgbImage, model_dir: &Path) -> Result<Vec<NewFace>> {
     let (w, h) = img.dimensions();
     let mut out = Vec::new();
     for found in crate::ml::find_faces(img, model_dir)? {

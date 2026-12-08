@@ -9,6 +9,7 @@ mod faces;
 mod hash;
 mod heic;
 mod imaging;
+mod matching;
 mod ml;
 mod models;
 mod organize;
@@ -173,6 +174,9 @@ pub fn run() {
             face_commands::face_overview,
             face_commands::faces_todo,
             face_commands::forget_faces,
+            face_commands::suggest_names,
+            face_commands::name_face,
+            face_commands::unname_face,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

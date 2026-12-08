@@ -268,10 +268,10 @@ async fn after_edit(state: &AppState, img: &ImageRecord) -> CmdResult<()> {
 }
 
 /// The caption and the people of a photo: what its filed copy's metadata says.
-type Tagged = (Option<String>, People);
+pub(crate) type Tagged = (Option<String>, People);
 
 /// What these photos say now, to tell afterwards which of them changed.
-async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>> {
+pub(crate) async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>> {
     let recs = db::fetch_images(&state.db, ids).await.map_err(err)?;
     Ok(recs
         .into_iter()
@@ -282,7 +282,11 @@ async fn tagged(state: &AppState, ids: &[i64]) -> CmdResult<HashMap<i64, Tagged>
 /// Move the filed copies of these photos to match their current date/folder, and
 /// write the metadata again in place for those whose caption or people are no
 /// longer what `before` says.
-async fn refile_ids(state: &AppState, ids: &[i64], before: &HashMap<i64, Tagged>) -> CmdResult<()> {
+pub(crate) async fn refile_ids(
+    state: &AppState,
+    ids: &[i64],
+    before: &HashMap<i64, Tagged>,
+) -> CmdResult<()> {
     for img in db::fetch_images(&state.db, ids).await.map_err(err)? {
         // The running task refiles its own photos when it is done with them.
         if state.is_busy(img.id) {
