@@ -193,7 +193,7 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
         }
     }
     if let Some(want) = expected_sha256(model) {
-        let got = format!("{:x}", sum.finalize());
+        let got = hex_lower(&sum.finalize());
         if got != want {
             let _ = std::fs::remove_file(&tmp);
             return Err(anyhow!(
@@ -204,6 +204,17 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
     }
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+/// Lowercase hex, two digits per byte, the form the pinned checksums are written in.
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// The SHA-256 a model's file must have, for the models that are pinned to one.
@@ -984,6 +995,31 @@ mod tests {
             }
             assert_eq!(next, len, "{len}");
         }
+    }
+
+    #[test]
+    fn sha256_of_known_input_is_its_lowercase_hex() {
+        assert_eq!(
+            hex_lower(&Sha256::digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_lower(&Sha256::digest(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn hex_is_zero_padded_per_byte() {
+        assert_eq!(hex_lower(&[0x00, 0x01, 0x0a, 0xff]), "00010aff");
+    }
+
+    #[test]
+    fn pinned_checksum_is_written_the_way_the_download_check_prints_it() {
+        assert_eq!(ARCFACE_SHA256.len(), 64);
+        assert!(ARCFACE_SHA256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     }
 
     /// Runs the real model, see `model_dir`.
