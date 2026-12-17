@@ -206,7 +206,6 @@ fn ensure_model<P: FnMut(u64, Option<u64>)>(
     Ok(path)
 }
 
-/// Lowercase hex, two digits per byte, the form the pinned checksums are written in.
 fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
