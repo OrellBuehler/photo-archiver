@@ -35,10 +35,10 @@
 //! functions, on the same buffers, with the same rounding. The functions that
 //! serve both depths are generic over `Channel` and compile to the same code for
 //! `u8` as the 8-bit-only versions did; where 16 bits need different arithmetic
-//! (`restore_color`, `negative::positive`) a separate function does it and the
-//! 8-bit one is not touched. `imaging/pins.rs` holds what each step made of an
-//! 8-bit photo before, and the tests of the 16-bit steps check them against the
-//! 8-bit ones.
+//! (`negative::positive`) a separate function does it and the 8-bit one is not
+//! touched. `imaging/pins.rs` holds what each step made of an 8-bit photo before
+//! (for `restore_color`, since it was rewritten), and the tests of the 16-bit
+//! steps check them against the 8-bit ones.
 //!
 //! **Profile.** A 16-bit file is converted to sRGB when it is opened like any
 //! other (`icc::to_srgb` works on 16-bit samples), and written with the sRGB
