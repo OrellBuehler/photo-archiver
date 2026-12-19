@@ -56,6 +56,7 @@
   // does not change when its print is edited, so typing a date leaves it alone.
   let loadedKey = ''
   let wasFlipped = false
+  let lastBest: Variant = 'source'
   $effect(() => {
     const img = image
     void store.thumbVersion
@@ -67,17 +68,19 @@
     loadedKey = key
     const flips = (shown != null) !== wasFlipped
     wasFlipped = shown != null
+    const best = shown != null ? 'source' : bestVariant(img)
     if (!sameImage || flips) {
-      variant = shown != null ? 'source' : bestVariant(img)
+      variant = best
       comparing = false
       peeking = false
       split = 50
       resetZoom()
       if (beforeUrl) URL.revokeObjectURL(beforeUrl)
       beforeUrl = null
-    } else if (!variants.includes(variant)) {
-      variant = img.organized_path ? 'organized' : 'source'
+    } else if (variant === lastBest || !variants.includes(variant)) {
+      variant = best
     }
+    lastBest = best
     void load(img.id, shown ?? img.id)
   })
 

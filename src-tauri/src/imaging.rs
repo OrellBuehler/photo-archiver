@@ -14,7 +14,6 @@ use imageproc::geometric_transformations::{
 use imageproc::geometry::min_area_rect;
 use imageproc::point::Point;
 use imageproc::region_labelling::{connected_components, Connectivity};
-use rayon::prelude::*;
 use tiff::encoder::colortype::RGB8;
 use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder};
 use tiff::tags::Tag;
@@ -22,7 +21,7 @@ use tiff::tags::Tag;
 use crate::models::CropRect;
 
 mod deep;
-mod tone16;
+mod tone;
 pub(crate) use deep::{
     bits_per_channel, keeps_depth, on_photo, open_photo, open_photo_as, save_photo, Buf, Channel,
     Photo, Rgb16Image,
@@ -997,12 +996,12 @@ where
     out
 }
 
-// ─── Colour restoration (CLAHE on L, neutralise a/b, boost saturation) ────────
+// ─── Colour restoration ───────────────────────────────────────────────────────
 
 pub fn restore_color(path: &Path) -> Result<()> {
     let out = match open_photo(path)? {
-        Photo::Eight(img) => restored(&img).map(Photo::Eight),
-        Photo::Sixteen(img) => tone16::restored(&img).map(Photo::Sixteen),
+        Photo::Eight(img) => tone::restored(&img).map(Photo::Eight),
+        Photo::Sixteen(img) => tone::restored(&img).map(Photo::Sixteen),
     };
     match out {
         Some(out) => save_photo(&out, path),
@@ -1010,133 +1009,7 @@ pub fn restore_color(path: &Path) -> Result<()> {
     }
 }
 
-/// `restore_color` of a photo with 8 bits per channel.
-fn restored(img: &RgbImage) -> Option<RgbImage> {
-    let (w, h) = img.dimensions();
-    let (wu, hu) = (w as usize, h as usize);
-    let n = wu * hu;
-    if n == 0 {
-        return None;
-    }
-    let lin = srgb_lut();
-    let lab: Vec<(u8, f32, f32)> = img
-        .as_raw()
-        .par_chunks_exact(3)
-        .map(|p| {
-            let (l, a, b) = rgb_to_lab(lin, p[0], p[1], p[2]);
-            ((l * 2.55).round().clamp(0.0, 255.0) as u8, a, b)
-        })
-        .collect();
-    let l_ch: Vec<u8> = lab.iter().map(|t| t.0).collect();
-    let new_l = clahe(&l_ch, wu, hu, 8, 8, 2.0);
-
-    let (sum_a, sum_b) = lab
-        .par_iter()
-        .map(|t| (t.1 as f64, t.2 as f64))
-        .reduce(|| (0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1));
-    let (a_mean, b_mean) = ((sum_a / n as f64) as f32, (sum_b / n as f64) as f32);
-    let shift_a = if a_mean.abs() >= 3.0 { a_mean } else { 0.0 };
-    let shift_b = if b_mean.abs() >= 3.0 { b_mean } else { 0.0 };
-
-    let mut out = vec![0u8; n * 3];
-    out.par_chunks_exact_mut(3).enumerate().for_each(|(i, px)| {
-        let l = new_l[i] as f32 / 2.55;
-        let (r, g, bl) = lab_to_rgb(l, lab[i].1 - shift_a, lab[i].2 - shift_b);
-        let (hh, ss, vv) = rgb_to_hsv(r, g, bl);
-        let (r2, g2, b2) = hsv_to_rgb(hh, (ss * 1.15).min(1.0), vv);
-        px.copy_from_slice(&[to_u8(r2), to_u8(g2), to_u8(b2)]);
-    });
-    Some(RgbImage::from_raw(w, h, out).expect("buffer matches the dimensions"))
-}
-
-fn clahe(l: &[u8], w: usize, h: usize, tiles_x: usize, tiles_y: usize, clip_limit: f32) -> Vec<u8> {
-    let tw = w.div_ceil(tiles_x).max(1);
-    let th = h.div_ceil(tiles_y).max(1);
-    let mut maps = vec![[0u8; 256]; tiles_x * tiles_y];
-
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let x0 = tx * tw;
-            let y0 = ty * th;
-            let x1 = ((tx + 1) * tw).min(w);
-            let y1 = ((ty + 1) * th).min(h);
-            let map = &mut maps[ty * tiles_x + tx];
-
-            if x0 >= x1 || y0 >= y1 {
-                for (i, m) in map.iter_mut().enumerate() {
-                    *m = i as u8;
-                }
-                continue;
-            }
-
-            let mut hist = [0u32; 256];
-            let mut count = 0u32;
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    hist[l[yy * w + xx] as usize] += 1;
-                    count += 1;
-                }
-            }
-
-            let clip = (clip_limit * count as f32 / 256.0).max(1.0) as u32;
-            let mut excess = 0u32;
-            for bin in hist.iter_mut() {
-                if *bin > clip {
-                    excess += *bin - clip;
-                    *bin = clip;
-                }
-            }
-            let inc = excess / 256;
-            let rem = (excess % 256) as usize;
-            for (i, bin) in hist.iter_mut().enumerate() {
-                *bin += inc;
-                if i < rem {
-                    *bin += 1;
-                }
-            }
-
-            let mut cdf = 0u32;
-            let scale = 255.0 / count as f32;
-            for (i, bin) in hist.iter().enumerate() {
-                cdf += *bin;
-                map[i] = (cdf as f32 * scale).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    let mut out = vec![0u8; w * h];
-    let clamp_x = |t: i32| t.clamp(0, tiles_x as i32 - 1) as usize;
-    let clamp_y = |t: i32| t.clamp(0, tiles_y as i32 - 1) as usize;
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, px) in row.iter_mut().enumerate() {
-            let v = l[y * w + x] as usize;
-            let fx = x as f32 / tw as f32 - 0.5;
-            let fy = y as f32 / th as f32 - 0.5;
-            let tx0 = fx.floor();
-            let ty0 = fy.floor();
-            let dx = fx - tx0;
-            let dy = fy - ty0;
-            let xa = clamp_x(tx0 as i32);
-            let xb = clamp_x(tx0 as i32 + 1);
-            let ya = clamp_y(ty0 as i32);
-            let yb = clamp_y(ty0 as i32 + 1);
-            let m00 = maps[ya * tiles_x + xa][v] as f32;
-            let m01 = maps[ya * tiles_x + xb][v] as f32;
-            let m10 = maps[yb * tiles_x + xa][v] as f32;
-            let m11 = maps[yb * tiles_x + xb][v] as f32;
-            let top = m00 * (1.0 - dx) + m01 * dx;
-            let bot = m10 * (1.0 - dx) + m11 * dx;
-            *px = (top * (1.0 - dy) + bot * dy).round().clamp(0.0, 255.0) as u8;
-        }
-    });
-    out
-}
-
 // ─── Colour-space helpers ─────────────────────────────────────────────────────
-
-fn to_u8(v: f32) -> u8 {
-    (v * 255.0).round().clamp(0.0, 255.0) as u8
-}
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -1227,48 +1100,6 @@ pub(crate) fn lab_to_linear(l: f32, a: f32, b: f32) -> [f32; 3] {
     ]
 }
 
-fn lab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let [rl, gl, bl] = lab_to_linear(l, a, b);
-    (
-        linear_to_srgb(rl).clamp(0.0, 1.0),
-        linear_to_srgb(gl).clamp(0.0, 1.0),
-        linear_to_srgb(bl).clamp(0.0, 1.0),
-    )
-}
-
-fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let h = if d == 0.0 {
-        0.0
-    } else if max == r {
-        60.0 * (((g - b) / d) % 6.0)
-    } else if max == g {
-        60.0 * (((b - r) / d) + 2.0)
-    } else {
-        60.0 * (((r - g) / d) + 4.0)
-    };
-    let h = if h < 0.0 { h + 360.0 } else { h };
-    let s = if max == 0.0 { 0.0 } else { d / max };
-    (h, s, max)
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match (h / 60.0) as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    (r + m, g + m, b + m)
-}
-
 #[cfg(test)]
 mod deep_steps;
 #[cfg(test)]
@@ -1357,8 +1188,8 @@ mod tests {
         for [r, g, b] in colours {
             let (l, a, bb) = rgb_to_lab(lin, r, g, b);
             assert!((lightness(lin, r, g, b) - l).abs() < 1e-3, "{r} {g} {b}");
-            let back = lab_to_rgb(l, a, bb);
-            for (v, w) in [r, g, b].into_iter().zip([back.0, back.1, back.2]) {
+            let back = lab_to_linear(l, a, bb).map(linear_to_srgb);
+            for (v, w) in [r, g, b].into_iter().zip(back) {
                 assert!(
                     (v as f32 - w * 255.0).abs() < 0.5,
                     "{r} {g} {b} came back as {back:?}"

@@ -45,7 +45,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Invert negative | Turns a scan of a film negative into a positive; optional, never part of a recipe |
 | Crop borders | Trims the white or black scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright |
 | Straighten | Levels photos whose lines clearly lean |
-| Restore colour | Lifts fading and removes colour casts (CLAHE + white balance) |
+| Restore colour | Brings back black and white, removes colour casts and evens out the brightness, without adding grain |
 | Remove dust | Paints out specks and small scratches |
 | Smart orient · Remove scan lines · Restore faces · Upscale 4× | Optional AI steps (ResNet-50, LaMa, SCRFD + GFPGAN, Real-ESRGAN) |
 | Colourize black-and-white | Optional AI step (DeOldify) that adds guessed colours; never part of a recipe |
