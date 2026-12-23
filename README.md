@@ -46,7 +46,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Crop borders | Trims the white or black scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright |
 | Straighten | Levels photos whose lines clearly lean |
 | Restore colour | Brings back black and white, removes colour casts and evens out the brightness, without adding grain |
-| Remove dust | Paints out specks and small scratches |
+| Remove dust | Replaces specks and hairs with the grain right next to them, where the picture around them is calm |
 | Smart orient · Remove scan lines · Restore faces · Upscale 4× | Optional AI steps (ResNet-50, LaMa, SCRFD + GFPGAN, Real-ESRGAN) |
 | Colourize black-and-white | Optional AI step (DeOldify) that adds guessed colours; never part of a recipe |
 
@@ -103,6 +103,11 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
   recognised, and nothing is skipped for you in a batch, so pick the negatives yourself.
 - *Crop borders* also trims a slide or a film frame lying in a dark mount: the black surround, the corners the
   opening rounds off and a soft edge. Prints on a white scanner bed are cropped as before.
+- *Remove dust* looks for what dust on a slide looks like: small dark specks and thin hairs, neutral in colour, on
+  a calm part of the picture such as sky, a wall or skin. The hole is filled with a copy of the picture right next to
+  it, grain included. In busy parts (leaves, grass, patterned clothes) a speck cannot be told from the picture, so
+  nothing is touched there, and moles and freckles are meant to stay. If the scanner offers infrared cleaning
+  (Digital ICE), use it: it also sees the dust in the busy parts, though not on Kodachrome or black-and-white film.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
   piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
 - A scan with 16 bits per channel, filed as TIFF or PNG, is inverted in 16 bits (see *Archive format*). From an
