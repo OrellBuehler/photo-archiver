@@ -151,6 +151,7 @@ pub fn run() {
             commands::list_tasks,
             commands::image_timeline,
             commands::bulk_rotate,
+            commands::bulk_mirror,
             commands::manual_crop,
             commands::detect_regions,
             commands::split_scan,

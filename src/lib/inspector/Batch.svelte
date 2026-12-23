@@ -135,6 +135,7 @@
   <div class="flex gap-1 border-b border-line px-3 pb-3">
     <button class="btn-sm flex-1" onclick={() => store.rotateTargets(false)}><Icon name="rotateCcw" size={13} />Left</button>
     <button class="btn-sm flex-1" onclick={() => store.rotateTargets(true)}><Icon name="rotateCw" size={13} />Right</button>
+    <button class="btn-sm flex-1" title="Mirror slides scanned back to front (M)" onclick={() => store.mirrorTargets()}><Icon name="mirror" size={13} />Mirror</button>
     <button class="btn-sm flex-1" onclick={() => store.openInspector('restore')}><Icon name="wand" size={13} />Restore</button>
   </div>
 

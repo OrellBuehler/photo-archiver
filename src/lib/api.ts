@@ -58,6 +58,8 @@ export const imageTimeline = (id: number) => invoke<ImageTimeline>('image_timeli
 export const bulkRotate = (ids: number[], clockwise: boolean) =>
   invoke<number>('bulk_rotate', { ids, clockwise })
 
+export const bulkMirror = (ids: number[]) => invoke<number>('bulk_mirror', { ids })
+
 export const manualCrop = (id: number, angle: number, rect: CropRect) =>
   invoke<Image>('manual_crop', { id, angle, rect })
 

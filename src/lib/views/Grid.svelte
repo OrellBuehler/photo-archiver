@@ -61,6 +61,7 @@
     items.push(
       { label: 'Rotate left', icon: 'rotateCcw', hint: '[', separator: true, run: () => store.rotateTargets(false) },
       { label: 'Rotate right', icon: 'rotateCw', hint: ']', run: () => store.rotateTargets(true) },
+      { label: 'Mirror', icon: 'mirror', hint: 'M', run: () => store.mirrorTargets() },
     )
     if (n === 1) items.push({ label: 'Crop and straighten…', icon: 'crop', hint: 'X', run: () => store.startCrop(image.id) })
     if (n === 1) items.push({ label: 'Split into photos…', icon: 'split', hint: 'S', run: () => store.startSplit(image.id) })
@@ -215,6 +216,9 @@
         </button>
         <button class="icon-btn" title="Rotate right (])" aria-label="Rotate right" onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
+        </button>
+        <button class="icon-btn" title="Mirror a slide scanned back to front (M)" aria-label="Mirror" onclick={() => store.mirrorTargets()}>
+          <Icon name="mirror" size={15} />
         </button>
         <button class="icon-btn" title="Remove from library (Del)" aria-label="Remove" onclick={() => store.deleteTargets()}>
           <Icon name="trash" size={15} />

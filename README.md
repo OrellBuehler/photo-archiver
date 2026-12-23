@@ -108,6 +108,8 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
   it, grain included. In busy parts (leaves, grass, patterned clothes) a speck cannot be told from the picture, so
   nothing is touched there, and moles and freckles are meant to stay. If the scanner offers infrared cleaning
   (Digital ICE), use it: it also sees the dust in the busy parts, though not on Kodachrome or black-and-white film.
+- A slide scanned back to front is put right with *Mirror* (<kbd>M</kbd>), for one photo or a selection. It is one
+  step in the history and can be undone.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
   piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
 - A scan with 16 bits per channel, filed as TIFF or PNG, is inverted in 16 bits (see *Archive format*). From an
@@ -413,6 +415,7 @@ uses the HEVC video codec, which is covered by patents; the decoders do not come
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right (the back, while it is shown) |
+| <kbd>M</kbd> | Mirror: a slide scanned back to front reads the right way again |
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |

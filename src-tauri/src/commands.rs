@@ -373,82 +373,16 @@ async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf>
     Ok(output_dir.join(rel))
 }
 
-/// Rotate one image's organized copy 90°, snapshotting so it can be undone.
-pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
-    if state.is_busy(id) {
-        return Err(BUSY.into());
-    }
-    let img = db::get_image(&state.db, id)
-        .await
-        .map_err(err)?
-        .ok_or("Image not found")?;
-    if img.back_of.is_some() {
-        return backs::rotate(state, &img, clockwise).await.map_err(err);
-    }
-
-    // Rotation operates on the organized copy; create it if needed.
-    let abs = working_copy(state, &img).await?;
-    // Seed a base snapshot of the pre-rotate state if the stack is empty.
-    snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
-
-    let abs2 = abs.clone();
-    let (source, date, caption, people, place) = (
-        img.source_path.clone(),
-        img.date(),
-        img.caption.clone(),
-        img.people.clone(),
-        img.place(),
-    );
-    tauri::async_runtime::spawn_blocking(move || {
-        imaging::rotate(&abs, clockwise)?;
-        exif::write_provenance(
-            &abs,
-            &source,
-            date,
-            caption.as_deref(),
-            &people,
-            place.as_ref(),
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?;
-
-    let step = if clockwise {
-        "rotate_right"
-    } else {
-        "rotate_left"
-    };
-    if let Ok((w, h)) = image::image_dimensions(&abs2) {
-        db::set_image_dimensions(&state.db, id, w as i64, h as i64)
-            .await
-            .map_err(err)?;
-    }
-    snapshots::record(state, id, step, &abs2)
-        .await
-        .map_err(err)?;
-    db::add_history(&state.db, id, step).await.map_err(err)?;
-    after_edit(state, &img).await
-}
-
-/// Crop and straighten one image's organized copy by hand, as one undoable step.
-/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
-/// (see `imaging::crop_by_hand`).
-pub(crate) async fn crop_one(
+/// Change the pixels of one image's organized copy as one undoable step called `step`.
+async fn edit_one(
     state: &AppState,
-    id: i64,
-    angle: f64,
-    rect: CropRect,
-) -> CmdResult<ImageRecord> {
-    if state.is_busy(id) {
-        return Err(BUSY.into());
-    }
-    let img = db::get_image(&state.db, id)
-        .await
-        .map_err(err)?
-        .ok_or("Image not found")?;
-    let abs = working_copy(state, &img).await?;
+    img: &ImageRecord,
+    step: &str,
+    edit: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
+) -> CmdResult<()> {
+    let id = img.id;
+    let abs = working_copy(state, img).await?;
+    // Seed a base snapshot of the state before the edit if the stack is empty.
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
@@ -460,7 +394,7 @@ pub(crate) async fn crop_one(
         img.place(),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        imaging::crop_by_hand(&target, angle, rect)?;
+        edit(&target)?;
         exif::write_provenance(
             &target,
             &source,
@@ -480,13 +414,57 @@ pub(crate) async fn crop_one(
             .await
             .map_err(err)?;
     }
-    snapshots::record(state, id, pipeline::MANUAL_CROP, &abs)
+    snapshots::record(state, id, step, &abs)
         .await
         .map_err(err)?;
-    db::add_history(&state.db, id, pipeline::MANUAL_CROP)
+    db::add_history(&state.db, id, step).await.map_err(err)?;
+    after_edit(state, img).await
+}
+
+async fn editable(state: &AppState, id: i64) -> CmdResult<ImageRecord> {
+    if state.is_busy(id) {
+        return Err(BUSY.into());
+    }
+    db::get_image(&state.db, id)
         .await
-        .map_err(err)?;
-    after_edit(state, &img).await?;
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
+}
+
+/// Rotate one image's organized copy 90°.
+pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
+    let img = editable(state, id).await?;
+    if img.back_of.is_some() {
+        return backs::rotate(state, &img, clockwise).await.map_err(err);
+    }
+    let step = if clockwise {
+        "rotate_right"
+    } else {
+        "rotate_left"
+    };
+    edit_one(state, &img, step, move |p| imaging::rotate(p, clockwise)).await
+}
+
+/// Mirror one image's organized copy left to right.
+pub(crate) async fn mirror_one(state: &AppState, id: i64) -> CmdResult<()> {
+    let img = editable(state, id).await?;
+    edit_one(state, &img, "mirror", imaging::mirror).await
+}
+
+/// Crop and straighten one image's organized copy by hand, as one undoable step.
+/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
+/// (see `imaging::crop_by_hand`).
+pub(crate) async fn crop_one(
+    state: &AppState,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    let img = editable(state, id).await?;
+    edit_one(state, &img, pipeline::MANUAL_CROP, move |p| {
+        imaging::crop_by_hand(p, angle, rect)
+    })
+    .await?;
     db::get_image(&state.db, id)
         .await
         .map_err(err)?
@@ -506,6 +484,18 @@ pub async fn bulk_rotate(
         match rotate_one(state.inner(), id, clockwise).await {
             Ok(()) => n += 1,
             Err(e) => log::warn!("bulk_rotate: image {id} failed: {e}"),
+        }
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub async fn bulk_mirror(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    let mut n = 0u64;
+    for id in ids {
+        match mirror_one(state.inner(), id).await {
+            Ok(()) => n += 1,
+            Err(e) => log::warn!("bulk_mirror: image {id} failed: {e}"),
         }
     }
     Ok(n)

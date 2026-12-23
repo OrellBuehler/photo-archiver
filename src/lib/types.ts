@@ -310,6 +310,7 @@ const STEP_LABELS: Record<string, string> = {
   organize: 'Filed',
   rotate_left: 'Rotated left',
   rotate_right: 'Rotated right',
+  mirror: 'Mirrored',
   manual_crop: 'Crop by hand',
   colorize_skipped: 'Colourize skipped, already in colour',
   split: 'Split into photos',

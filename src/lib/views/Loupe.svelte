@@ -349,6 +349,9 @@
         <button class="icon-btn @max-xl:hidden" title={flipped ? 'Turn the back right (])' : 'Rotate right (])'} aria-label="Rotate right" disabled={image.parts > 0} onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
         </button>
+        <button class="icon-btn @max-xl:hidden" title="Mirror a slide scanned back to front (M)" aria-label="Mirror" disabled={image.parts > 0 || flipped} onclick={() => store.mirrorTargets()}>
+          <Icon name="mirror" size={15} />
+        </button>
         <button class="icon-btn" title="Crop and straighten by hand (X)" aria-label="Crop by hand" disabled={store.busy || image.parts > 0 || flipped} onclick={() => store.startCrop()}>
           <Icon name="crop" size={15} />
         </button>

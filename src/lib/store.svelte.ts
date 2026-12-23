@@ -1,6 +1,7 @@
 import { Channel } from '@tauri-apps/api/core'
 import {
   bulkDelete,
+  bulkMirror,
   bulkRotate,
   bulkUpdate,
   cancelTask,
@@ -1104,6 +1105,21 @@ class AppStore {
   rotateTargets(clockwise: boolean) {
     const back = this.seeingBack ? this.focused?.back_id : null
     return this.rotateIds(back != null ? [back] : this.targetIds, clockwise)
+  }
+
+  /// Mirror the selection: a slide scanned back to front reads the right way again.
+  async mirrorTargets() {
+    if (this.seeingBack) return this.toast('The back of a print can only be turned')
+    const ids = this.targetIds
+    if (!ids.length) return
+    try {
+      const n = await bulkMirror(ids)
+      this.bustThumbs()
+      await this.refresh()
+      if (n < ids.length) this.toast(`${plural(ids.length - n, 'photo')} could not be mirrored`, 'error')
+    } catch (e) {
+      this.fail(e)
+    }
   }
 
   private async rotateIds(ids: number[], clockwise: boolean) {

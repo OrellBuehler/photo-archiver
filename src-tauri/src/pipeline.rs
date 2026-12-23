@@ -2544,6 +2544,43 @@ mod tests {
     }
 
     #[test]
+    fn mirroring_is_one_step_that_can_be_undone_and_restores_nothing() {
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_mirror_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup(&root).await;
+            set_format(&state, ArchiveFormat::Png);
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            restore(&state, &["organize"], false).await;
+            let rel = get().await.organized_path.unwrap();
+            let before = pixels(&state, &rel);
+
+            crate::commands::mirror_one(&state, 1).await.unwrap();
+            let flipped = image::imageops::flip_horizontal(&before);
+            assert_eq!(pixels(&state, &rel), flipped);
+            assert_ne!(flipped, before);
+            assert_eq!(db::applied_steps(&state.db, 1).await.unwrap(), ["mirror"]);
+            assert_eq!(get().await.status, "organized");
+
+            // The queries that run at every start agree.
+            state.db.close().await;
+            let state = AppState {
+                db: db::init_pool(&state.data_dir).await.unwrap(),
+                ..state
+            };
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(img.status, "organized");
+
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(pixels(&state, &rel), before);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn converting_the_archive_keeps_every_step_to_go_back_to() {
         let root: PathBuf = std::env::temp_dir().join(format!("pa_convert_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

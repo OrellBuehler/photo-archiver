@@ -111,6 +111,8 @@
       store.rotateTargets(false)
     } else if (e.key === ']') {
       store.rotateTargets(true)
+    } else if (k === 'm') {
+      store.mirrorTargets()
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault()
       store.deleteTargets()

@@ -193,6 +193,13 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
     save_photo(&out, path)
 }
 
+pub fn mirror(path: &Path) -> Result<()> {
+    let out = on_photo!(open_photo(path)?, |img| image::imageops::flip_horizontal(
+        img
+    ));
+    save_photo(&out, path)
+}
+
 /// Turn the photo `quarters` quarter turns clockwise, in place, keeping its depth.
 pub(crate) fn turn(path: &Path, quarters: usize) -> Result<()> {
     let photo = open_photo(path)?;
