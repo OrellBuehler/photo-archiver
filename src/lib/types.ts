@@ -206,6 +206,13 @@ export interface AppSettings {
   archive_format: ArchiveFormat
 }
 
+/// Whether an AI agent on this computer may work in the app (see `mcp.rs`).
+export interface AgentAccess {
+  enabled: boolean
+  address: string | null
+  problem: string | null
+}
+
 export interface Task {
   id: number
   status: string

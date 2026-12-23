@@ -129,7 +129,7 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
 }
 
 /// The JPEG thumbnail of a photo, made if it is not on disk yet.
-async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
+pub(crate) async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
     if let Ok(bytes) = std::fs::read(&dest) {
@@ -204,15 +204,9 @@ pub async fn archive_depth(state: State<'_, AppState>, id: i64) -> CmdResult<Opt
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn start_batch(
-    state: State<'_, AppState>,
-    image_ids: Vec<i64>,
-    steps: Vec<String>,
-    force: bool,
-    on_event: Channel<ProgressEvent>,
-) -> CmdResult<TaskOut> {
-    let ids = image_ids;
+/// Take the one slot for a batch and record it. `work_batch` does the work and
+/// gives the slot back.
+pub(crate) async fn claim_batch(state: &AppState, ids: &[i64], steps: &[String]) -> CmdResult<i64> {
     if ids.is_empty() {
         return Err("No photos selected".into());
     }
@@ -223,11 +217,11 @@ pub async fn start_batch(
         return Err("A restore is already running".into());
     }
 
-    let steps_json = serde_json::to_string(&steps).map_err(err)?;
+    let steps_json = serde_json::to_string(steps).map_err(err)?;
     let task_id = db::create_task(&state.db, &steps_json, ids.len() as i64)
         .await
         .map_err(err)?;
-    db::add_task_items(&state.db, task_id, &ids)
+    db::add_task_items(&state.db, task_id, ids)
         .await
         .map_err(err)?;
 
@@ -242,8 +236,18 @@ pub async fn start_batch(
         .ok();
         return Err("A restore is already running".into());
     }
+    Ok(task_id)
+}
 
-    let result = pipeline::run(state.inner(), task_id, ids, steps, force, &on_event).await;
+pub(crate) async fn work_batch(
+    state: &AppState,
+    task_id: i64,
+    ids: Vec<i64>,
+    steps: Vec<String>,
+    force: bool,
+    on_event: &Channel<ProgressEvent>,
+) -> CmdResult<TaskOut> {
+    let result = pipeline::run(state, task_id, ids, steps, force, on_event).await;
     state.finish();
     if let Err(e) = &result {
         db::set_task_status(&state.db, task_id, "failed", Some(&e.to_string()))
@@ -257,6 +261,19 @@ pub async fn start_batch(
         .map_err(err)?
         .ok_or("Task missing")?;
     Ok(task.into())
+}
+
+#[tauri::command]
+pub async fn start_batch(
+    state: State<'_, AppState>,
+    image_ids: Vec<i64>,
+    steps: Vec<String>,
+    force: bool,
+    on_event: Channel<ProgressEvent>,
+) -> CmdResult<TaskOut> {
+    let state = state.inner();
+    let task_id = claim_batch(state, &image_ids, &steps).await?;
+    work_batch(state, task_id, image_ids, steps, force, &on_event).await
 }
 
 #[tauri::command]
@@ -563,6 +580,33 @@ pub async fn update_image(
         .ok_or_else(|| "Image not found".into())
 }
 
+/// Put this date, title and caption on each of the photos; what is `None` stays.
+pub(crate) async fn describe(
+    state: &AppState,
+    ids: &[i64],
+    year: Option<i64>,
+    month: Option<i64>,
+    precision: Precision,
+    title: Option<String>,
+    caption: Option<String>,
+) -> CmdResult<u64> {
+    let date = PhotoDate::new(year, month, precision);
+    let before = tagged(state, ids).await?;
+    let n = db::bulk_update_meta(
+        &state.db,
+        ids,
+        date.year,
+        month,
+        date.precision,
+        title,
+        caption,
+    )
+    .await
+    .map_err(err)?;
+    refile_ids(state, ids, &before).await?;
+    Ok(n)
+}
+
 #[tauri::command]
 pub async fn bulk_update(
     state: State<'_, AppState>,
@@ -576,21 +620,7 @@ pub async fn bulk_update(
     let precision = precision
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
-    let date = PhotoDate::new(year, month, precision);
-    let before = tagged(state.inner(), &ids).await?;
-    let n = db::bulk_update_meta(
-        &state.db,
-        &ids,
-        date.year,
-        month,
-        date.precision,
-        title,
-        caption,
-    )
-    .await
-    .map_err(err)?;
-    refile_ids(state.inner(), &ids, &before).await?;
-    Ok(n)
+    describe(state.inner(), &ids, year, month, precision, title, caption).await
 }
 
 /// Make `names` the people on a photo, in that order.
@@ -610,15 +640,19 @@ pub async fn set_people(
 }
 
 /// Put `names` on each of the photos, after the people already on them.
+pub(crate) async fn name_on(state: &AppState, ids: &[i64], names: &[String]) -> CmdResult<()> {
+    let before = tagged(state, ids).await?;
+    people::add(&state.db, ids, names).await.map_err(err)?;
+    refile_ids(state, ids, &before).await
+}
+
 #[tauri::command]
 pub async fn add_people(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     names: Vec<String>,
 ) -> CmdResult<u64> {
-    let before = tagged(state.inner(), &ids).await?;
-    people::add(&state.db, &ids, &names).await.map_err(err)?;
-    refile_ids(state.inner(), &ids, &before).await?;
+    name_on(state.inner(), &ids, &names).await?;
     Ok(ids.len() as u64)
 }
 
@@ -844,20 +878,29 @@ pub async fn unlink_back(state: State<'_, AppState>, front: i64) -> CmdResult<Im
     backs::unlink(&state, front).await.map_err(err)
 }
 
+/// Move each of the photos to this folder of the archive, or to none.
+pub(crate) async fn file_in(
+    state: &AppState,
+    ids: &[i64],
+    folder: Option<String>,
+) -> CmdResult<u64> {
+    let f = folder
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let n = db::set_folder(&state.db, ids, f.as_deref())
+        .await
+        .map_err(err)?;
+    refile_ids(state, ids, &HashMap::new()).await?;
+    Ok(n)
+}
+
 #[tauri::command]
 pub async fn set_folder(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     folder: Option<String>,
 ) -> CmdResult<u64> {
-    let f = folder
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let n = db::set_folder(&state.db, &ids, f.as_deref())
-        .await
-        .map_err(err)?;
-    refile_ids(state.inner(), &ids, &HashMap::new()).await?;
-    Ok(n)
+    file_in(state.inner(), &ids, folder).await
 }
 
 /// Discard everything made from these scans so they are untouched again.

@@ -22,7 +22,8 @@ shoeboxes and slides. It turns a folder of raw flatbed scans into a tidy archive
 (JPEG, or lossless TIFF or PNG if you prefer) that any photo library (Immich, Apple Photos, a plain
 folder…) can take from there.
 
-- **Runs on your computer.** No account, no telemetry, nothing uploaded.
+- **Runs on your computer.** No account, no telemetry, nothing uploaded, unless you let
+  [an AI agent](#let-an-ai-agent-help) look at your photos.
 - **Never touches your scans.** Every step works on a copy in a separate archive folder.
 - **Windows, macOS and Linux**, built with Rust, Tauri and Svelte.
 
@@ -374,6 +375,36 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 
 <img src="docs/assets/compare.webp" alt="Comparing a scan with its restored copy in the large view">
 
+### Let an AI agent help
+
+An AI agent on your computer, such as Claude Code, can go through a pile of scans for you: look at them, turn
+what lies on its side, choose and run steps, and suggest dates and folders. The app is the
+[MCP](https://modelcontextprotocol.io) server it works through. This is **off** until you turn it on in
+*Settings → AI agent*.
+
+> [!IMPORTANT]
+> This is the one part of the app where photos can leave your computer. The pictures an agent looks at, and their
+> names, dates, people and places, go to the company that runs its model. Leave it off if you do not want that.
+
+1. Turn it on and press *Copy*. The address holds a random key and works only on this computer.
+2. Give it to your agent as an HTTP MCP server. In Claude Code:
+   `claude mcp add --transport http photo-archiver <address>`
+3. Keep the app open and ask, for example: *"Go through the inbox. Turn what is sideways, try colour and dust on
+   three slides and show me, then suggest folders."* The window follows along.
+
+- **What it looks at is small.** A contact sheet shows 16 photos in one picture of about 1,500 tokens, so 1,800
+  slides are about 170,000 tokens to look through once, plus a line of text per photo. A single photo is shown
+  at up to 1,000 pixels, and it can zoom into a part.
+- **What it can do:** list and look at photos, run steps, stop a job, rotate, mirror, undo, and set the date,
+  title, caption, people, place and folder. It is told to suggest these details to you before it writes them, and
+  it fills only what is empty unless it says it replaces something.
+- **What it cannot do:** remove a photo, start one over, clear the undo history, change settings or touch a scan.
+  Every step, turn and mirroring can be undone, by you or by the agent. Dates, titles, folders, people and places
+  have no undo.
+- **Which way round a slide is** often cannot be told from the picture: without writing, a clock or a steering
+  wheel, a mirrored slide looks fine to an agent too. The number on the mount is the better guide.
+- **From WSL**, `127.0.0.1` reaches the app on Windows when WSL runs with `networkingMode=mirrored`.
+
 ## Install
 
 Grab the installer for your system from the [latest release](https://github.com/OrellBuehler/photo-archiver/releases/latest):
@@ -477,6 +508,7 @@ src-tauri/src/       Rust backend
   places.rs            where photos were taken: places, coordinates, suggestions
   gazetteer.rs         the offline town list behind the suggestions (data/gazetteer.z)
   db.rs                SQLite library (sqlx)
+  mcp.rs               the MCP server an AI agent works through, off by default
 src-tauri/data/      gazetteer.z (the town list) and build-gazetteer.py, which makes it
 docs/                the project website (GitHub Pages)
 ```

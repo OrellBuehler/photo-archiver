@@ -607,6 +607,22 @@ pub async fn get_task(pool: &SqlitePool, id: i64) -> Result<Option<TaskRecord>> 
     )
 }
 
+/// The photos a task failed on and why, at most `most` of them.
+pub async fn failed_items(
+    pool: &SqlitePool,
+    task_id: i64,
+    most: i64,
+) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT image_id, COALESCE(error_message, '') FROM task_items
+         WHERE task_id = ? AND status = 'failed' ORDER BY image_id LIMIT ?",
+    )
+    .bind(task_id)
+    .bind(most)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn set_task_status(
     pool: &SqlitePool,
     id: i64,

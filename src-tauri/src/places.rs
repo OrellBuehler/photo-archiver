@@ -711,6 +711,81 @@ fn town_place(town: &gazetteer::Town, taken: &[Place]) -> Option<Place> {
     None
 }
 
+/// The place meant by a name that was written out instead of picked from the
+/// suggestions: one used before, else the town, else just the name. More after a
+/// comma says which town (`Altdorf, Uri`). A name several towns share is an error
+/// that lists them, unless one is by far the largest.
+pub async fn meant(pool: &SqlitePool, typed: &str) -> Result<Place> {
+    const FAR_LARGER: u32 = 10;
+    let used: Vec<Place> = crate::db::used_places(pool)
+        .await?
+        .into_iter()
+        .map(|u| u.0)
+        .collect();
+    if let Some(place) = used.iter().find(|p| key(&p.name) == key(typed)) {
+        return Ok(place.clone());
+    }
+    let (name, rest) = typed.split_once(',').unwrap_or((typed, ""));
+    let which: Vec<Vec<String>> = rest
+        .split([',', ' '])
+        .map(search_keys)
+        .filter(|keys| !keys.is_empty())
+        .collect();
+    let towns: Vec<gazetteer::Town> = gazetteer::search(name, 200)
+        .into_iter()
+        .filter(|t| {
+            search_keys(&t.name)
+                .iter()
+                .any(|k| search_keys(name).contains(k))
+        })
+        .filter(|t| {
+            let around = [t.region.as_deref().unwrap_or(""), &t.country].join(" ");
+            let around = search_keys(&around).join(" ");
+            which
+                .iter()
+                .all(|keys| keys.iter().any(|k| around.contains(k)))
+        })
+        .collect();
+    let Some(town) = towns.first() else {
+        return Place {
+            name: typed.to_string(),
+            ..Default::default()
+        }
+        .tidy();
+    };
+    if let Some(next) = towns.get(1) {
+        let mut names: Vec<String> = towns.iter().map(full_name).collect();
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|name| seen.insert(name.clone()));
+        names.truncate(8);
+        let clear = town.population / FAR_LARGER > next.population;
+        ensure!(
+            clear,
+            "Several towns are called {}: {}. Say which one like this: `{}`",
+            town.name,
+            names.join("; "),
+            full_name(next),
+        );
+    }
+    let near = |p: &&Place| {
+        p.position()
+            .is_some_and(|at| distance_km(at, (town.lat, town.lon)) <= SAME_PLACE_KM)
+    };
+    town_place(town, &used)
+        .or_else(|| used.iter().find(near).cloned())
+        .ok_or_else(|| anyhow::anyhow!("{} could not be told from a place used before", town.name))
+}
+
+fn full_name(town: &gazetteer::Town) -> String {
+    let parts = [Some(&town.name), town.region.as_ref(), Some(&town.country)];
+    parts
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What to offer for what was typed: the places used already that fit it, the
 /// most used first, then towns from the list. Typing nothing offers the most
 /// used places.
@@ -1483,5 +1558,35 @@ mod tests {
                 .position(),
             Some((51.0, 14.0))
         );
+    }
+
+    #[test]
+    fn a_written_name_finds_its_town_or_asks_which() {
+        let dir = scratch("meant");
+        tauri::async_runtime::block_on(async {
+            let pool = crate::db::init_pool(&dir).await.unwrap();
+            let uri = meant(&pool, "Altdorf, Uri").await.unwrap();
+            assert_eq!(uri.state.as_deref(), Some("Uri"));
+            assert_eq!(
+                meant(&pool, "altdorf, switzerland, uri").await.unwrap(),
+                uri
+            );
+            let e = meant(&pool, "Altdorf").await.unwrap_err().to_string();
+            assert!(e.contains("Altdorf, Uri, Switzerland"), "{e}");
+            let zurich = meant(&pool, "Zürich").await.unwrap();
+            assert_eq!(zurich.country.as_deref(), Some("Switzerland"));
+            assert!(zurich.position().is_some());
+            let hut = meant(&pool, "Grandma's garden, back").await.unwrap();
+            assert_eq!(hut.name, "Grandma's garden, back");
+            assert_eq!(hut.position(), None);
+
+            // A place used before is meant first, whichever town it is.
+            let id = photo(&pool, "a.jpg").await;
+            set(&pool, &[id], Some(&uri)).await.unwrap();
+            assert_eq!(meant(&pool, "ALTDORF").await.unwrap(), uri);
+            assert_eq!(meant(&pool, "Altdorf, Uri").await.unwrap(), uri);
+            pool.close().await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

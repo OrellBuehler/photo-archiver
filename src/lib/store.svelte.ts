@@ -1,4 +1,5 @@
 import { Channel } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import {
   bulkDelete,
   bulkMirror,
@@ -327,6 +328,7 @@ class AppStore {
   }
 
   async init() {
+    this.followAgent()
     try {
       this.settings = await getSettings()
       await this.loadTasks()
@@ -1709,11 +1711,34 @@ class AppStore {
     } catch (e) {
       this.fail(e)
     } finally {
-      this.bustThumbs()
-      this.processingIds = new Set()
-      this.activeTask = null
-      await Promise.all([this.loadTasks(), this.refresh()])
+      await this.runEnded()
     }
+  }
+
+  private runEnded(keep?: Image) {
+    this.bustThumbs()
+    this.processingIds = new Set()
+    this.activeTask = null
+    return Promise.all([this.loadTasks(), this.refresh(keep)])
+  }
+
+  /// An agent works on the library past this window: show what it does.
+  private followAgent() {
+    listen<number[]>('agent-changed', (e) => {
+      for (const id of e.payload) invalidateThumb(id)
+      this.thumbVersion++
+      this.refresh(this.focused ?? undefined)
+    })
+    listen<ProgressEvent>('agent-progress', (e) => this.onProgress(e.payload))
+    listen<string | null>('agent-finished', async (e) => {
+      const t = this.activeTask
+      if (e.payload) this.fail(e.payload)
+      else if (t) {
+        const failed = t.failed ? ` · ${t.failed} failed` : ''
+        this.toast(`Your agent did ${plural(t.completed, 'photo')}${failed}`, t.failed ? 'error' : 'success')
+      }
+      await this.runEnded(this.focused ?? undefined)
+    })
   }
 
   async cancelActive() {
