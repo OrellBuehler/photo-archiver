@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { Precision } from './dates'
 import type {
+  AgentAccess,
   AppSettings,
   ArchiveFormat,
   CropRect,
@@ -57,6 +58,8 @@ export const imageTimeline = (id: number) => invoke<ImageTimeline>('image_timeli
 
 export const bulkRotate = (ids: number[], clockwise: boolean) =>
   invoke<number>('bulk_rotate', { ids, clockwise })
+
+export const bulkMirror = (ids: number[]) => invoke<number>('bulk_mirror', { ids })
 
 export const manualCrop = (id: number, angle: number, rect: CropRect) =>
   invoke<Image>('manual_crop', { id, angle, rect })
@@ -129,6 +132,9 @@ export const findDuplicates = (threshold: number) =>
 export const pickOutputFolder = () => invoke<AppSettings | null>('pick_output_folder')
 export const updateSettings = (patch: { thumbnailSize?: number; archiveFormat?: ArchiveFormat }) =>
   invoke<AppSettings>('update_settings', patch)
+export const agentAccess = () => invoke<AgentAccess>('agent_access')
+export const setAgentAccess = (enabled: boolean) => invoke<AgentAccess>('set_agent_access', { enabled })
+
 export const convertiblePhotos = () => invoke<number[]>('convertible_photos')
 
 export const listModels = () => invoke<ModelStatus[]>('list_models')

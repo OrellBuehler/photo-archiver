@@ -71,6 +71,7 @@
       items: [
         [['['], 'Rotate left'],
         [[']'], 'Rotate right'],
+        [['M'], 'Mirror a slide scanned back to front'],
         [['X'], 'Crop and straighten by hand'],
         [['S'], 'Split a scan with several photos'],
         [['Del'], 'Remove from library'],

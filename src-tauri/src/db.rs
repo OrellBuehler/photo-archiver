@@ -93,7 +93,7 @@ const MIGRATIONS: &[&str] = &[
     "UPDATE images SET status = 'restored' WHERE status = 'organized' AND EXISTS (
        SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.seq > 0
          AND s.seq <= images.history_pos
-         AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'orient', 'auto_orient'))",
+         AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'mirror', 'orient', 'auto_orient', 'colorize_skipped'))",
     "CREATE INDEX IF NOT EXISTS idx_images_status ON images(status)",
     "CREATE INDEX IF NOT EXISTS idx_images_date ON images(year, month)",
     "CREATE INDEX IF NOT EXISTS idx_images_folder ON images(folder)",
@@ -607,6 +607,22 @@ pub async fn get_task(pool: &SqlitePool, id: i64) -> Result<Option<TaskRecord>> 
     )
 }
 
+/// The photos a task failed on and why, at most `most` of them.
+pub async fn failed_items(
+    pool: &SqlitePool,
+    task_id: i64,
+    most: i64,
+) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT image_id, COALESCE(error_message, '') FROM task_items
+         WHERE task_id = ? AND status = 'failed' ORDER BY image_id LIMIT ?",
+    )
+    .bind(task_id)
+    .bind(most)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn set_task_status(
     pool: &SqlitePool,
     id: i64,
@@ -700,7 +716,7 @@ pub async fn refresh_status(pool: &SqlitePool, id: i64) -> Result<()> {
            WHEN enhanced_path IS NOT NULL OR EXISTS (
              SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.seq > 0
                AND s.seq <= images.history_pos
-               AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'orient', 'auto_orient', 'colorize_skipped'))
+               AND s.label NOT IN ('base', 'rotate_left', 'rotate_right', 'mirror', 'orient', 'auto_orient', 'colorize_skipped'))
              THEN 'restored'
            ELSE 'organized' END
          WHERE id = ?",

@@ -1,7 +1,14 @@
 <script lang="ts">
-  import { listModels, logDir, modelsDir, openLogDir } from '../api'
+  import { agentAccess, listModels, logDir, modelsDir, openLogDir, setAgentAccess } from '../api'
   import { store } from '../store.svelte'
-  import { ARCHIVE_FORMATS, plural, type ArchiveFormat, type ModelDownload, type ModelStatus } from '../types'
+  import {
+    ARCHIVE_FORMATS,
+    plural,
+    type AgentAccess,
+    type ArchiveFormat,
+    type ModelDownload,
+    type ModelStatus,
+  } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
   import Progress from '../ui/Progress.svelte'
@@ -12,6 +19,8 @@
   let models = $state<ModelStatus[]>([])
   let dir = $state('')
   let logs = $state('')
+  let agent = $state<AgentAccess | null>(null)
+  let switching = $state(false)
 
   load()
   store.refreshConvertible()
@@ -19,7 +28,7 @@
 
   async function load() {
     try {
-      ;[models, dir, logs] = await Promise.all([listModels(), modelsDir(), logDir()])
+      ;[models, dir, logs, agent] = await Promise.all([listModels(), modelsDir(), logDir(), agentAccess()])
     } catch (e) {
       store.fail(e)
     }
@@ -42,6 +51,27 @@
     if (store.downloadingModels || missing.length === 0) return
     await store.downloadModelFiles(null)
     await load()
+  }
+
+  async function switchAgent() {
+    if (!agent || switching) return
+    switching = true
+    try {
+      agent = await setAgentAccess(!agent.enabled)
+    } catch (e) {
+      store.fail(e)
+    } finally {
+      switching = false
+    }
+  }
+
+  async function copyAddress() {
+    try {
+      await navigator.clipboard.writeText(agent?.address ?? '')
+      store.toast('Address copied', 'success')
+    } catch (e) {
+      store.fail(e)
+    }
   }
 
   function size(m: ModelStatus) {
@@ -209,12 +239,45 @@
       </div>
       <div class="mt-2.5 flex items-center gap-3 border-t border-line/70 pt-2.5">
         <p class="min-w-0 flex-1 text-[11px] leading-snug text-ink-dim">
-          Everything stays on this computer. The numbers that tell faces apart, and a small picture of each face, are kept in the library only; they are never sent anywhere or written into a photo. Only a named face’s box and its name are written into the archive copy.
+          Faces are found on this computer. The numbers that tell them apart, and a small picture of each face, are kept in the library only; they are never sent anywhere or written into a photo. Only a named face’s box and its name are written into the archive copy.
         </p>
         <button class="btn-danger shrink-0" disabled={store.busy || !store.faces?.faces} onclick={() => store.forgetAllFaces()}>
           <Icon name="trash" size={12} />Forget all faces
         </button>
       </div>
+    </div>
+
+    <h3 class="eyebrow mt-5">AI agent</h3>
+    <div class="mt-2 rounded-[8px] border border-line bg-base px-3 py-2.5">
+      <div class="flex items-center gap-3">
+        <div class="min-w-0 flex-1">
+          <p class="text-xs text-ink">
+            {agent?.enabled ? 'An agent on this computer can work in the app' : 'No agent can work in the app'}
+          </p>
+          <p class="text-[11px] leading-snug text-ink-faint">
+            It can look at photos, run steps, turn, date and file them. It cannot delete anything or change a scan.
+          </p>
+        </div>
+        <button class="btn-sm shrink-0" disabled={!agent || switching} onclick={switchAgent}>
+          {agent?.enabled ? 'Turn off' : 'Turn on'}
+        </button>
+      </div>
+      {#if agent?.enabled && agent.problem}
+        <p class="mt-2 text-[11px] leading-snug text-danger select-text">{agent.problem}</p>
+      {:else if agent?.enabled}
+        <div class="mt-2.5 flex items-center gap-2">
+          <code class="input flex min-w-0 flex-1 items-center truncate font-mono text-xs text-ink-dim select-text" title={agent.address}>
+            {agent.address}
+          </code>
+          <button class="btn-sm shrink-0" onclick={copyAddress}>Copy</button>
+        </div>
+        <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">
+          Add it to your agent as an MCP server (HTTP). Whoever has this address can use it, but only from this computer.
+        </p>
+      {/if}
+      <p class="mt-2.5 border-t border-line/70 pt-2.5 text-[11px] leading-snug text-ink-dim">
+        This is the one part of the app where photos can leave your computer: the pictures an agent looks at, with their names, dates and places, go to the company that runs its model.
+      </p>
     </div>
 
     <h3 class="eyebrow mt-5">Updates</h3>

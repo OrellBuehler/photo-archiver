@@ -129,7 +129,7 @@ pub async fn get_thumbnail(state: State<'_, AppState>, id: i64) -> CmdResult<Res
 }
 
 /// The JPEG thumbnail of a photo, made if it is not on disk yet.
-async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
+pub(crate) async fn thumbnail_bytes(state: &AppState, id: i64) -> CmdResult<Vec<u8>> {
     let dest = state.thumbnails_dir().join(format!("{id}.jpg"));
     // The common case: it is already on disk, no database or decoding needed.
     if let Ok(bytes) = std::fs::read(&dest) {
@@ -204,15 +204,9 @@ pub async fn archive_depth(state: State<'_, AppState>, id: i64) -> CmdResult<Opt
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn start_batch(
-    state: State<'_, AppState>,
-    image_ids: Vec<i64>,
-    steps: Vec<String>,
-    force: bool,
-    on_event: Channel<ProgressEvent>,
-) -> CmdResult<TaskOut> {
-    let ids = image_ids;
+/// Take the one slot for a batch and record it. `work_batch` does the work and
+/// gives the slot back.
+pub(crate) async fn claim_batch(state: &AppState, ids: &[i64], steps: &[String]) -> CmdResult<i64> {
     if ids.is_empty() {
         return Err("No photos selected".into());
     }
@@ -223,11 +217,11 @@ pub async fn start_batch(
         return Err("A restore is already running".into());
     }
 
-    let steps_json = serde_json::to_string(&steps).map_err(err)?;
+    let steps_json = serde_json::to_string(steps).map_err(err)?;
     let task_id = db::create_task(&state.db, &steps_json, ids.len() as i64)
         .await
         .map_err(err)?;
-    db::add_task_items(&state.db, task_id, &ids)
+    db::add_task_items(&state.db, task_id, ids)
         .await
         .map_err(err)?;
 
@@ -242,8 +236,18 @@ pub async fn start_batch(
         .ok();
         return Err("A restore is already running".into());
     }
+    Ok(task_id)
+}
 
-    let result = pipeline::run(state.inner(), task_id, ids, steps, force, &on_event).await;
+pub(crate) async fn work_batch(
+    state: &AppState,
+    task_id: i64,
+    ids: Vec<i64>,
+    steps: Vec<String>,
+    force: bool,
+    on_event: &Channel<ProgressEvent>,
+) -> CmdResult<TaskOut> {
+    let result = pipeline::run(state, task_id, ids, steps, force, on_event).await;
     state.finish();
     if let Err(e) = &result {
         db::set_task_status(&state.db, task_id, "failed", Some(&e.to_string()))
@@ -257,6 +261,19 @@ pub async fn start_batch(
         .map_err(err)?
         .ok_or("Task missing")?;
     Ok(task.into())
+}
+
+#[tauri::command]
+pub async fn start_batch(
+    state: State<'_, AppState>,
+    image_ids: Vec<i64>,
+    steps: Vec<String>,
+    force: bool,
+    on_event: Channel<ProgressEvent>,
+) -> CmdResult<TaskOut> {
+    let state = state.inner();
+    let task_id = claim_batch(state, &image_ids, &steps).await?;
+    work_batch(state, task_id, image_ids, steps, force, &on_event).await
 }
 
 #[tauri::command]
@@ -373,82 +390,16 @@ async fn working_copy(state: &AppState, img: &ImageRecord) -> CmdResult<PathBuf>
     Ok(output_dir.join(rel))
 }
 
-/// Rotate one image's organized copy 90°, snapshotting so it can be undone.
-pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
-    if state.is_busy(id) {
-        return Err(BUSY.into());
-    }
-    let img = db::get_image(&state.db, id)
-        .await
-        .map_err(err)?
-        .ok_or("Image not found")?;
-    if img.back_of.is_some() {
-        return backs::rotate(state, &img, clockwise).await.map_err(err);
-    }
-
-    // Rotation operates on the organized copy; create it if needed.
-    let abs = working_copy(state, &img).await?;
-    // Seed a base snapshot of the pre-rotate state if the stack is empty.
-    snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
-
-    let abs2 = abs.clone();
-    let (source, date, caption, people, place) = (
-        img.source_path.clone(),
-        img.date(),
-        img.caption.clone(),
-        img.people.clone(),
-        img.place(),
-    );
-    tauri::async_runtime::spawn_blocking(move || {
-        imaging::rotate(&abs, clockwise)?;
-        exif::write_provenance(
-            &abs,
-            &source,
-            date,
-            caption.as_deref(),
-            &people,
-            place.as_ref(),
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?;
-
-    let step = if clockwise {
-        "rotate_right"
-    } else {
-        "rotate_left"
-    };
-    if let Ok((w, h)) = image::image_dimensions(&abs2) {
-        db::set_image_dimensions(&state.db, id, w as i64, h as i64)
-            .await
-            .map_err(err)?;
-    }
-    snapshots::record(state, id, step, &abs2)
-        .await
-        .map_err(err)?;
-    db::add_history(&state.db, id, step).await.map_err(err)?;
-    after_edit(state, &img).await
-}
-
-/// Crop and straighten one image's organized copy by hand, as one undoable step.
-/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
-/// (see `imaging::crop_by_hand`).
-pub(crate) async fn crop_one(
+/// Change the pixels of one image's organized copy as one undoable step called `step`.
+async fn edit_one(
     state: &AppState,
-    id: i64,
-    angle: f64,
-    rect: CropRect,
-) -> CmdResult<ImageRecord> {
-    if state.is_busy(id) {
-        return Err(BUSY.into());
-    }
-    let img = db::get_image(&state.db, id)
-        .await
-        .map_err(err)?
-        .ok_or("Image not found")?;
-    let abs = working_copy(state, &img).await?;
+    img: &ImageRecord,
+    step: &str,
+    edit: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
+) -> CmdResult<()> {
+    let id = img.id;
+    let abs = working_copy(state, img).await?;
+    // Seed a base snapshot of the state before the edit if the stack is empty.
     snapshots::ensure_base(state, id, &abs).await.map_err(err)?;
 
     let target = abs.clone();
@@ -460,7 +411,7 @@ pub(crate) async fn crop_one(
         img.place(),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        imaging::crop_by_hand(&target, angle, rect)?;
+        edit(&target)?;
         exif::write_provenance(
             &target,
             &source,
@@ -480,13 +431,57 @@ pub(crate) async fn crop_one(
             .await
             .map_err(err)?;
     }
-    snapshots::record(state, id, pipeline::MANUAL_CROP, &abs)
+    snapshots::record(state, id, step, &abs)
         .await
         .map_err(err)?;
-    db::add_history(&state.db, id, pipeline::MANUAL_CROP)
+    db::add_history(&state.db, id, step).await.map_err(err)?;
+    after_edit(state, img).await
+}
+
+async fn editable(state: &AppState, id: i64) -> CmdResult<ImageRecord> {
+    if state.is_busy(id) {
+        return Err(BUSY.into());
+    }
+    db::get_image(&state.db, id)
         .await
-        .map_err(err)?;
-    after_edit(state, &img).await?;
+        .map_err(err)?
+        .ok_or_else(|| "Image not found".into())
+}
+
+/// Rotate one image's organized copy 90°.
+pub(crate) async fn rotate_one(state: &AppState, id: i64, clockwise: bool) -> CmdResult<()> {
+    let img = editable(state, id).await?;
+    if img.back_of.is_some() {
+        return backs::rotate(state, &img, clockwise).await.map_err(err);
+    }
+    let step = if clockwise {
+        "rotate_right"
+    } else {
+        "rotate_left"
+    };
+    edit_one(state, &img, step, move |p| imaging::rotate(p, clockwise)).await
+}
+
+/// Mirror one image's organized copy left to right.
+pub(crate) async fn mirror_one(state: &AppState, id: i64) -> CmdResult<()> {
+    let img = editable(state, id).await?;
+    edit_one(state, &img, "mirror", imaging::mirror).await
+}
+
+/// Crop and straighten one image's organized copy by hand, as one undoable step.
+/// `angle` is in degrees, clockwise; `rect` is in fractions of the turned frame
+/// (see `imaging::crop_by_hand`).
+pub(crate) async fn crop_one(
+    state: &AppState,
+    id: i64,
+    angle: f64,
+    rect: CropRect,
+) -> CmdResult<ImageRecord> {
+    let img = editable(state, id).await?;
+    edit_one(state, &img, pipeline::MANUAL_CROP, move |p| {
+        imaging::crop_by_hand(p, angle, rect)
+    })
+    .await?;
     db::get_image(&state.db, id)
         .await
         .map_err(err)?
@@ -506,6 +501,18 @@ pub async fn bulk_rotate(
         match rotate_one(state.inner(), id, clockwise).await {
             Ok(()) => n += 1,
             Err(e) => log::warn!("bulk_rotate: image {id} failed: {e}"),
+        }
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub async fn bulk_mirror(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
+    let mut n = 0u64;
+    for id in ids {
+        match mirror_one(state.inner(), id).await {
+            Ok(()) => n += 1,
+            Err(e) => log::warn!("bulk_mirror: image {id} failed: {e}"),
         }
     }
     Ok(n)
@@ -573,6 +580,33 @@ pub async fn update_image(
         .ok_or_else(|| "Image not found".into())
 }
 
+/// Put this date, title and caption on each of the photos; what is `None` stays.
+pub(crate) async fn describe(
+    state: &AppState,
+    ids: &[i64],
+    year: Option<i64>,
+    month: Option<i64>,
+    precision: Precision,
+    title: Option<String>,
+    caption: Option<String>,
+) -> CmdResult<u64> {
+    let date = PhotoDate::new(year, month, precision);
+    let before = tagged(state, ids).await?;
+    let n = db::bulk_update_meta(
+        &state.db,
+        ids,
+        date.year,
+        month,
+        date.precision,
+        title,
+        caption,
+    )
+    .await
+    .map_err(err)?;
+    refile_ids(state, ids, &before).await?;
+    Ok(n)
+}
+
 #[tauri::command]
 pub async fn bulk_update(
     state: State<'_, AppState>,
@@ -586,21 +620,7 @@ pub async fn bulk_update(
     let precision = precision
         .as_deref()
         .map_or(Precision::Exact, Precision::parse);
-    let date = PhotoDate::new(year, month, precision);
-    let before = tagged(state.inner(), &ids).await?;
-    let n = db::bulk_update_meta(
-        &state.db,
-        &ids,
-        date.year,
-        month,
-        date.precision,
-        title,
-        caption,
-    )
-    .await
-    .map_err(err)?;
-    refile_ids(state.inner(), &ids, &before).await?;
-    Ok(n)
+    describe(state.inner(), &ids, year, month, precision, title, caption).await
 }
 
 /// Make `names` the people on a photo, in that order.
@@ -620,15 +640,19 @@ pub async fn set_people(
 }
 
 /// Put `names` on each of the photos, after the people already on them.
+pub(crate) async fn name_on(state: &AppState, ids: &[i64], names: &[String]) -> CmdResult<()> {
+    let before = tagged(state, ids).await?;
+    people::add(&state.db, ids, names).await.map_err(err)?;
+    refile_ids(state, ids, &before).await
+}
+
 #[tauri::command]
 pub async fn add_people(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     names: Vec<String>,
 ) -> CmdResult<u64> {
-    let before = tagged(state.inner(), &ids).await?;
-    people::add(&state.db, &ids, &names).await.map_err(err)?;
-    refile_ids(state.inner(), &ids, &before).await?;
+    name_on(state.inner(), &ids, &names).await?;
     Ok(ids.len() as u64)
 }
 
@@ -854,20 +878,29 @@ pub async fn unlink_back(state: State<'_, AppState>, front: i64) -> CmdResult<Im
     backs::unlink(&state, front).await.map_err(err)
 }
 
+/// Move each of the photos to this folder of the archive, or to none.
+pub(crate) async fn file_in(
+    state: &AppState,
+    ids: &[i64],
+    folder: Option<String>,
+) -> CmdResult<u64> {
+    let f = folder
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let n = db::set_folder(&state.db, ids, f.as_deref())
+        .await
+        .map_err(err)?;
+    refile_ids(state, ids, &HashMap::new()).await?;
+    Ok(n)
+}
+
 #[tauri::command]
 pub async fn set_folder(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     folder: Option<String>,
 ) -> CmdResult<u64> {
-    let f = folder
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let n = db::set_folder(&state.db, &ids, f.as_deref())
-        .await
-        .map_err(err)?;
-    refile_ids(state.inner(), &ids, &HashMap::new()).await?;
-    Ok(n)
+    file_in(state.inner(), &ids, folder).await
 }
 
 /// Discard everything made from these scans so they are untouched again.

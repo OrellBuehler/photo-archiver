@@ -21,6 +21,7 @@ use tiff::tags::Tag;
 use crate::models::CropRect;
 
 mod deep;
+mod dust;
 mod tone;
 pub(crate) use deep::{
     bits_per_channel, keeps_depth, on_photo, open_photo, open_photo_as, save_photo, Buf, Channel,
@@ -189,6 +190,13 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
     } else {
         image::imageops::rotate270(img)
     });
+    save_photo(&out, path)
+}
+
+pub fn mirror(path: &Path) -> Result<()> {
+    let out = on_photo!(open_photo(path)?, |img| image::imageops::flip_horizontal(
+        img
+    ));
     save_photo(&out, path)
 }
 
@@ -881,119 +889,15 @@ fn fit_in_turned(rect: CropRect, w: f64, h: f64, degrees: f64) -> Option<(f64, f
 
 pub fn remove_dust(path: &Path) -> Result<()> {
     let photo = open_photo(path)?;
-    let Some(dust) = dust_in(&photo.gray8()) else {
-        return Ok(());
+    let patches = match &photo {
+        Photo::Eight(img) => dust::find(img),
+        Photo::Sixteen(img) => dust::find(&deep::reduce(img)),
     };
-    let out = on_photo!(photo, |img| inpaint(img, &dust));
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let out = on_photo!(photo, |img| dust::fill(img, &patches));
     save_photo(&out, path)
-}
-
-/// The specks of dust in a photo whose grey is `gray`: small spots that are
-/// lighter or darker than their surroundings. `None` if there are none.
-fn dust_in(gray: &GrayImage) -> Option<GrayImage> {
-    let (w, h) = gray.dimensions();
-    let mean = imageproc::filter::box_filter(gray, 5, 5);
-
-    let mut mask = GrayImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let g = gray.get_pixel(x, y)[0] as i32;
-            let m = mean.get_pixel(x, y)[0] as i32;
-            if g > m + 10 || g < m - 10 {
-                mask.put_pixel(x, y, Luma([255]));
-            }
-        }
-    }
-
-    let labels = connected_components(&mask, Connectivity::Eight, Luma([0u8]));
-    let max_label = labels.pixels().map(|p| p[0]).max().unwrap_or(0);
-    if max_label == 0 {
-        return None;
-    }
-    let mut sizes = vec![0u32; (max_label + 1) as usize];
-    for p in labels.pixels() {
-        sizes[p[0] as usize] += 1;
-    }
-
-    let mut dust = GrayImage::new(w, h);
-    let mut any = false;
-    for (x, y, p) in labels.enumerate_pixels() {
-        let l = p[0];
-        if l != 0 && sizes[l as usize] < 50 {
-            dust.put_pixel(x, y, Luma([255]));
-            any = true;
-        }
-    }
-    any.then_some(dust)
-}
-
-/// Fill masked pixels by iteratively averaging known neighbours (boundary inward).
-fn inpaint<T: Channel>(img: &Buf<T>, mask: &GrayImage) -> Buf<T>
-where
-    Rgb<T>: Pixel<Subpixel = T>,
-{
-    let (w, h) = img.dimensions();
-    let mut out = img.clone();
-    let mut todo: Vec<(u32, u32)> = mask
-        .enumerate_pixels()
-        .filter(|(_, _, p)| p[0] > 0)
-        .map(|(x, y, _)| (x, y))
-        .collect();
-    if todo.is_empty() {
-        return out;
-    }
-    let mut filled = vec![false; (w * h) as usize];
-    let idx = |x: u32, y: u32| (y * w + x) as usize;
-    let is_unknown =
-        |x: u32, y: u32, filled: &[bool]| mask.get_pixel(x, y)[0] > 0 && !filled[idx(x, y)];
-
-    for _ in 0..40 {
-        if todo.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for &(x, y) in &todo {
-            let mut sum = [0u32; 3];
-            let mut cnt = 0u32;
-            for dy in -1..=1i32 {
-                for dx in -1..=1i32 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                        continue;
-                    }
-                    let (nx, ny) = (nx as u32, ny as u32);
-                    if is_unknown(nx, ny, &filled) {
-                        continue;
-                    }
-                    let p = out.get_pixel(nx, ny);
-                    sum[0] += p[0].widen();
-                    sum[1] += p[1].widen();
-                    sum[2] += p[2].widen();
-                    cnt += 1;
-                }
-            }
-            if cnt == 0 {
-                next.push((x, y));
-                continue;
-            }
-            out.put_pixel(
-                x,
-                y,
-                Rgb([
-                    T::narrow(sum[0] / cnt),
-                    T::narrow(sum[1] / cnt),
-                    T::narrow(sum[2] / cnt),
-                ]),
-            );
-            filled[idx(x, y)] = true;
-        }
-        todo = next;
-    }
-    out
 }
 
 // ─── Colour restoration ───────────────────────────────────────────────────────

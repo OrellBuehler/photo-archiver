@@ -22,7 +22,8 @@ shoeboxes and slides. It turns a folder of raw flatbed scans into a tidy archive
 (JPEG, or lossless TIFF or PNG if you prefer) that any photo library (Immich, Apple Photos, a plain
 folder…) can take from there.
 
-- **Runs on your computer.** No account, no telemetry, nothing uploaded.
+- **Runs on your computer.** No account, no telemetry, nothing uploaded, unless you let
+  [an AI agent](#let-an-ai-agent-help) look at your photos.
 - **Never touches your scans.** Every step works on a copy in a separate archive folder.
 - **Windows, macOS and Linux**, built with Rust, Tauri and Svelte.
 
@@ -46,7 +47,7 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
 | Crop borders | Trims the white or black scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright |
 | Straighten | Levels photos whose lines clearly lean |
 | Restore colour | Brings back black and white, removes colour casts and evens out the brightness, without adding grain |
-| Remove dust | Paints out specks and small scratches |
+| Remove dust | Replaces specks and hairs with the grain right next to them, where the picture around them is calm |
 | Smart orient · Remove scan lines · Restore faces · Upscale 4× | Optional AI steps (ResNet-50, LaMa, SCRFD + GFPGAN, Real-ESRGAN) |
 | Colourize black-and-white | Optional AI step (DeOldify) that adds guessed colours; never part of a recipe |
 
@@ -103,6 +104,13 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
   recognised, and nothing is skipped for you in a batch, so pick the negatives yourself.
 - *Crop borders* also trims a slide or a film frame lying in a dark mount: the black surround, the corners the
   opening rounds off and a soft edge. Prints on a white scanner bed are cropped as before.
+- *Remove dust* looks for what dust on a slide looks like: small dark specks and thin hairs, neutral in colour, on
+  a calm part of the picture such as sky, a wall or skin. The hole is filled with a copy of the picture right next to
+  it, grain included. In busy parts (leaves, grass, patterned clothes) a speck cannot be told from the picture, so
+  nothing is touched there, and moles and freckles are meant to stay. If the scanner offers infrared cleaning
+  (Digital ICE), use it: it also sees the dust in the busy parts, though not on Kodachrome or black-and-white film.
+- A slide scanned back to front is put right with *Mirror* (<kbd>M</kbd>), for one photo or a selection. It is one
+  step in the history and can be undone.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
   piece, not as its frames: mark each frame by hand (<kbd>S</kbd>), then invert the photos.
 - A scan with 16 bits per channel, filed as TIFF or PNG, is inverted in 16 bits (see *Archive format*). From an
@@ -367,6 +375,36 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 
 <img src="docs/assets/compare.webp" alt="Comparing a scan with its restored copy in the large view">
 
+### Let an AI agent help
+
+An AI agent on your computer, such as Claude Code, can go through a pile of scans for you: look at them, turn
+what lies on its side, choose and run steps, and suggest dates and folders. The app is the
+[MCP](https://modelcontextprotocol.io) server it works through. This is **off** until you turn it on in
+*Settings → AI agent*.
+
+> [!IMPORTANT]
+> This is the one part of the app where photos can leave your computer. The pictures an agent looks at, and their
+> names, dates, people and places, go to the company that runs its model. Leave it off if you do not want that.
+
+1. Turn it on and press *Copy*. The address holds a random key and works only on this computer.
+2. Give it to your agent as an HTTP MCP server. In Claude Code:
+   `claude mcp add --transport http photo-archiver <address>`
+3. Keep the app open and ask, for example: *"Go through the inbox. Turn what is sideways, try colour and dust on
+   three slides and show me, then suggest folders."* The window follows along.
+
+- **What it looks at is small.** A contact sheet shows 16 photos in one picture of about 1,500 tokens, so 1,800
+  slides are about 170,000 tokens to look through once, plus a line of text per photo. A single photo is shown
+  at up to 1,000 pixels, and it can zoom into a part.
+- **What it can do:** list and look at photos, run steps, stop a job, rotate, mirror, undo, and set the date,
+  title, caption, people, place and folder. It is told to suggest these details to you before it writes them, and
+  it fills only what is empty unless it says it replaces something.
+- **What it cannot do:** remove a photo, start one over, clear the undo history, change settings or touch a scan.
+  Every step, turn and mirroring can be undone, by you or by the agent. Dates, titles, folders, people and places
+  have no undo.
+- **Which way round a slide is** often cannot be told from the picture: without writing, a clock or a steering
+  wheel, a mirrored slide looks fine to an agent too. The number on the mount is the better guide.
+- **From WSL**, `127.0.0.1` reaches the app on Windows when WSL runs with `networkingMode=mirrored`.
+
 ## Install
 
 Grab the installer for your system from the [latest release](https://github.com/OrellBuehler/photo-archiver/releases/latest):
@@ -408,6 +446,7 @@ uses the HEVC video codec, which is covered by patents; the decoders do not come
 | <kbd>R</kbd> / <kbd>I</kbd> | Restore panel / info panel |
 | <kbd>B</kbd> | Open the back of a print and flip between the print and its back; <kbd>Alt</kbd>+<kbd>B</kbd> does it in a text field too |
 | <kbd>[</kbd> <kbd>]</kbd> | Rotate left / right (the back, while it is shown) |
+| <kbd>M</kbd> | Mirror: a slide scanned back to front reads the right way again |
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
@@ -469,6 +508,7 @@ src-tauri/src/       Rust backend
   places.rs            where photos were taken: places, coordinates, suggestions
   gazetteer.rs         the offline town list behind the suggestions (data/gazetteer.z)
   db.rs                SQLite library (sqlx)
+  mcp.rs               the MCP server an AI agent works through, off by default
 src-tauri/data/      gazetteer.z (the town list) and build-gazetteer.py, which makes it
 docs/                the project website (GitHub Pages)
 ```

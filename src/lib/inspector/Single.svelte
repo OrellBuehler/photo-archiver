@@ -324,6 +324,9 @@
         <button class="icon-btn" title="Rotate right (])" aria-label="Rotate right" onclick={() => store.rotateTargets(true)}>
           <Icon name="rotateCw" size={15} />
         </button>
+        <button class="icon-btn" title="Mirror a slide scanned back to front (M)" aria-label="Mirror" onclick={() => store.mirrorTargets()}>
+          <Icon name="mirror" size={15} />
+        </button>
       {/if}
       <button class="icon-btn" title="Show in folder" aria-label="Show in folder" onclick={() => store.reveal(image.id)}>
         <Icon name="external" size={15} />

@@ -13,6 +13,7 @@ mod heic;
 mod icc;
 mod imaging;
 mod matching;
+mod mcp;
 mod ml;
 mod models;
 mod negative;
@@ -57,6 +58,8 @@ pub fn run() {
                     .level(log::LevelFilter::Info)
                     // Loading one model writes about a thousand lines at Info.
                     .level_for("ort", log::LevelFilter::Warn)
+                    // It reports every request of an agent.
+                    .level_for("rmcp", log::LevelFilter::Warn)
                     // It reports every file without EXIF as an error; real
                     // failures come back as errors of the calls.
                     .level_for("little_exif", log::LevelFilter::Off)
@@ -130,6 +133,8 @@ pub fn run() {
                         .min(8),
                 ),
             });
+            app.manage(mcp::Server::default());
+            tauri::async_runtime::spawn(mcp::resume(app.handle().clone()));
 
             Ok(())
         })
@@ -151,6 +156,7 @@ pub fn run() {
             commands::list_tasks,
             commands::image_timeline,
             commands::bulk_rotate,
+            commands::bulk_mirror,
             commands::manual_crop,
             commands::detect_regions,
             commands::split_scan,
@@ -203,6 +209,8 @@ pub fn run() {
             face_commands::ignore_faces,
             face_commands::name_faces,
             face_commands::photo_faces,
+            mcp::agent_access,
+            mcp::set_agent_access,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

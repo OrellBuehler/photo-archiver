@@ -1,6 +1,8 @@
 import { Channel } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import {
   bulkDelete,
+  bulkMirror,
   bulkRotate,
   bulkUpdate,
   cancelTask,
@@ -326,6 +328,7 @@ class AppStore {
   }
 
   async init() {
+    this.followAgent()
     try {
       this.settings = await getSettings()
       await this.loadTasks()
@@ -1106,6 +1109,21 @@ class AppStore {
     return this.rotateIds(back != null ? [back] : this.targetIds, clockwise)
   }
 
+  /// Mirror the selection: a slide scanned back to front reads the right way again.
+  async mirrorTargets() {
+    if (this.seeingBack) return this.toast('The back of a print can only be turned')
+    const ids = this.targetIds
+    if (!ids.length) return
+    try {
+      const n = await bulkMirror(ids)
+      this.bustThumbs()
+      await this.refresh()
+      if (n < ids.length) this.toast(`${plural(ids.length - n, 'photo')} could not be mirrored`, 'error')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
   private async rotateIds(ids: number[], clockwise: boolean) {
     if (!ids.length) return
     try {
@@ -1693,11 +1711,34 @@ class AppStore {
     } catch (e) {
       this.fail(e)
     } finally {
-      this.bustThumbs()
-      this.processingIds = new Set()
-      this.activeTask = null
-      await Promise.all([this.loadTasks(), this.refresh()])
+      await this.runEnded()
     }
+  }
+
+  private runEnded(keep?: Image) {
+    this.bustThumbs()
+    this.processingIds = new Set()
+    this.activeTask = null
+    return Promise.all([this.loadTasks(), this.refresh(keep)])
+  }
+
+  /// An agent works on the library past this window: show what it does.
+  private followAgent() {
+    listen<number[]>('agent-changed', (e) => {
+      for (const id of e.payload) invalidateThumb(id)
+      this.thumbVersion++
+      this.refresh(this.focused ?? undefined)
+    })
+    listen<ProgressEvent>('agent-progress', (e) => this.onProgress(e.payload))
+    listen<string | null>('agent-finished', async (e) => {
+      const t = this.activeTask
+      if (e.payload) this.fail(e.payload)
+      else if (t) {
+        const failed = t.failed ? ` · ${t.failed} failed` : ''
+        this.toast(`Your agent did ${plural(t.completed, 'photo')}${failed}`, t.failed ? 'error' : 'success')
+      }
+      await this.runEnded(this.focused ?? undefined)
+    })
   }
 
   async cancelActive() {

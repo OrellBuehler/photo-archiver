@@ -206,6 +206,13 @@ export interface AppSettings {
   archive_format: ArchiveFormat
 }
 
+/// Whether an AI agent on this computer may work in the app (see `mcp.rs`).
+export interface AgentAccess {
+  enabled: boolean
+  address: string | null
+  problem: string | null
+}
+
 export interface Task {
   id: number
   status: string
@@ -290,7 +297,7 @@ export const PIPELINE_STEPS: PipelineStep[] = [
   { key: 'auto_orient', label: 'Smart orient', hint: 'Detect which way is up', icon: 'image', model: true, modelKey: 'resnet50' },
   { key: 'deskew', label: 'Straighten', hint: 'Level photos whose lines clearly lean', icon: 'scanLine' },
   { key: 'restore_color', label: 'Restore colour', hint: 'Fix fading and contrast', icon: 'palette' },
-  { key: 'remove_dust', label: 'Remove dust', hint: 'Paint out specks and scratches', icon: 'sparkles' },
+  { key: 'remove_dust', label: 'Remove dust', hint: 'Paint out specks and hairs in calm areas', icon: 'sparkles' },
   { key: 'remove_lines', label: 'Remove scan lines', hint: 'Repair scanner streaks', icon: 'layers', model: true, modelKey: 'lama' },
   {
     key: 'colorize',
@@ -310,6 +317,7 @@ const STEP_LABELS: Record<string, string> = {
   organize: 'Filed',
   rotate_left: 'Rotated left',
   rotate_right: 'Rotated right',
+  mirror: 'Mirrored',
   manual_crop: 'Crop by hand',
   colorize_skipped: 'Colourize skipped, already in colour',
   split: 'Split into photos',

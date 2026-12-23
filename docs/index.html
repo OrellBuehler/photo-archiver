@@ -197,7 +197,7 @@ footer a { color: var(--ink-dim); }
         <li><b>Crop borders</b> — trims the scanner margin, the dark mount of a slide or the holder around a film frame, and turns a crooked print upright</li>
         <li><b>Straighten</b> — levels photos whose lines clearly lean</li>
         <li><b>Restore colour</b> — lifts fading and removes colour casts</li>
-        <li><b>Remove dust</b> — paints out specks and small scratches</li>
+        <li><b>Remove dust</b> — replaces specks and hairs in calm areas, grain included</li>
         <li><b>Auto-rotate</b> — applies the rotation the scanner recorded</li>
         <li><b>Smart orient, scan lines, faces, 4× upscale</b> <span class="tag">AI</span> — optional models that download once and then run offline</li>
         <li><b>Colourize black-and-white</b> <span class="tag">AI</span> — adds guessed colours to black-and-white prints, only when you tick it; the colours are a plausible guess, not the real ones</li>
@@ -360,6 +360,16 @@ footer a { color: var(--ink-dim); }
     </div>
     <img src="assets/compare.webp" width="1792" height="1664" alt="The large view comparing a scan with its restored copy" loading="lazy">
   </div>
+
+  <div style="margin-top:64px">
+    <h2 style="font-size:28px">Let an AI agent help, if you want it</h2>
+    <ul class="checks">
+      <li><b>Off until you turn it on.</b> <b>Settings → AI agent</b> gives you an address for an agent on your computer, such as Claude Code. The app is the MCP server it works through</li>
+      <li><b>It looks at small pictures,</b> 16 photos on one contact sheet, turns what lies on its side, runs steps, and suggests dates and folders. The window follows along</li>
+      <li><b>It cannot delete a photo or touch a scan,</b> and every step it runs can be undone</li>
+      <li><b>Photos leave your computer this way.</b> What the agent looks at goes to the company that runs its model. No other part of the app sends photos anywhere</li>
+    </ul>
+  </div>
 </section>
 
 <div class="rule"></div>
@@ -408,6 +418,7 @@ footer a { color: var(--ink-dim); }
       <ul>
         <li>Rotate left<span><kbd>[</kbd></span></li>
         <li>Rotate right<span><kbd>]</kbd></span></li>
+        <li>Mirror a slide scanned back to front<span><kbd>M</kbd></span></li>
         <li>Crop and straighten by hand<span><kbd>X</kbd></span></li>
         <li>Split a scan with several photos<span><kbd>S</kbd></span></li>
         <li>Remove from library<span><kbd>Del</kbd></span></li>
@@ -461,7 +472,7 @@ footer a { color: var(--ink-dim); }
 <section class="wrap" id="download">
   <div class="eyebrow">Download</div>
   <h2>Get Photo Archiver</h2>
-  <p class="sub">Free for personal and other noncommercial use. No account, no telemetry, nothing uploaded — the only network access is the one-time download of the AI models, when a step needs one, and the check for a new version on GitHub.</p>
+  <p class="sub">Free for personal and other noncommercial use. No account, no telemetry, nothing uploaded — the only network access is the one-time download of the AI models, when a step needs one, and the check for a new version on GitHub. The one exception is yours to make: an AI agent you let in sees the photos it looks at.</p>
   <div class="dl">
     <div class="os"><h3>Windows</h3><p>Windows 10 or 11, 64-bit</p><div class="files" data-os="windows"><a class="btn small" href="https://github.com/OrellBuehler/photo-archiver/releases/latest">Latest release</a></div></div>
     <div class="os"><h3>macOS</h3><p>Apple Silicon</p><div class="files" data-os="macos"><a class="btn small" href="https://github.com/OrellBuehler/photo-archiver/releases/latest">Latest release</a></div></div>
