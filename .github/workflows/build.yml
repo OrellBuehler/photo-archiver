@@ -144,7 +144,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build the app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Signs the update packages; the app only installs updates signed
@@ -224,7 +224,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build the app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         with:
           # There is no signing key here and tauri build fails when updater
           # artifacts are enabled without one, so the override turns them off.
