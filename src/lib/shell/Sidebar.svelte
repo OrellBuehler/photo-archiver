@@ -3,7 +3,7 @@
   import { store, type Place } from '../store.svelte'
   import { nameKey } from '../people'
   import { placeKey } from '../places'
-  import { MONTHS, STATUS, type FilterCountItem } from '../types'
+  import { MONTHS, REVIEW, STATUS, type FilterCountItem } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Spinner from '../ui/Spinner.svelte'
 
@@ -26,6 +26,8 @@
     (f.month ?? null) === (p.month ?? null) &&
     f.year_unknown === (p.year_unknown ?? false) &&
     !!f.split === !!p.split &&
+    (f.review ?? null) === (p.review ?? null) &&
+    f.ids == null &&
     (f.parent ?? null) === (p.parent ?? null)
 
   const SHOWN = 8
@@ -152,6 +154,12 @@
     <section class="flex flex-col gap-px">
       {@render item('All photos', store.libraryTotal, {}, 'image')}
       {@render item('Inbox', store.statusCount('new'), { status: 'new' }, 'inbox', undefined, false, true)}
+      {#if store.reviewCount('todo') > 0}
+        {@render item(REVIEW.todo.label, store.reviewCount('todo'), { review: 'todo' }, REVIEW.todo.icon)}
+      {/if}
+      {#if store.reviewCount('redo') > 0}
+        {@render item(REVIEW.redo.label, store.reviewCount('redo'), { review: 'redo' }, REVIEW.redo.icon)}
+      {/if}
       {#if store.undated > 0}
         {@render item('Needs a date', store.undated, { year_unknown: true }, 'calendarOff')}
       {/if}
@@ -167,6 +175,9 @@
       <h3 class="eyebrow mb-1 px-2">Archive</h3>
       {@render item('Filed', store.statusCount('organized'), { status: 'organized' }, undefined, STATUS.organized.color)}
       {@render item('Restored', store.statusCount('restored'), { status: 'restored' }, undefined, STATUS.restored.color)}
+      {#if store.reviewCount('good') > 0}
+        {@render item('Checked and good', store.reviewCount('good'), { review: 'good' }, REVIEW.good.icon)}
+      {/if}
       {#each store.counts.folders as fl (fl.value)}
         {@render item(fl.value, fl.count, { folder: fl.value }, 'folder')}
       {/each}

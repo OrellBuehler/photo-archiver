@@ -1,6 +1,6 @@
 <script lang="ts">
   import { SORTS, store, type MenuItem } from '../store.svelte'
-  import { STATUS, dateLabel, plural, type Image } from '../types'
+  import { REVIEW, STATUS, dateLabel, plural, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
@@ -9,6 +9,10 @@
   let sentinel = $state<HTMLDivElement>()
 
   const count = $derived(store.selected.size)
+  const checking = $derived(store.filters.review === 'todo')
+
+  // Opening one of the photos to check starts the review there.
+  const open = (id: number) => (checking ? store.startReview({ at: id }) : store.openLoupe(id))
 
   function onClick(e: MouseEvent, id: number) {
     store.click(id, e.shiftKey ? 'range' : e.ctrlKey || e.metaKey ? 'toggle' : 'single')
@@ -20,7 +24,7 @@
     const n = store.selected.size
     const last = store.lastMeta
     const items: MenuItem[] = []
-    if (n === 1) items.push({ label: 'Open', icon: 'maximize', hint: 'Enter', run: () => store.openLoupe(image.id) })
+    if (n === 1) items.push({ label: 'Open', icon: 'maximize', hint: 'Enter', run: () => open(image.id) })
     if (n === 1 && image.parts > 0) {
       items.push(
         { label: 'Show the photos', icon: 'grid', run: () => store.showParts(image) },
@@ -66,6 +70,11 @@
     if (n === 1) items.push({ label: 'Crop and straighten…', icon: 'crop', hint: 'X', run: () => store.startCrop(image.id) })
     if (n === 1) items.push({ label: 'Split into photos…', icon: 'split', hint: 'S', run: () => store.startSplit(image.id) })
     else items.push({ label: 'Split scans with several photos', icon: 'split', run: () => store.splitMany(store.targetIds) })
+    if (n > 1 || image.organized_path) {
+      if (n > 1 || image.review !== 'good') items.push({ label: 'Mark as good', icon: REVIEW.good.icon, separator: true, run: () => store.markTargets('good') })
+      if (n > 1 || image.review !== 'redo') items.push({ label: 'Mark to redo', icon: REVIEW.redo.icon, separator: image.review === 'good' && n === 1, run: () => store.markTargets('redo') })
+      if (n > 1 || image.review) items.push({ label: 'Mark as not checked', icon: REVIEW.todo.icon, run: () => store.markTargets(null) })
+    }
     const scan = n === 1 ? image.parent_id : null
     if (scan != null) {
       items.push(
@@ -163,7 +172,7 @@
         else if (e.key === 'ArrowDown') store.loadMore()
       } else if (e.key === 'Enter' && store.focusedId != null) {
         e.preventDefault()
-        store.openLoupe()
+        open(store.focusedId)
       } else if (e.key === ' ' && store.focusedId != null) {
         e.preventDefault()
         store.click(store.focusedId, 'toggle')
@@ -189,6 +198,7 @@
     const f = store.filters
     if (f.search) return { icon: 'search', title: 'No matches', text: `Nothing in ${store.placeLabel} matches “${f.search}”.` }
     if (f.status === 'new') return { icon: 'checkCircle', title: 'Inbox zero', text: 'Every scan has a copy in the archive. Rescan when you have scanned more.' }
+    if (checking) return { icon: 'checkCircle', title: 'Everything is checked', text: 'No result is waiting for a look.' }
     if (f.year_unknown) return { icon: 'checkCircle', title: 'Everything is dated', text: 'No photo is waiting for a year.' }
     if (store.hasPlace) return { icon: 'image', title: 'Nothing here', text: `No photos in ${store.placeLabel}.` }
     return { icon: 'image', title: 'No photos yet', text: 'This folder has no supported images. Add scans and rescan.' }
@@ -253,7 +263,11 @@
         aria-label="Thumbnail size"
         title="Thumbnail size (Ctrl+scroll)"
       />
-      {#if store.total > 0}
+      {#if checking && count <= 1 && store.total > 0}
+        <button class="btn ml-2 h-7 shadow-none" title="Step through them and mark each one good or to redo (V)" onclick={() => store.startReview()}>
+          <Icon name="eye" size={14} />Review {store.total}
+        </button>
+      {:else if store.total > 0}
         <button class="btn ml-2 h-7 shadow-none" title="Choose what to do (R)" onclick={() => store.openInspector('restore')}>
           {#if store.busy}
             <Spinner size={12} color="var(--color-on-brand)" />Working…
@@ -303,7 +317,7 @@
             data-id={image.id}
             tabindex="-1"
             onclick={(e) => onClick(e, image.id)}
-            ondblclick={() => store.openLoupe(image.id)}
+            ondblclick={() => open(image.id)}
             oncontextmenu={(e) => onMenu(e, image)}
             class="tile group relative flex scroll-my-3 flex-col gap-1.5 rounded-[8px] p-1.5 text-left outline-none transition-colors duration-[110ms] {selected
               ? 'bg-focus-soft'
@@ -386,6 +400,11 @@
               <span class="min-w-0 flex-1 truncate {image.title ? 'text-ink' : 'text-ink-faint'}">
                 {image.title ?? image.scan_id ?? image.filename}
               </span>
+              {#if image.review}
+                <span class="shrink-0" style="color: {REVIEW[image.review].color};" title={REVIEW[image.review].hint}>
+                  <Icon name={REVIEW[image.review].icon} size={12} stroke={2.2} />
+                </span>
+              {/if}
               {#if image.people.length}
                 <span class="shrink-0 text-ink-faint" title={image.people.join(', ')}><Icon name="user" size={12} /></span>
               {/if}

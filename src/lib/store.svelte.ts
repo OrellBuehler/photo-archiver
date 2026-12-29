@@ -33,6 +33,7 @@ import {
   startBatch,
   undoImage,
   unnameFace,
+  cleanUpGood,
   clearHistory,
   goToStep,
   getImage,
@@ -49,6 +50,7 @@ import {
   renamePlace,
   setPeople,
   setPlace,
+  setReview,
   unlinkBack,
   updateImage,
   updateSettings,
@@ -66,8 +68,10 @@ import {
   FIND_FACES_STEP,
   MONTHS,
   NAME_FACES_STEP,
+  REVIEW,
   SPLIT_STEP,
   STATUS,
+  fileSize,
   plural,
   type AppSettings,
   type ArchiveCheck,
@@ -83,6 +87,7 @@ import {
   type PlaceInfo,
   type ProgressEvent,
   type Region,
+  type Review,
   type Suggestion,
   type Task,
 } from './types'
@@ -91,6 +96,7 @@ const emptyCounts: FilterCounts = {
   years: [],
   months: [],
   statuses: [],
+  reviews: [],
   steps: [],
   folders: [],
   people: [],
@@ -144,6 +150,10 @@ interface ActiveTask {
   /// Photos a colourize passed over because they are in colour.
   inColour: number
 }
+
+/// Whether a photo of a review still waits for its mark. One that was started over
+/// meanwhile is a scan again, with no result to check.
+export const unchecked = (i: Image) => i.review == null && i.organized_path != null
 
 export interface Toast {
   id: number
@@ -230,6 +240,10 @@ class AppStore {
   /// The scan whose photos are listed, for the title of that place.
   scanName = $state('')
 
+  /// The place a review was started from, to go back to, and the photos marked in it.
+  private beforeReview: ImageFilters | null = null
+  private marked = new Set<number>()
+
   /// The date/folder last typed in, for "same as last photo".
   lastMeta = $state<Dating | null>(loadLastMeta())
   /// Which inspector field to focus once the next photo's form mounts.
@@ -300,9 +314,16 @@ class AppStore {
     return this.view === 'loupe' && this.showBack && this.focused?.back_id != null
   }
 
+  /// The large view goes through photos to check, to mark each one good or to redo.
+  get reviewing() {
+    return this.view === 'loupe' && this.filters.ids != null
+  }
+
   get hasPlace() {
     const f = this.filters
     return (
+      f.ids != null ||
+      f.review != null ||
       f.year != null ||
       f.decade != null ||
       f.month != null ||
@@ -323,6 +344,8 @@ class AppStore {
   /// What the main view is showing, in words.
   get placeLabel() {
     const f = this.filters
+    if (f.ids) return 'Review'
+    if (f.review) return REVIEW[f.review].label
     if (f.split) return 'Split scans'
     if (f.parent != null) return this.scanName ? `Photos from ${this.scanName}` : 'Photos from one scan'
     if (f.status) return f.status === 'new' ? 'Inbox' : (STATUS[f.status]?.label ?? f.status)
@@ -339,12 +362,17 @@ class AppStore {
     return this.counts.statuses.find((s) => s.value === value)?.count ?? 0
   }
 
+  reviewCount(value: Review | 'todo') {
+    return this.counts.reviews.find((r) => r.value === value)?.count ?? 0
+  }
+
   async init() {
     this.followAgent()
     try {
       this.settings = await getSettings()
       await this.loadTasks()
       if (this.settings?.source_dir) await this.refresh()
+      void this.cleanUpGood()
     } catch (e) {
       this.fail(e)
     } finally {
@@ -561,11 +589,18 @@ class AppStore {
     const prevIdx = this.images.findIndex((i) => i.id === this.focusedId)
     try {
       const [list, counts, ids] = await Promise.all([
-        listImages(this.filters, 1, this.loadedPages * PAGE),
+        // All of a review at once: what is left to check is counted from the list.
+        listImages(this.filters, 1, Math.max(this.loadedPages * PAGE, this.filters.ids?.length ?? 0)),
         imageStats(this.filters),
         this.selected.size > 1 ? listImageIds(this.filters) : null,
       ])
       let images = list.images
+      const order = this.filters.ids
+      if (order) {
+        // A review keeps its order, whatever is edited on the way.
+        const at = new Map(order.map((id, i) => [id, i]))
+        images = images.sort((a, b) => (at.get(a.id) ?? 0) - (at.get(b.id) ?? 0))
+      }
       const present = new Set(images.map((i) => i.id))
       if (this.focusedId != null && !present.has(this.focusedId)) {
         // The large view stays on its photo, like a develop screen: a restore
@@ -753,6 +788,101 @@ class AppStore {
     if (next >= this.images.length - 10) this.loadMore()
   }
 
+  // ── Review ──────────────────────────────────────────────────────────────────
+
+  /// Go through the filed photos nobody has checked yet: those among `only`, those
+  /// listed when the place shown is the photos to check, or all. The list stays as
+  /// it is until the review is left, so one can go back to a photo just marked.
+  async startReview({ only, at }: { only?: number[]; at?: number } = {}) {
+    if (this.editing) return
+    if (this.reviewing) return this.toast('Leave this review first. The other photos wait under “To check”.')
+    const todo: ImageFilters = { year_unknown: false, sort: this.sort, review: 'todo' }
+    const listed = this.filters.review === 'todo' ? this.filters : todo
+    try {
+      const ids = await listImageIds(only ? { ...todo, ids: only } : listed)
+      if (!ids.length) return this.toast('No photo is waiting to be checked')
+      const first = at != null && ids.includes(at) ? at : ids[0]
+      this.beforeReview = this.filters
+      this.marked.clear()
+      this.view = 'grid'
+      this.applyFilters({ year_unknown: false, sort: this.sort, ids })
+      this.focusedId = first
+      await this.refresh()
+      if (this.images.some((i) => i.id === first)) this.openLoupe(first)
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// The photo a review goes on to from this one: the next without a mark, or
+  /// one that was skipped before.
+  nextUnchecked(id: number): Image | undefined {
+    const at = this.images.findIndex((i) => i.id === id)
+    return this.images.slice(at + 1).find(unchecked) ?? this.images.find((i) => i.id !== id && unchecked(i))
+  }
+
+  /// Say how the photo being reviewed came out, and go on to the next one without a mark.
+  async mark(review: Review) {
+    const image = this.focused
+    if (!this.reviewing || !image?.organized_path) return
+    const { id, review: before } = image
+    const show = (r: Review | null) => {
+      const now = this.images.find((i) => i.id === id)
+      if (now) now.review = r
+    }
+    show(review)
+    this.marked.add(id)
+    const next = this.nextUnchecked(id)
+    if (next) this.click(next.id)
+    try {
+      await setReview([id], review)
+      // A list asked for before the mark was stored may have come in since.
+      show(review)
+      if (this.loading) await this.refresh()
+      else this.counts = await imageStats(this.filters)
+    } catch (e) {
+      show(before)
+      this.fail(e)
+    }
+  }
+
+  /// The review was left, whichever way: say what came of it and go back to where
+  /// it was started, unless another place was chosen.
+  async reviewClosed() {
+    const checked = this.images.filter((i) => i.review && this.marked.has(i.id))
+    this.marked.clear()
+    void this.cleanUpGood()
+    if (this.filters.ids) {
+      this.filters = this.beforeReview ?? { year_unknown: false, sort: this.sort }
+      this.loadedPages = 1
+      await this.refresh()
+    }
+    if (!checked.length) return
+    const redo = checked.filter((i) => i.review === 'redo').length
+    const good = checked.length - redo
+    const parts = [good && `${good} good`, redo && `${redo} to redo`].filter(Boolean).join(' · ')
+    this.toast(
+      `Checked ${plural(checked.length, 'photo')}: ${parts}`,
+      'success',
+      redo ? { label: 'Show to redo', run: () => this.show({ review: 'redo' }) } : undefined,
+    )
+  }
+
+  /// Mark every target, or with null take the marks off again.
+  async markTargets(review: Review | null) {
+    const ids = this.targetIds
+    if (!ids.length) return
+    try {
+      const n = await setReview(ids, review)
+      await this.refresh()
+      const left = n < ids.length ? ` · ${ids.length - n} not filed yet` : ''
+      const what = review === 'good' ? `Marked ${plural(n, 'photo')} good` : review === 'redo' ? `Marked ${plural(n, 'photo')} to redo` : `${plural(n, 'photo')} to check again`
+      this.toast(what + left, n ? 'success' : 'info')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
   // ── Mutations ───────────────────────────────────────────────────────────────
 
   bustThumbs() {
@@ -807,6 +937,18 @@ class AppStore {
     }
   }
 
+  /// Delete the undo copies of the photos marked good.
+  async cleanUpGood() {
+    try {
+      const { photos, bytes } = await cleanUpGood()
+      if (!photos) return
+      this.thumbVersion++
+      this.toast(`Freed ${fileSize(bytes)}: deleted the undo copies of ${plural(photos, 'good photo')}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
   async resetTargets() {
     const ids = this.targetIds
     if (!ids.length) return
@@ -819,8 +961,9 @@ class AppStore {
     if (!ok) return
     try {
       await resetImages(ids)
-      this.bustThumbs()
+      // First what the photos are now: the large view would ask for the copy that is gone.
       await this.refresh()
+      this.bustThumbs()
     } catch (e) {
       this.fail(e)
     }
@@ -1500,9 +1643,10 @@ class AppStore {
     return this.run(ids, ['organize', ...steps], force, (t) => {
       const kept = t.inColour ? ` · ${t.inColour} already in colour, left as they are` : ''
       const done = `${plural(t.completed, 'photo')} done${kept}`
-      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done${kept}`)
-      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error')
-      else this.toast(done, 'success')
+      const review = t.completed && !this.reviewing ? { label: 'Review', run: () => this.startReview({ only: ids }) } : undefined
+      if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done${kept}`, 'info', review)
+      else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error', review)
+      else this.toast(done, 'success', review)
     })
   }
 
@@ -1779,7 +1923,8 @@ class AppStore {
       if (e.payload) this.fail(e.payload)
       else if (t) {
         const failed = t.failed ? ` · ${t.failed} failed` : ''
-        this.toast(`Your agent did ${plural(t.completed, 'photo')}${failed}`, t.failed ? 'error' : 'success')
+        const review = t.completed && !this.reviewing ? { label: 'Review', run: () => this.startReview() } : undefined
+        this.toast(`Your agent did ${plural(t.completed, 'photo')}${failed}`, t.failed ? 'error' : 'success', review)
       }
       await this.runEnded(this.focused ?? undefined)
     })

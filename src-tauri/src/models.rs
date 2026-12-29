@@ -57,6 +57,26 @@ pub struct ImageRecord {
     pub place_city: Option<String>,
     pub place_state: Option<String>,
     pub place_country: Option<String>,
+    /// How the photo came out, `good` or `redo`, said by whoever checked it as it
+    /// is now; none until then, and again once the picture changes.
+    pub review: Option<String>,
+}
+
+/// What a check of a photo came to.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Review {
+    Good,
+    Redo,
+}
+
+impl Review {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Review::Good => "good",
+            Review::Redo => "redo",
+        }
+    }
 }
 
 impl ImageRecord {
@@ -103,6 +123,10 @@ pub struct ImageFilters {
     pub split: bool,
     /// Only the photos cut from this scan.
     pub parent: Option<i64>,
+    /// Photos marked `good` or `redo`, or the filed ones nobody has checked: `todo`.
+    pub review: Option<String>,
+    /// Only these photos.
+    pub ids: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +148,8 @@ pub struct FilterCounts {
     pub years: Vec<FilterCountItem>,
     pub months: Vec<FilterCountItem>,
     pub statuses: Vec<FilterCountItem>,
+    /// The filed photos by what their check came to: `good`, `redo` or `todo`.
+    pub reviews: Vec<FilterCountItem>,
     pub steps: Vec<FilterCountItem>,
     pub folders: Vec<FilterCountItem>,
     /// Everyone on a photo, the most photographed first.
@@ -351,4 +377,11 @@ pub enum ProgressEvent {
         task_id: i64,
         status: String,
     },
+}
+
+/// What deleting stored earlier states freed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Freed {
+    pub photos: u64,
+    pub bytes: u64,
 }

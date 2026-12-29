@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { store } from '../store.svelte'
+  import { store, unchecked } from '../store.svelte'
   import { getVariant, imageTimeline } from '../api'
-  import { dateLabel, type Image } from '../types'
+  import { REVIEW, dateLabel, type Image } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Thumb from '../ui/Thumb.svelte'
   import Spinner from '../ui/Spinner.svelte'
   import Crop from './Crop.svelte'
   import FaceLayer from './FaceLayer.svelte'
+  import Review from './Review.svelte'
   import Split from './Split.svelte'
 
   type Variant = 'source' | 'organized' | 'enhanced'
@@ -14,6 +15,8 @@
   const image = $derived(store.focused)
   let variant = $state<Variant>('source')
   let url = $state<string | null>(null)
+  /// The photo, or the back, that `url` shows: the last one until the next is loaded.
+  let shownId = $state<number | null>(null)
   let beforeUrl = $state<string | null>(null)
   let loadingImg = $state(false)
   let comparing = $state(false)
@@ -50,6 +53,9 @@
   // Faces are found on the archive copy, so only a photo that has one can show them,
   // and only that copy, not the scan, is drawn on.
   const hasFaces = $derived(!!image?.organized_path && image.parts === 0 && image.back_of == null && !flipped)
+  const reviewing = $derived(store.reviewing)
+  // Only what is on the screen can be judged, not the photo that is still loading.
+  const ready = $derived(!!image && shownId === image.id && !loadingImg)
   const showingFaces = $derived(store.showFaces && hasFaces && variant !== 'source' && !comparing && !peeking)
 
   // Reload the preview whenever the focused photo or its files change. The back
@@ -84,21 +90,55 @@
     void load(img.id, shown ?? img.id)
   })
 
+  // A review goes through photo after photo, and a big TIFF takes a second or two
+  // to be read, so the next one is read while this one is looked at.
+  let ahead: { key: string; url: Promise<string> } | null = null
+  const aheadKey = (img: Image, v: Variant) => `${img.id}:${v}:${img.updated_at}:${store.thumbVersion}`
+
+  function dropAhead() {
+    ahead?.url.then((u) => URL.revokeObjectURL(u)).catch(() => {})
+    ahead = null
+  }
+
+  function readAhead(id: number) {
+    const next = reviewing ? store.nextUnchecked(id) : undefined
+    if (!next) return dropAhead()
+    const v = bestVariant(next)
+    const key = aheadKey(next, v)
+    if (ahead?.key === key) return
+    dropAhead()
+    const url = getVariant(next.id, v)
+    // Tried again, and reported, once the photo is looked at.
+    url.catch(() => {})
+    ahead = { key, url }
+  }
+
+  function read(id: number, shown: number) {
+    if (shown !== id) return getVariant(shown, 'source')
+    const img = store.focused
+    if (!ahead || !img || img.id !== id || ahead.key !== aheadKey(img, variant)) return getVariant(id, variant)
+    const url = ahead.url
+    ahead = null
+    return url.catch(() => getVariant(id, variant))
+  }
+
   let loading = 0
   async function load(id: number, shown: number) {
     const mine = ++loading
     loadingImg = true
     try {
-      const [next, t] = await Promise.all([getVariant(shown, shown === id ? variant : 'source'), imageTimeline(id)])
+      const [next, t] = await Promise.all([read(id, shown), imageTimeline(id)])
       if (store.focusedId !== id || mine !== loading) return URL.revokeObjectURL(next)
       if (url) URL.revokeObjectURL(url)
       url = next
+      shownId = shown
       snap = {
         pos: t.pos,
         max: t.steps.length,
         back: t.pos === 1 ? t.base_available : !!t.steps.find((s) => s.seq === t.pos - 1)?.available,
       }
       if (comparing) await loadBefore(id)
+      readAhead(id)
     } catch (e) {
       store.fail(e)
     } finally {
@@ -213,6 +253,28 @@
     store.showFaces = false
   })
 
+  // Whichever way a review is left, it ends here.
+  $effect(() => {
+    if (reviewing)
+      return () => {
+        dropAhead()
+        // Not right here: while an effect is torn down, the store still reads as it was before.
+        queueMicrotask(() => store.reviewClosed())
+      }
+  })
+
+  function reviewKey(e: KeyboardEvent) {
+    if (!reviewing || e.ctrlKey || e.metaKey || e.altKey) return false
+    const key = e.key.toLowerCase()
+    if (key === 'enter') {
+      if (!e.repeat && !store.images.some(unchecked)) store.view = 'grid'
+    } else if (key === 'g' || key === 'w') {
+      // A key held down must not mark one photo after the other.
+      if (!e.repeat && ready) store.mark(key === 'g' ? 'good' : 'redo')
+    } else return false
+    return true
+  }
+
   function history(redo: boolean) {
     if (image && !flipped) store.undoRedo(image.id, redo)
   }
@@ -224,7 +286,8 @@
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
       if (store.settingsOpen || store.shortcutsOpen || store.confirmRequest || store.menu) return
       const mod = e.ctrlKey || e.metaKey
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      if (reviewKey(e)) e.preventDefault()
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
         store.step(1)
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
@@ -266,8 +329,13 @@
 
 <div class="@container flex h-full min-w-0 flex-col">
   <div class="flex h-11 shrink-0 items-center gap-2 border-b border-line px-2">
-    <button class="btn-sm" disabled={store.editing} onclick={() => (store.view = 'grid')} title="Back to grid (Esc)">
-      <Icon name="arrowLeft" size={13} />Grid
+    <button
+      class="btn-sm"
+      disabled={store.editing}
+      onclick={() => (store.view = 'grid')}
+      title={reviewing ? 'Leave the review; the marks stay, and the undo copies of good photos are deleted (Esc)' : 'Back to grid (Esc)'}
+    >
+      <Icon name="arrowLeft" size={13} />{reviewing ? 'Leave' : 'Grid'}
     </button>
     {#if image}
       <span class="min-w-0 truncate px-1 text-[13px] font-medium text-ink" title={image.source_path}>
@@ -489,6 +557,8 @@
     {/if}
   </div>
 
+  {#if reviewing && !store.editing}<Review {ready} />{/if}
+
   <div
     bind:this={stripEl}
     data-thumb-root
@@ -505,6 +575,15 @@
         title={img.title ?? img.filename}
       >
         <Thumb id={img.id} />
+        {#if reviewing && img.review}
+          <span
+            class="absolute right-0.5 bottom-0.5 grid h-[18px] w-[18px] place-items-center rounded-full"
+            style="background: var(--color-surface); color: {REVIEW[img.review].color};"
+            title={REVIEW[img.review].label}
+          >
+            <Icon name={REVIEW[img.review].icon} size={12} stroke={2.4} />
+          </span>
+        {/if}
       </button>
     {/each}
     {#if store.hasMore}

@@ -66,6 +66,21 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   again), while a single photo you pick yourself is always colourized. It runs after the scan-line repair and
   before the faces.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
+- **Review the results.** A photo that is filed or restored waits under *To check* in the sidebar until somebody has
+  looked at it. Press <kbd>V</kbd>, or *Review* in the message at the end of a batch, to step through them in the
+  large view: <kbd>G</kbd> marks a photo good, <kbd>W</kbd> to redo, and each goes on to the next one without a mark.
+  <kbd>←</kbd> goes back to mark one differently, <kbd>→</kbd> skips one, and everything else works as usual, such as
+  <kbd>C</kbd> to compare with the scan, <kbd>X</kbd> to crop or a date in the inspector. Leaving halfway keeps the
+  marks. *To redo* in the sidebar lists what needs another go. A mark is about the picture as it is now: any step,
+  turn, crop, undo or redo takes it off again and the photo is back under *To check*, while its date, caption,
+  people, place, folder and file format can change without that. Right-click to mark a selection, or to take
+  the marks off.
+- **Good photos give their undo copies back.** The undo history takes up far more space than the photo itself.
+  When you leave the review, the app deletes the undo copies of every photo marked good and says how much space
+  that freed. Until then a wrong mark can be changed. Photos marked with a right-click, or in a review that was cut
+  off by closing the app, follow the next time you leave a review or start the app. The photo and the list of its
+  steps stay as they are, but those steps can no longer be undone; *Start over* still works, and a later edit can be
+  undone again. Photos to redo or to check keep everything, and so does one whose archive file is missing or damaged.
 - The AI models are downloaded once on first use (about 1 GB for all seven) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
@@ -107,8 +122,10 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
 - *Remove dust* looks for what dust on a slide looks like: small dark specks and thin hairs, neutral in colour, on
   a calm part of the picture such as sky, a wall or skin. The hole is filled with a copy of the picture right next to
   it, grain included. In busy parts (leaves, grass, patterned clothes) a speck cannot be told from the picture, so
-  nothing is touched there, and moles and freckles are meant to stay. If the scanner offers infrared cleaning
-  (Digital ICE), use it: it also sees the dust in the busy parts, though not on Kodachrome or black-and-white film.
+  nothing is touched there, and moles and freckles are meant to stay. Film grain is measured and told apart from
+  such parts, so dust also goes on grainy film; only specks about as small or as faint as the grain itself stay. If
+  the scanner offers infrared cleaning (Digital ICE), use it: it also sees the dust in the busy parts, though not on
+  Kodachrome or black-and-white film.
 - A slide scanned back to front is put right with *Mirror* (<kbd>M</kbd>), for one photo or a selection. It is one
   step in the history and can be undone.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
@@ -292,9 +309,9 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 | **PNG** | Lossless too, and opens everywhere. |
 
 - **Disk space.** TIFF and PNG files are several times the size of the JPEG (about 1.5× for a grainy print,
-  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format. A scan
-  with 16 bits makes files twice the size of its 8-bit version or more, as the extra bits are mostly the
-  scanner's noise, which does not compress.
+  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format until the
+  photo is marked good. A scan with 16 bits makes files twice the size of its 8-bit version or more, as the extra
+  bits are mostly the scanner's noise, which does not compress.
 - **It applies to photos filed from now on.** Photos already in the archive keep their format, also when a
   date change moves them. *Convert N photos to …* in the same place writes them again in the chosen format
   from how they look now, removes the old file and keeps every step: older undo states stay as they were
@@ -457,6 +474,7 @@ uses the HEVC video codec, which is covered by patents; the decoders do not come
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
+| <kbd>V</kbd> | Review the results nobody has checked; then <kbd>G</kbd> good, <kbd>W</kbd> to redo, <kbd>Esc</kbd> leaves |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo the last step |
 | <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Space</kbd>, <kbd>Shift</kbd>+arrows | Select |
 | <kbd>/</kbd> | Search |
@@ -489,7 +507,7 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view (crop and split by hand, face outlines), duplicates, unnamed faces, archive check
+  lib/views/           grid, large view (crop and split by hand, face outlines, review), duplicates, unnamed faces, archive check
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles

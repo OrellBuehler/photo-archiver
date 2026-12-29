@@ -6,7 +6,7 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::dates::{PhotoDate, Precision};
 use crate::models::{
-    FilterCountItem, FilterCounts, ImageFilters, ImageRecord, TaskRecord, TimelineStep,
+    FilterCountItem, FilterCounts, ImageFilters, ImageRecord, Review, TaskRecord, TimelineStep,
 };
 use crate::people;
 use crate::places::{self, Place};
@@ -168,6 +168,8 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS face_crops (
        face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
        jpeg BLOB NOT NULL)",
+    // What the check of a photo as it is now came to: good or redo, or not checked yet.
+    "ALTER TABLE images ADD COLUMN review TEXT",
 ];
 
 /// True for a scan that was split: the photos cut from it stand in for it.
@@ -183,6 +185,13 @@ macro_rules! is_split {
 macro_rules! hidden {
     () => {
         concat!("(", is_split!(), " OR images.back_of IS NOT NULL)")
+    };
+}
+
+/// True for a filed photo nobody has checked. One that failed is not a result yet.
+macro_rules! unchecked {
+    () => {
+        "(images.review IS NULL AND images.organized_path IS NOT NULL AND images.status <> 'failed')"
     };
 }
 
@@ -276,6 +285,21 @@ fn apply_filters(qb: &mut QueryBuilder<Sqlite>, f: &ImageFilters) {
     }
     if let Some(s) = &f.status {
         qb.push(" AND status = ").push_bind(s.clone());
+    }
+    match f.review.as_deref() {
+        Some("todo") => {
+            qb.push(" AND ").push(unchecked!());
+        }
+        Some(mark) => {
+            qb.push(" AND review = ").push_bind(mark.to_string());
+        }
+        None => {}
+    }
+    if let Some(ids) = &f.ids {
+        // One value however many photos: a query takes a limited number of them.
+        qb.push(" AND images.id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::json!(ids).to_string())
+            .push("))");
     }
     if let Some(folder) = &f.folder {
         qb.push(" AND folder = ").push_bind(folder.clone());
@@ -459,6 +483,20 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
     .map(|(s, c)| FilterCountItem { value: s, count: c })
     .collect();
 
+    let reviews: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
+        "SELECT COALESCE(review, 'todo') AS mark, COUNT(*) FROM images
+         WHERE (review IS NOT NULL OR ",
+        unchecked!(),
+        ") AND NOT ",
+        hidden!(),
+        " GROUP BY mark"
+    ))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(s, c)| FilterCountItem { value: s, count: c })
+    .collect();
+
     let steps: Vec<FilterCountItem> = sqlx::query_as::<_, (String, i64)>(concat!(
         "SELECT step, COUNT(DISTINCT image_id) FROM image_history
          JOIN images ON images.id = image_history.image_id
@@ -518,6 +556,7 @@ pub async fn image_stats(pool: &SqlitePool, f: &ImageFilters) -> Result<FilterCo
         years,
         months,
         statuses,
+        reviews,
         steps,
         folders,
         people,
@@ -742,7 +781,7 @@ pub async fn set_image_failed(pool: &SqlitePool, id: i64, error: &str) -> Result
 pub async fn clear_image_files(pool: &SqlitePool, id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE images SET organized_path = NULL, enhanced_path = NULL, history_pos = 0,
-           status = 'new', error = NULL, updated_at = datetime('now') WHERE id = ?",
+           status = 'new', error = NULL, review = NULL, updated_at = datetime('now') WHERE id = ?",
     )
     .bind(id)
     .execute(pool)
@@ -832,11 +871,14 @@ pub async fn set_image_organized(pool: &SqlitePool, id: i64, path: &str) -> Resu
 }
 
 pub async fn set_image_enhanced(pool: &SqlitePool, id: i64, path: &str) -> Result<()> {
-    sqlx::query("UPDATE images SET enhanced_path = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(path)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE images SET enhanced_path = ?, review = NULL, updated_at = datetime('now')
+         WHERE id = ?",
+    )
+    .bind(path)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -847,6 +889,30 @@ pub async fn clear_image_enhanced(pool: &SqlitePool, id: i64) -> Result<()> {
     .bind(id)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Say how these photos came out, or that they are not checked. Only a photo that
+/// is filed has a result to check. Returns how many were marked.
+pub async fn set_review(pool: &SqlitePool, ids: &[i64], review: Option<Review>) -> Result<u64> {
+    let marked = sqlx::query(concat!(
+        "UPDATE images SET review = ? WHERE id IN (SELECT value FROM json_each(?))
+           AND organized_path IS NOT NULL AND NOT ",
+        hidden!()
+    ))
+    .bind(review.map(Review::as_str))
+    .bind(serde_json::json!(ids).to_string())
+    .execute(pool)
+    .await?;
+    Ok(marked.rows_affected())
+}
+
+/// The picture is not the one that was checked any more.
+pub async fn forget_review(pool: &SqlitePool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE images SET review = NULL WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -1355,6 +1421,28 @@ pub async fn clear_snapshot_paths(pool: &SqlitePool, image_id: i64) -> Result<Ve
         .execute(pool)
         .await?;
     Ok(paths)
+}
+
+/// Photos marked good that still have stored states, with their archive copies.
+pub async fn good_with_snapshots(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, organized_path FROM images
+         WHERE review = 'good' AND organized_path IS NOT NULL AND EXISTS (
+           SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.path != '')
+         ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn is_good(pool: &SqlitePool, id: i64) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT 1 FROM images WHERE id = ? AND review = 'good'")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .is_some_and(|n: i64| n == 1),
+    )
 }
 
 pub async fn set_snapshot_path(

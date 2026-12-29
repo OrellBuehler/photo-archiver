@@ -11,7 +11,9 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::db;
-use crate::imaging::{keeps_depth, open_oriented_photo, save_photo, ArchiveFormat};
+use crate::imaging::{keeps_depth, open_oriented_photo, save_photo, verify, ArchiveFormat};
+use crate::models::Freed;
+use crate::pipeline::COLORIZE_SKIPPED;
 use crate::state::AppState;
 
 fn snap_rel(image_id: i64, seq: i64, organized_abs: &Path) -> String {
@@ -68,27 +70,68 @@ pub async fn ensure_base(state: &AppState, image_id: i64, organized_abs: &Path) 
 }
 
 /// Delete every stored state of an image, keeping only the file as it is now.
-/// The step labels stay so the photo keeps its status.
-pub async fn clear(state: &AppState, image_id: i64) -> Result<()> {
+/// The step labels stay so the photo keeps its status. Returns the bytes freed.
+pub async fn clear(state: &AppState, image_id: i64) -> Result<u64> {
     let output_dir = state.output_dir();
     let pos = db::get_history_pos(&state.db, image_id).await?;
     let mut paths = db::take_snapshots_after(&state.db, image_id, pos).await?;
     paths.extend(db::clear_snapshot_paths(&state.db, image_id).await?);
+    let mut freed = 0;
     for p in paths {
-        let _ = std::fs::remove_file(output_dir.join(p));
+        let abs = output_dir.join(p);
+        let len = std::fs::metadata(&abs).map_or(0, |m| m.len());
+        if std::fs::remove_file(&abs).is_ok() {
+            freed += len;
+        }
     }
     let _ = std::fs::remove_dir(output_dir.join(format!(".snapshots/{image_id}")));
-    Ok(())
+    Ok(freed)
+}
+
+/// `clear` every photo that is marked good. One whose archive copy is gone or
+/// damaged keeps its stored states: they may be all that is left of it.
+pub async fn clear_good(state: &AppState) -> Result<Freed> {
+    let output_dir = state.output_dir();
+    let mut total = Freed::default();
+    for (id, rel) in db::good_with_snapshots(&state.db).await? {
+        if state.is_busy(id) {
+            continue;
+        }
+        let abs = output_dir.join(&rel);
+        let checked = tauri::async_runtime::spawn_blocking(move || verify(&abs)).await;
+        if let Err(e) = checked.map_err(anyhow::Error::from).and_then(|r| r) {
+            log::warn!("the undo copies of image {id} stay, {rel} is missing or damaged: {e}");
+            continue;
+        }
+        // It may have been edited, and so lost the mark, while the copy was read.
+        if state.is_busy(id) || !db::is_good(&state.db, id).await? {
+            continue;
+        }
+        total.bytes += clear(state, id).await?;
+        total.photos += 1;
+    }
+    if total.photos > 0 {
+        log::info!(
+            "deleted the undo copies of {} good photos, {} bytes",
+            total.photos,
+            total.bytes
+        );
+    }
+    Ok(total)
 }
 
 /// Append a snapshot of the current organized file as the new tip, discarding
-/// any redo branch above the current position.
+/// any redo branch above the current position. The file is a new result, so what
+/// its check came to before no longer holds.
 pub async fn record(
     state: &AppState,
     image_id: i64,
     label: &str,
     organized_abs: &Path,
 ) -> Result<()> {
+    if label != COLORIZE_SKIPPED {
+        db::forget_review(&state.db, image_id).await?;
+    }
     let output_dir = state.output_dir();
     let pos = db::get_history_pos(&state.db, image_id).await?;
     for p in db::take_snapshots_after(&state.db, image_id, pos)
