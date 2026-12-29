@@ -2,6 +2,7 @@ use std::f32::consts::TAU;
 
 use image::{GrayImage, Luma, Pixel, Rgb, RgbImage};
 use imageproc::filter::{box_filter, gaussian_blur_f32, median_filter};
+use imageproc::map::map_pixels;
 use imageproc::region_labelling::{connected_components, Connectivity};
 use rayon::prelude::*;
 
@@ -9,11 +10,20 @@ use super::{Buf, Channel};
 
 const PER_REACH: f32 = 160.0;
 const REACH: (f32, f32) = (6.0, 40.0);
-const SEED: f32 = 4.5;
+const SEED: f32 = 5.0;
+const GRAINY: (f32, f32) = (1.5, 2.0);
 const SPREAD: f32 = 0.5;
 const FLOOR: f32 = 5.0;
 const CALM: f32 = 2.2;
-const CALM_LIMIT: (f32, f32) = (2.0, 4.0);
+const CALM_LIMIT: (f32, f32) = (2.0, 3.5);
+const SMOOTH: (f32, f32) = (0.5, 0.6);
+const SMOOTH_LIMIT: (f32, f32) = (0.8, 15.0);
+const FINE: f32 = 1.0;
+const GRAIN_SLACK: f32 = 1.15;
+const GRAIN_SPREAD: f32 = 1.1;
+const USUAL_GRAIN: (f32, f32) = (1.2, 3.7);
+const COARSEST: f32 = 1.6;
+const GRAINLESS: f32 = 0.2;
 const DETAIL_CAP: u8 = 12;
 const DETAIL_SCALE: u8 = 16;
 const DETAIL_BLOCK: u32 = 4;
@@ -24,6 +34,10 @@ const TINT: f32 = 0.9;
 const SKIN_TINT: f32 = 0.4;
 const LIGHT_TINT: f32 = 0.75;
 const LONGEST: f32 = 9.0;
+const SHORT: f32 = 0.5;
+const SLIM: f32 = 3.5;
+const FAINT: f32 = 0.25;
+const GOES_ON: f32 = 0.65;
 const RING_GAP: f32 = 2.0;
 const LIGHT_BED: f32 = 70.0;
 const LIGHT_CONTRAST: f32 = 1.6;
@@ -74,6 +88,8 @@ struct Scene<'a> {
     photo: &'a RgbImage,
     gray: GrayImage,
     detail: Small,
+    fine: Small,
+    coarse: f32,
     limit: f32,
     reach: f32,
 }
@@ -111,7 +127,7 @@ fn backdrop(gray: &GrayImage, reach: f32) -> Small {
     }
 }
 
-fn detail(gray: &GrayImage, backdrop: &Small, reach: f32) -> Small {
+fn detail(gray: &GrayImage, bed: impl Fn(u32, u32) -> f32 + Sync, reach: f32) -> Small {
     let (w, h) = gray.dimensions();
     let mut off = GrayImage::new(w, h);
     off.par_chunks_mut(w as usize)
@@ -119,7 +135,7 @@ fn detail(gray: &GrayImage, backdrop: &Small, reach: f32) -> Small {
         .for_each(|(y, row)| {
             for (x, v) in row.iter_mut().enumerate() {
                 let (x, y) = (x as u32, y as u32);
-                let d = (backdrop.at(x, y) - gray.get_pixel(x, y)[0] as f32).abs();
+                let d = (bed(x, y) - gray.get_pixel(x, y)[0] as f32).abs();
                 *v = (d.min(DETAIL_CAP as f32) * DETAIL_SCALE as f32) as u8;
             }
         });
@@ -129,6 +145,38 @@ fn detail(gray: &GrayImage, backdrop: &Small, reach: f32) -> Small {
         w,
         h,
     }
+}
+
+fn fine(gray: &GrayImage, reach: f32) -> Small {
+    let exact = map_pixels(gray, |p| Luma([p[0] as f32]));
+    let soft = gaussian_blur_f32(&exact, FINE);
+    detail(gray, |x, y| soft.get_pixel(x, y)[0], reach)
+}
+
+fn levels(small: &Small) -> Vec<f32> {
+    let level = |&v: &u8| v as f32 / DETAIL_SCALE as f32;
+    small.img.iter().map(level).collect()
+}
+
+fn low(values: &mut [f32], q: f32) -> f32 {
+    let at = (values.len() as f32 * q) as usize;
+    *values.select_nth_unstable_by(at, f32::total_cmp).1
+}
+
+fn coarseness(detail: &Small, fine: &Small, rough: f32, smooth: f32) -> f32 {
+    let mut ratios: Vec<f32> = levels(detail)
+        .into_iter()
+        .zip(levels(fine))
+        .filter(|&(_, f)| f >= rough.max(GRAINLESS))
+        .map(|(d, f)| d / f)
+        .collect();
+    if ratios.is_empty() {
+        return 0.0;
+    }
+    let least = low(&mut ratios, 0.02);
+    let sure = low(&mut ratios, 0.1) < GRAIN_SPREAD * least;
+    let usual = USUAL_GRAIN.1 / smooth.hypot(USUAL_GRAIN.0);
+    (GRAIN_SLACK * least).min(if sure { COARSEST * usual } else { usual })
 }
 
 fn marks(labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>, seeds: &GrayImage) -> Vec<Mark> {
@@ -236,6 +284,56 @@ impl Window {
 }
 
 impl Scene<'_> {
+    fn goes_on(&self, spots: &[(f32, f32)], thick: f32, contrast: f32) -> bool {
+        let n = spots.len() as f32;
+        let mid = |s: &[(f32, f32)]| {
+            let (x, y) = s.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+            (x / s.len() as f32, y / s.len() as f32)
+        };
+        let (cx, cy) = mid(spots);
+        let (mut xx, mut xy, mut yy) = (0f32, 0f32, 0f32);
+        for (x, y) in spots {
+            let (dx, dy) = (x - cx, y - cy);
+            xx += dx * dx / n;
+            xy += dx * dy / n;
+            yy += dy * dy / n;
+        }
+        let (sin, cos) = (0.5 * (2.0 * xy).atan2(xx - yy)).sin_cos();
+        let level = |x: f32, y: f32| {
+            let (w, h) = self.gray.dimensions();
+            let inside = x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32;
+            inside.then(|| self.gray.get_pixel(x as u32, y as u32)[0] as f32)
+        };
+        [1.0, -1.0].into_iter().any(|way| {
+            let along = |p: &(f32, f32)| ((p.0 - cx) * cos + (p.1 - cy) * sin) * way;
+            let end = spots.iter().map(along).fold(f32::MIN, f32::max);
+            let part = |from: f32, to: f32| {
+                let near = |p: &&(f32, f32)| (from..=to).contains(&(end - along(p)));
+                mid(&spots.iter().filter(near).copied().collect::<Vec<_>>())
+            };
+            let (tip, back) = (part(0.0, 0.1 * self.reach), part(0.0, 0.8 * self.reach));
+            let heading = (tip.1 - back.1).atan2(tip.0 - back.0);
+            (-3..=3).any(|turn| {
+                let (sin, cos) = (heading + turn as f32 * 0.08).sin_cos();
+                let aside = thick + 0.2 * self.reach;
+                let (mut dark, mut count) = (0f32, 0f32);
+                for step in (0.3 * self.reach) as u32..(1.3 * self.reach) as u32 {
+                    let (x, y) = (tip.0 + step as f32 * cos, tip.1 + step as f32 * sin);
+                    let beside = |by: f32| level(x - by * sin, y + by * cos);
+                    if let (Some(on), Some(a), Some(b)) =
+                        (level(x, y), beside(aside), beside(-aside))
+                    {
+                        count += 1.0;
+                        if ((a + b) / 2.0 - on) / contrast > FAINT {
+                            dark += 1.0;
+                        }
+                    }
+                }
+                dark > GOES_ON * count.max(1.0)
+            })
+        })
+    }
+
     fn is_dust(
         &self,
         id: u32,
@@ -255,7 +353,12 @@ impl Scene<'_> {
         {
             return false;
         }
-        if self.detail.at(m.x0 + bw / 2, m.y0 + bh / 2) / DETAIL_SCALE as f32 > self.limit {
+        let (x, y) = (m.x0 + bw / 2, m.y0 + bh / 2);
+        let grain = self.coarse * self.fine.at(x, y);
+        let texture = (self.detail.at(x, y).powi(2) - grain.powi(2))
+            .max(0.0)
+            .sqrt();
+        if texture / DETAIL_SCALE as f32 > self.limit {
             return false;
         }
 
@@ -317,6 +420,17 @@ impl Scene<'_> {
         let need = if dark { 1.0 } else { LIGHT_CONTRAST };
         if contrast < need * FLOOR || contrast < need * CONTRAST * rough {
             return false;
+        }
+
+        if length > SHORT * self.reach && length > SLIM * thick {
+            let spots: Vec<_> = window
+                .spots()
+                .filter(|s| s.2 == 0.0)
+                .map(|(x, y, _)| (x as f32, y as f32))
+                .collect();
+            if self.goes_on(&spots, thick, contrast * sign) {
+                return false;
+            }
         }
 
         let stray = around
@@ -423,15 +537,20 @@ pub(super) fn find(photo: &RgbImage) -> Vec<Patch> {
     let reach = (w.max(h) as f32 / PER_REACH).clamp(REACH.0, REACH.1);
     let plain = image::imageops::grayscale(photo);
     let backdrop = backdrop(&plain, reach);
-    let detail = detail(&plain, &backdrop, reach);
-    let gray = gaussian_blur_f32(&plain, 0.8);
-    let mut levels = detail.img.as_raw().clone();
-    let at = levels.len() / 5;
-    let quiet = *levels.select_nth_unstable(at).1 as f32 / DETAIL_SCALE as f32;
+    let fine = fine(&plain, reach);
+    let rough = low(&mut levels(&fine), 0.2);
+    let most = (reach / SMOOTH_LIMIT.1).max(SMOOTH_LIMIT.0);
+    let smooth = (SMOOTH.0 + SMOOTH.1 * rough).clamp(SMOOTH_LIMIT.0, most);
+    let gray = gaussian_blur_f32(&plain, smooth);
+    let detail = detail(&gray, |x, y| backdrop.at(x, y), reach);
+    let quiet = low(&mut levels(&detail), 0.2);
+    let coarse = coarseness(&detail, &fine, rough, smooth);
     let scene = Scene {
         photo,
         gray,
         detail,
+        fine,
+        coarse,
         limit: (CALM * quiet).clamp(CALM_LIMIT.0, CALM_LIMIT.1),
         reach,
     };
@@ -452,7 +571,8 @@ pub(super) fn find(photo: &RgbImage) -> Vec<Patch> {
                         continue;
                     }
                     let noise = scene.detail.at(x, y) / DETAIL_SCALE as f32;
-                    let need = (SEED * noise).max(FLOOR);
+                    let grainy = (noise - GRAINY.0).max(0.0) * GRAINY.1;
+                    let need = (SEED * noise + grainy).max(FLOOR);
                     *v = match d {
                         d if d > need => 255,
                         d if d > SPREAD * need => 128,
@@ -565,9 +685,15 @@ mod tests {
         (n >> 28) as f32 - 7.5
     }
 
+    const STRONG: f32 = 6.0;
+
     fn film(base: impl Fn(u32, u32) -> [f32; 3]) -> RgbImage {
+        film_with(1.5, base)
+    }
+
+    fn film_with(strength: f32, base: impl Fn(u32, u32) -> [f32; 3]) -> RgbImage {
         let raw = RgbImage::from_fn(SIZE.0, SIZE.1, |x, y| {
-            Rgb(base(x, y).map(|v| (v + 1.5 * grain(x, y)).clamp(0.0, 255.0) as u8))
+            Rgb(base(x, y).map(|v| (v + strength * grain(x, y)).clamp(0.0, 255.0) as u8))
         });
         image::imageops::fast_blur(&raw, 0.8)
     }
@@ -641,19 +767,63 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_picture_itself_is_left_alone() {
-        let poles = film(|x, y| match (x % 200, y) {
+    fn poles(x: u32, y: u32) -> [f32; 3] {
+        match (x % 200, y) {
             (0..=5, 400..) => [40.0, 35.0, 30.0],
             _ => sky(x, y),
-        });
-        assert!(find(&poles).is_empty(), "poles against the sky");
+        }
+    }
 
-        let leaves = film(|x, y| {
-            let v = ((x as f32 / 7.0).sin() * (y as f32 / 9.0).cos()) * 60.0;
-            [80.0 + v, 100.0 + v, 60.0 + v]
-        });
-        assert!(find(&leaves).is_empty(), "foliage");
+    fn leaves(x: u32, y: u32) -> [f32; 3] {
+        let v = ((x as f32 / 7.0).sin() * (y as f32 / 9.0).cos()) * 60.0;
+        [80.0 + v, 100.0 + v, 60.0 + v]
+    }
+
+    fn thicket(x: u32, y: u32) -> [f32; 3] {
+        let (x, y) = (x as f32, y as f32);
+        let v =
+            (x / 9.0 + 3.0 * (y / 41.0).sin()).sin() * (y / 11.0 + 3.0 * (x / 37.0).sin()).cos();
+        let v = 70.0 * (v.abs() - 0.3).max(0.0) * v.signum();
+        [70.0 + v, 90.0 + v, 60.0 + v]
+    }
+
+    fn wire(x: u32, y: u32) -> [f32; 3] {
+        let hangs = 400.0 + (x as f32 / 1600.0 - 0.5).powi(2) * 300.0;
+        let on = (2.0 - (y as f32 - hangs).abs()).clamp(0.0, 1.0);
+        sky(x, y).map(|v| v * (1.0 - 0.3 * on))
+    }
+
+    #[test]
+    fn the_picture_itself_is_left_alone() {
+        for strength in [1.5, STRONG] {
+            for (name, scene) in [
+                ("poles against the sky", poles as fn(u32, u32) -> [f32; 3]),
+                ("foliage", leaves),
+                ("a thicket", thicket),
+                ("a wire", wire),
+            ] {
+                let found = find(&film_with(strength, scene)).len();
+                assert_eq!(found, 0, "{name}, grain {strength}");
+            }
+        }
+    }
+
+    #[test]
+    fn strong_grain_does_not_hide_the_dust() {
+        let clean = film_with(STRONG, sky);
+        assert!(find(&clean).len() < 3, "grain is not dust");
+        let mut dirty = clean.clone();
+        let marks: Vec<GrayImage> = (0..12)
+            .map(|i| {
+                let at = disc(150.0 + 110.0 * i as f32, 500.0, 2.5 + 0.25 * i as f32);
+                stain(&mut dirty, [0.3; 3], at)
+            })
+            .collect();
+        let out = fill(&dirty, &find(&dirty));
+        for (i, mark) in marks.iter().enumerate() {
+            let (before, after) = (apart(&dirty, &clean, mark), apart(&out, &clean, mark));
+            assert!(after < 0.5 * before, "{i}: {before} -> {after}");
+        }
     }
 
     #[test]

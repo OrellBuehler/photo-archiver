@@ -107,8 +107,10 @@ Scan the film as it is, in colour and without the scanner's own inversion, and t
 - *Remove dust* looks for what dust on a slide looks like: small dark specks and thin hairs, neutral in colour, on
   a calm part of the picture such as sky, a wall or skin. The hole is filled with a copy of the picture right next to
   it, grain included. In busy parts (leaves, grass, patterned clothes) a speck cannot be told from the picture, so
-  nothing is touched there, and moles and freckles are meant to stay. If the scanner offers infrared cleaning
-  (Digital ICE), use it: it also sees the dust in the busy parts, though not on Kodachrome or black-and-white film.
+  nothing is touched there, and moles and freckles are meant to stay. Film grain is measured and told apart from
+  such parts, so dust also goes on grainy film; only specks about as small or as faint as the grain itself stay. If
+  the scanner offers infrared cleaning (Digital ICE), use it: it also sees the dust in the busy parts, though not on
+  Kodachrome or black-and-white film.
 - A slide scanned back to front is put right with *Mirror* (<kbd>M</kbd>), for one photo or a selection. It is one
   step in the history and can be undone.
 - Slides lying apart in a holder are found by *Split* like prints on a bed. A strip of negatives is seen as one
