@@ -75,6 +75,12 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   turn, crop, undo or redo takes it off again and the photo is back under *To check*, while its date, caption,
   people, place, folder and file format can change without that. Right-click to mark a selection, or to take
   the marks off.
+- **Good photos give their undo copies back.** The undo history takes up far more space than the photo itself.
+  When you leave the review, the app deletes the undo copies of every photo marked good and says how much space
+  that freed. Until then a wrong mark can be changed. Photos marked with a right-click, or in a review that was cut
+  off by closing the app, follow the next time you leave a review or start the app. The photo and the list of its
+  steps stay as they are, but those steps can no longer be undone; *Start over* still works, and a later edit can be
+  undone again. Photos to redo or to check keep everything, and so does one whose archive file is missing or damaged.
 - The AI models are downloaded once on first use (about 1 GB for all seven) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
@@ -294,9 +300,9 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
 | **PNG** | Lossless too, and opens everywhere. |
 
 - **Disk space.** TIFF and PNG files are several times the size of the JPEG (about 1.5× for a grainy print,
-  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format. A scan
-  with 16 bits makes files twice the size of its 8-bit version or more, as the extra bits are mostly the
-  scanner's noise, which does not compress.
+  4× or more for a clean one), and the undo history keeps a copy of each step in the photo's own format until the
+  photo is marked good. A scan with 16 bits makes files twice the size of its 8-bit version or more, as the extra
+  bits are mostly the scanner's noise, which does not compress.
 - **It applies to photos filed from now on.** Photos already in the archive keep their format, also when a
   date change moves them. *Convert N photos to …* in the same place writes them again in the chosen format
   from how they look now, removes the old file and keeps every step: older undo states stay as they were

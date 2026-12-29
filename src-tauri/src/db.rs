@@ -1378,6 +1378,28 @@ pub async fn clear_snapshot_paths(pool: &SqlitePool, image_id: i64) -> Result<Ve
     Ok(paths)
 }
 
+/// Photos marked good that still have stored states, with their archive copies.
+pub async fn good_with_snapshots(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, organized_path FROM images
+         WHERE review = 'good' AND organized_path IS NOT NULL AND EXISTS (
+           SELECT 1 FROM image_snapshots s WHERE s.image_id = images.id AND s.path != '')
+         ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn is_good(pool: &SqlitePool, id: i64) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT 1 FROM images WHERE id = ? AND review = 'good'")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .is_some_and(|n: i64| n == 1),
+    )
+}
+
 pub async fn set_snapshot_path(
     pool: &SqlitePool,
     image_id: i64,

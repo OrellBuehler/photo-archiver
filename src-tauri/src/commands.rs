@@ -10,9 +10,9 @@ use crate::dates::{PhotoDate, Precision};
 use crate::gazetteer;
 use crate::imaging::ArchiveFormat;
 use crate::models::{
-    AppSettings, CropRect, Detection, DuplicateGroup, FilterCountItem, FilterCounts, ImageFilters,
-    ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
-    Rejoin, Review, TaskOut,
+    AppSettings, CropRect, Detection, DuplicateGroup, FilterCountItem, FilterCounts, Freed,
+    ImageFilters, ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus,
+    ProgressEvent, Region, Rejoin, Review, TaskOut,
 };
 use crate::people::{self, People, Renamed};
 use crate::places::{self, Place, Suggestion};
@@ -945,6 +945,12 @@ pub async fn clear_history(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResu
         n += 1;
     }
     Ok(n)
+}
+
+/// Delete the stored earlier states of every photo marked good.
+#[tauri::command]
+pub async fn clean_up_good(state: State<'_, AppState>) -> CmdResult<Freed> {
+    snapshots::clear_good(state.inner()).await.map_err(err)
 }
 
 // ─── Undo / redo (snapshot stack) ──────────────────────────────────────────────
