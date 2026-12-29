@@ -933,8 +933,9 @@ class AppStore {
     if (!ok) return
     try {
       await resetImages(ids)
-      this.bustThumbs()
+      // First what the photos are now: the large view would ask for the copy that is gone.
       await this.refresh()
+      this.bustThumbs()
     } catch (e) {
       this.fail(e)
     }
