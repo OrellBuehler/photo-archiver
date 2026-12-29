@@ -577,7 +577,8 @@ class AppStore {
     const prevIdx = this.images.findIndex((i) => i.id === this.focusedId)
     try {
       const [list, counts, ids] = await Promise.all([
-        listImages(this.filters, 1, this.loadedPages * PAGE),
+        // All of a review at once: what is left to check is counted from the list.
+        listImages(this.filters, 1, Math.max(this.loadedPages * PAGE, this.filters.ids?.length ?? 0)),
         imageStats(this.filters),
         this.selected.size > 1 ? listImageIds(this.filters) : null,
       ])
@@ -793,7 +794,6 @@ class AppStore {
       this.marked.clear()
       this.view = 'grid'
       this.applyFilters({ year_unknown: false, sort: this.sort, ids })
-      this.loadedPages = Math.ceil(ids.length / PAGE)
       this.focusedId = first
       await this.refresh()
       if (this.images.some((i) => i.id === first)) this.openLoupe(first)
@@ -819,11 +819,11 @@ class AppStore {
       if (now) now.review = r
     }
     show(review)
+    this.marked.add(id)
     const next = this.nextUnchecked(id)
     if (next) this.click(next.id)
     try {
       await setReview([id], review)
-      this.marked.add(id)
       // A list asked for before the mark was stored may have come in since.
       show(review)
       if (this.loading) await this.refresh()
@@ -949,8 +949,9 @@ class AppStore {
     if (!ok) return
     try {
       await resetImages(ids)
-      this.bustThumbs()
+      // First what the photos are now: the large view would ask for the copy that is gone.
       await this.refresh()
+      this.bustThumbs()
     } catch (e) {
       this.fail(e)
     }
@@ -1628,7 +1629,7 @@ class AppStore {
     return this.run(ids, ['organize', ...steps], force, (t) => {
       const kept = t.inColour ? ` · ${t.inColour} already in colour, left as they are` : ''
       const done = `${plural(t.completed, 'photo')} done${kept}`
-      const review = t.completed ? { label: 'Review', run: () => this.startReview({ only: ids }) } : undefined
+      const review = t.completed && !this.reviewing ? { label: 'Review', run: () => this.startReview({ only: ids }) } : undefined
       if (t.status === 'cancelled') this.toast(`Stopped · ${t.completed} of ${t.total} done${kept}`, 'info', review)
       else if (t.failed) this.toast(`${done} · ${t.failed} failed`, 'error', review)
       else this.toast(done, 'success', review)
@@ -1878,7 +1879,7 @@ class AppStore {
       if (e.payload) this.fail(e.payload)
       else if (t) {
         const failed = t.failed ? ` · ${t.failed} failed` : ''
-        const review = t.completed ? { label: 'Review', run: () => this.startReview() } : undefined
+        const review = t.completed && !this.reviewing ? { label: 'Review', run: () => this.startReview() } : undefined
         this.toast(`Your agent did ${plural(t.completed, 'photo')}${failed}`, t.failed ? 'error' : 'success', review)
       }
       await this.runEnded(this.focused ?? undefined)
