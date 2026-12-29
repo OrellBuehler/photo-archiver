@@ -292,7 +292,6 @@
       ;(e.currentTarget as HTMLElement).blur()
     }
   }
-
 </script>
 
 <div class="flex h-full flex-col overflow-y-auto">
