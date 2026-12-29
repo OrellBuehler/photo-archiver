@@ -47,7 +47,11 @@ export interface Image {
   back_id: number | null
   /// Quarter turns clockwise a back is shown and filed turned by.
   turn: number
+  /// How the photo came out, once checked as it is now. An edit of the picture clears it.
+  review: Review | null
 }
+
+export type Review = 'good' | 'redo'
 
 export interface ImageFilters {
   year?: number | null
@@ -68,6 +72,10 @@ export interface ImageFilters {
   split?: boolean
   /// Only the photos cut from this scan.
   parent?: number | null
+  /// Photos marked good or to redo, or the filed ones nobody has checked.
+  review?: Review | 'todo' | null
+  /// Only these photos: the ones being reviewed.
+  ids?: number[] | null
 }
 
 export interface TimelineStep {
@@ -165,6 +173,8 @@ export interface FilterCounts {
   years: FilterCountItem[]
   months: FilterCountItem[]
   statuses: FilterCountItem[]
+  /// The filed photos by what their check came to: good, redo or todo.
+  reviews: FilterCountItem[]
   steps: FilterCountItem[]
   folders: FilterCountItem[]
   /// Everyone on a photo, the most photographed first.
@@ -417,6 +427,13 @@ export const STATUS: Record<string, { label: string; color: string; hint: string
   organized: { label: 'Filed', color: 'var(--status-organized)', hint: 'Copied into the archive as scanned' },
   restored: { label: 'Restored', color: 'var(--status-restored)', hint: 'Cleaned up and in the archive' },
   failed: { label: 'Failed', color: 'var(--status-failed)', hint: 'The last restore did not finish' },
+}
+
+// What the check of a restored photo came to.
+export const REVIEW: Record<Review | 'todo', { label: string; icon: string; color: string; hint: string }> = {
+  todo: { label: 'To check', icon: 'eye', color: 'var(--color-ink-dim)', hint: 'In the archive, but nobody has looked at the result yet' },
+  good: { label: 'Good', icon: 'checkCircle', color: 'var(--color-success)', hint: 'Checked: came out well' },
+  redo: { label: 'To redo', icon: 'refresh', color: 'var(--color-warning)', hint: 'Checked: needs another go' },
 }
 
 /// The model keys a step needs downloaded before it can run.

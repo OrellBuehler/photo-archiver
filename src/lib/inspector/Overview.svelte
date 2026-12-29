@@ -28,6 +28,28 @@
         },
       })
     }
+    const unchecked = store.reviewCount('todo')
+    if (unchecked > 0) {
+      out.push({
+        icon: 'eye',
+        tone: 'text-info',
+        title: `${plural(unchecked, 'photo')} to check`,
+        text: 'Step through the results and mark each one good or to redo.',
+        action: 'Review them',
+        run: () => store.startReview(),
+      })
+    }
+    const redo = store.reviewCount('redo')
+    if (redo > 0) {
+      out.push({
+        icon: 'refresh',
+        tone: 'text-warning',
+        title: `${plural(redo, 'photo')} to redo`,
+        text: 'Undo a step, crop by hand or start over. They come back to be checked.',
+        action: 'Show them',
+        run: () => store.show({ review: 'redo' }),
+      })
+    }
     if (store.undated > 0) {
       out.push({
         icon: 'calendarOff',
@@ -47,7 +69,7 @@
         tone: 'text-danger',
         title: `${plural(failed, 'photo')} failed`,
         text: 'See what went wrong and try again.',
-        action: 'Review',
+        action: 'Show them',
         run: () => store.show({ status: 'failed' }),
       })
     }
@@ -91,7 +113,7 @@
         <Icon name="checkCircle" size={16} class="mt-0.5 text-success" />
         <div>
           <p class="text-xs font-medium text-ink">All caught up</p>
-          <p class="mt-0.5 text-[11px] leading-snug text-ink-dim">Every scan is dated and in the archive.</p>
+          <p class="mt-0.5 text-[11px] leading-snug text-ink-dim">Every scan is dated, checked and in the archive.</p>
           <button class="btn-sm mt-2" onclick={() => store.openOutput()}><Icon name="external" size={13} />Open archive folder</button>
         </div>
       </div>
@@ -119,6 +141,7 @@
       <span><span class="kbd">D</span></span><span>Type its date</span>
       <span><span class="kbd">.</span></span><span>Same date as the last one</span>
       <span><span class="kbd">R</span></span><span>Restore</span>
+      <span><span class="kbd">V</span></span><span>Review the results</span>
       <span><span class="kbd">?</span></span><span>All shortcuts</span>
     </div>
   </section>

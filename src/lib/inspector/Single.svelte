@@ -3,7 +3,7 @@
   import { store, type Meta, type MetaField } from '../store.svelte'
   import { archiveDepth, getImage, suggestNames } from '../api'
   import { followTyped, pickPrecision, readYear, type Precision } from '../dates'
-  import { MONTHS, STATUS, dateLabel, plural, type Image, type Suggestion } from '../types'
+  import { MONTHS, REVIEW, STATUS, dateLabel, plural, type Image, type Suggestion } from '../types'
   import Icon from '../ui/Icon.svelte'
   import Badge from '../ui/Badge.svelte'
   import Thumb from '../ui/Thumb.svelte'
@@ -316,6 +316,11 @@
 
   <div class="flex items-center gap-1 px-3 pt-3">
     <span title={st?.hint}><Badge status={image.status} label={st?.label ?? image.status} /></span>
+    {#if image.review}
+      <span class="ml-1 flex items-center gap-1 text-[11px] font-medium" style="color: {REVIEW[image.review].color};" title={REVIEW[image.review].hint}>
+        <Icon name={REVIEW[image.review].icon} size={12} stroke={2.2} />{REVIEW[image.review].label}
+      </span>
+    {/if}
     <div class="ml-auto flex">
       {#if image.parts === 0}
         <button class="icon-btn" title="Rotate left ([)" aria-label="Rotate left" onclick={() => store.rotateTargets(false)}>

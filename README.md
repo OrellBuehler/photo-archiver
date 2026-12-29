@@ -66,6 +66,15 @@ Pick a recipe — *Just file*, *Tidy*, *Restore* or *Everything* — or tick ind
   again), while a single photo you pick yourself is always colourized. It runs after the scan-line repair and
   before the faces.
 - **Undo / redo** per photo, step by step. *Start over* goes back to the scan.
+- **Review the results.** A photo that is filed or restored waits under *To check* in the sidebar until somebody has
+  looked at it. Press <kbd>V</kbd>, or *Review* in the message at the end of a batch, to step through them in the
+  large view: <kbd>G</kbd> marks a photo good, <kbd>W</kbd> to redo, and each goes on to the next one without a mark.
+  <kbd>←</kbd> goes back to mark one differently, <kbd>→</kbd> skips one, and everything else works as usual, such as
+  <kbd>C</kbd> to compare with the scan, <kbd>X</kbd> to crop or a date in the inspector. Leaving halfway keeps the
+  marks. *To redo* in the sidebar lists what needs another go. A mark is about the picture as it is now: any step,
+  turn, crop, undo or redo takes it off again and the photo is back under *To check*, while its date, caption,
+  people, place, folder and file format can change without that. Right-click to mark a selection, or to take
+  the marks off.
 - The AI models are downloaded once on first use (about 1 GB for all seven) and run locally through ONNX Runtime.
   They are the experimental part of the app; the classic steps do not need them. The colourize model is
   [DeOldify](https://github.com/jantic/DeOldify) (MIT), converted to ONNX by
@@ -450,6 +459,7 @@ uses the HEVC video codec, which is covered by patents; the decoders do not come
 | <kbd>X</kbd> | Crop and straighten by hand; then <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels, double-click starts over |
 | <kbd>S</kbd> | Split a scan with several photos; then <kbd>Enter</kbd> splits, <kbd>Esc</kbd> cancels, <kbd>Del</kbd> removes the selected frame |
 | <kbd>C</kbd> / hold <kbd>O</kbd> | Compare with the scan / peek at the scan |
+| <kbd>V</kbd> | Review the results nobody has checked; then <kbd>G</kbd> good, <kbd>W</kbd> to redo, <kbd>Esc</kbd> leaves |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo / redo the last step |
 | <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Space</kbd>, <kbd>Shift</kbd>+arrows | Select |
 | <kbd>/</kbd> | Search |
@@ -482,7 +492,7 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view (crop and split by hand, face outlines), duplicates, unnamed faces
+  lib/views/           grid, large view (crop and split by hand, face outlines, review), duplicates, unnamed faces
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
