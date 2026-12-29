@@ -91,6 +91,17 @@
       ],
     },
     {
+      title: 'Review',
+      items: [
+        [['V'], 'Check the results nobody has looked at yet'],
+        [['G'], 'Good: mark it and go to the next one'],
+        [['W'], 'To redo: mark it and go to the next one'],
+        [['←', '→'], 'Go back to a photo to mark it differently, or skip one'],
+        [['Enter'], 'Finish, once every photo has a mark'],
+        [['Esc'], 'Leave; the marks stay'],
+      ],
+    },
+    {
       title: 'Crop by hand',
       items: [
         [['Enter'], 'Apply the crop'],

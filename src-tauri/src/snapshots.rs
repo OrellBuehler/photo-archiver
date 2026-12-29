@@ -12,6 +12,7 @@ use anyhow::Result;
 
 use crate::db;
 use crate::imaging::{keeps_depth, open_oriented_photo, save_photo, ArchiveFormat};
+use crate::pipeline::COLORIZE_SKIPPED;
 use crate::state::AppState;
 
 fn snap_rel(image_id: i64, seq: i64, organized_abs: &Path) -> String {
@@ -82,13 +83,17 @@ pub async fn clear(state: &AppState, image_id: i64) -> Result<()> {
 }
 
 /// Append a snapshot of the current organized file as the new tip, discarding
-/// any redo branch above the current position.
+/// any redo branch above the current position. The file is a new result, so what
+/// its check came to before no longer holds.
 pub async fn record(
     state: &AppState,
     image_id: i64,
     label: &str,
     organized_abs: &Path,
 ) -> Result<()> {
+    if label != COLORIZE_SKIPPED {
+        db::forget_review(&state.db, image_id).await?;
+    }
     let output_dir = state.output_dir();
     let pos = db::get_history_pos(&state.db, image_id).await?;
     for p in db::take_snapshots_after(&state.db, image_id, pos)

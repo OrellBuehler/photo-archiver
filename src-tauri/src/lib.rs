@@ -180,6 +180,7 @@ pub fn run() {
             commands::move_place,
             commands::rename_place,
             commands::set_folder,
+            commands::set_review,
             commands::undo_image,
             commands::clear_history,
             commands::go_to_step,

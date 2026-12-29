@@ -113,6 +113,8 @@
       store.rotateTargets(true)
     } else if (k === 'm') {
       store.mirrorTargets()
+    } else if (k === 'v') {
+      if (!store.reviewing) store.startReview()
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault()
       store.deleteTargets()

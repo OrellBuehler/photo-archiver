@@ -12,7 +12,7 @@ use crate::imaging::ArchiveFormat;
 use crate::models::{
     AppSettings, CropRect, Detection, DuplicateGroup, FilterCountItem, FilterCounts, ImageFilters,
     ImageListResponse, ImageRecord, ImageTimeline, ModelEvent, ModelStatus, ProgressEvent, Region,
-    Rejoin, TaskOut,
+    Rejoin, Review, TaskOut,
 };
 use crate::people::{self, People, Renamed};
 use crate::places::{self, Place, Suggestion};
@@ -903,6 +903,19 @@ pub async fn set_folder(
     file_in(state.inner(), &ids, folder).await
 }
 
+/// Say how these photos came out, or with no mark that they are not checked.
+#[tauri::command]
+pub async fn set_review(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    review: Option<Review>,
+) -> CmdResult<u64> {
+    if ids.iter().any(|&id| state.is_busy(id)) {
+        return Err(BUSY.into());
+    }
+    db::set_review(&state.db, &ids, review).await.map_err(err)
+}
+
 /// Discard everything made from these scans so they are untouched again.
 #[tauri::command]
 pub async fn reset_images(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<u64> {
@@ -967,6 +980,7 @@ pub(crate) async fn go_to_snapshot(
         db::set_history_pos(&state.db, id, target)
             .await
             .map_err(err)?;
+        db::forget_review(&state.db, id).await.map_err(err)?;
         // The state came back with the date, source and caption it was saved with,
         // and with the faces it had: they are where they were again, or not.
         let regions = crate::faces::regions_of(&state.db, id).await.ok().flatten();
