@@ -183,6 +183,7 @@ pub fn run() {
             commands::set_review,
             commands::undo_image,
             commands::clear_history,
+            commands::clean_up_good,
             commands::go_to_step,
             commands::get_image,
             commands::redo_image,

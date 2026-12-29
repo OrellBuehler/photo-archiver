@@ -333,7 +333,7 @@
       class="btn-sm"
       disabled={store.editing}
       onclick={() => (store.view = 'grid')}
-      title={reviewing ? 'Leave the review; what is marked stays marked (Esc)' : 'Back to grid (Esc)'}
+      title={reviewing ? 'Leave the review; the marks stay, and the undo copies of good photos are deleted (Esc)' : 'Back to grid (Esc)'}
     >
       <Icon name="arrowLeft" size={13} />{reviewing ? 'Leave' : 'Grid'}
     </button>

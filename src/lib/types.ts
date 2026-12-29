@@ -113,6 +113,12 @@ export interface Detection {
   regions: Found[]
 }
 
+/// What deleting stored earlier states freed.
+export interface Freed {
+  photos: number
+  bytes: number
+}
+
 /// The answer to undoing a split. When some photos were worked on, nothing
 /// happens until it is asked again with `force`.
 export interface Rejoin {
@@ -483,6 +489,12 @@ export function dateLabel(img: { year: number | null; month: number | null; date
   if (img.date_precision === 'circa') return `c. ${img.year}`
   if (img.date_precision === 'decade') return `${img.year}s`
   return img.month ? `${String(img.month).padStart(2, '0')}.${img.year}` : String(img.year)
+}
+
+export function fileSize(n: number): string {
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {

@@ -68,7 +68,9 @@
     </li>
   {/each}
 </ol>
-{#if canJump}
+{#if image.review === 'good' && clearable}
+  <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">Marked good: the earlier states are deleted when you leave the review or next start the app, to free space.</p>
+{:else if canJump}
   <p class="mt-1.5 text-[11px] leading-snug text-ink-faint">Click a state to go back to it. Nothing is lost — later steps can be brought back.</p>
 {/if}
 {#if clearable}

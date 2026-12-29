@@ -49,7 +49,7 @@
   </div>
   <div class="flex flex-1 justify-end">
     {#if left === 0}
-      <button class="btn" title="Back to where you started the review (Enter)" onclick={() => (store.view = 'grid')}>
+      <button class="btn" title="Back to where you started the review; the undo copies of good photos are deleted (Enter)" onclick={() => (store.view = 'grid')}>
         <Icon name="check" size={14} />Finish
       </button>
     {/if}

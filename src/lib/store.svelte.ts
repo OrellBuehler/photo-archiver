@@ -32,6 +32,7 @@ import {
   startBatch,
   undoImage,
   unnameFace,
+  cleanUpGood,
   clearHistory,
   goToStep,
   getImage,
@@ -68,6 +69,7 @@ import {
   REVIEW,
   SPLIT_STEP,
   STATUS,
+  fileSize,
   plural,
   type AppSettings,
   type ArchiveFormat,
@@ -358,6 +360,7 @@ class AppStore {
       this.settings = await getSettings()
       await this.loadTasks()
       if (this.settings?.source_dir) await this.refresh()
+      void this.cleanUpGood()
     } catch (e) {
       this.fail(e)
     } finally {
@@ -836,6 +839,7 @@ class AppStore {
   async reviewClosed() {
     const checked = this.images.filter((i) => i.review && this.marked.has(i.id))
     this.marked.clear()
+    void this.cleanUpGood()
     if (this.filters.ids) {
       this.filters = this.beforeReview ?? { year_unknown: false, sort: this.sort }
       this.loadedPages = 1
@@ -916,6 +920,18 @@ class AppStore {
       await clearHistory(ids)
       this.thumbVersion++
       this.toast(`History cleared for ${plural(ids.length, 'photo')}`, 'success')
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /// Delete the undo copies of the photos marked good.
+  async cleanUpGood() {
+    try {
+      const { photos, bytes } = await cleanUpGood()
+      if (!photos) return
+      this.thumbVersion++
+      this.toast(`Freed ${fileSize(bytes)}: deleted the undo copies of ${plural(photos, 'good photo')}`, 'success')
     } catch (e) {
       this.fail(e)
     }

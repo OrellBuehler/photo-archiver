@@ -378,3 +378,10 @@ pub enum ProgressEvent {
         status: String,
     },
 }
+
+/// What deleting stored earlier states freed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Freed {
+    pub photos: u64,
+    pub bytes: u64,
+}

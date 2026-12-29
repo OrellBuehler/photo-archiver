@@ -943,6 +943,88 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn good_photos_lose_their_undo_copies() {
+        use crate::models::Review;
+
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_good_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 6).await;
+            let out = state.output_dir();
+            let ids: Vec<i64> = (1..=6).collect();
+            let steps = ["organize", "crop", "restore_color"].map(String::from);
+            let task = db::create_task(&state.db, "[]", 6).await.unwrap();
+            db::add_task_items(&state.db, task, &ids).await.unwrap();
+            let channel = Channel::new(|_| Ok(()));
+            run(&state, task, ids, steps.to_vec(), false, &channel)
+                .await
+                .unwrap();
+            state.finish();
+
+            let filed = |id: i64| {
+                let (db, out) = (state.db.clone(), out.clone());
+                async move {
+                    let img = db::get_image(&db, id).await.unwrap().unwrap();
+                    out.join(img.organized_path.unwrap())
+                }
+            };
+            let stored = |id: i64| {
+                std::fs::read_dir(out.join(format!(".snapshots/{id}"))).map_or(0, |d| d.count())
+            };
+            // 1 is good, 2 is to be done again, 3 is not checked yet, 4 to 6 are
+            // good, but the copy of 4 is cut short, that of 5 is gone and 6 is
+            // being worked on.
+            db::set_review(&state.db, &[1, 4, 5, 6], Some(Review::Good))
+                .await
+                .unwrap();
+            db::set_review(&state.db, &[2], Some(Review::Redo))
+                .await
+                .unwrap();
+            let half = std::fs::read(filed(4).await).unwrap();
+            std::fs::write(filed(4).await, &half[..half.len() / 2]).unwrap();
+            std::fs::remove_file(filed(5).await).unwrap();
+            state.set_busy(&[6]);
+            let before = std::fs::read(filed(1).await).unwrap();
+            let size: u64 = (0..3)
+                .map(|n| {
+                    let snap = out.join(format!(".snapshots/1/{n}.jpg"));
+                    std::fs::metadata(snap).unwrap().len()
+                })
+                .sum();
+
+            let freed = snapshots::clear_good(&state).await.unwrap();
+            assert_eq!((freed.photos, freed.bytes), (1, size));
+            assert_eq!([1, 2, 3, 4, 5, 6].map(stored), [0, 3, 3, 3, 3, 3]);
+            assert!(!out.join(".snapshots/1").exists());
+
+            // The photo is as it was, with its steps, and is not cleaned up twice.
+            assert_eq!(std::fs::read(filed(1).await).unwrap(), before);
+            let img = db::get_image(&state.db, 1).await.unwrap().unwrap();
+            assert_eq!(img.status, "restored");
+            assert_eq!(
+                db::applied_steps(&state.db, 1).await.unwrap(),
+                ["crop", "restore_color"]
+            );
+            assert_eq!(
+                snapshots::clear_good(&state).await.unwrap(),
+                Default::default()
+            );
+
+            // Once its batch is done, 6 is cleaned up too.
+            state.finish();
+            assert_eq!(snapshots::clear_good(&state).await.unwrap().photos, 1);
+            assert_eq!(stored(6), 0);
+
+            // A later step takes the mark off, and can be undone.
+            restore(&state, &["remove_dust"], false).await;
+            assert_ne!(stored(1), 0);
+            assert_eq!(snapshots::clear_good(&state).await.unwrap().photos, 0);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A scan in Adobe RGB, filed and turned upright by the first step: the copy
     /// has the sRGB colours it stands for, the undo state before the step still
     /// has the scan's own profile and opens as the same colours, and redoing the
