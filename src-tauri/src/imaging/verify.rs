@@ -137,7 +137,7 @@ fn count_blocks(jpeg: &[u8]) -> Result<bool> {
                     let dc = tables[0].get((spec[1] >> 4) as usize).context(MISCOUNT)?;
                     let ac = tables[1].get((spec[1] & 15) as usize).context(MISCOUNT)?;
                     ensure!(!dc.is_empty() && !ac.is_empty(), MISCOUNT);
-                    unit.extend(std::iter::repeat_n((dc, ac), blocks));
+                    unit.resize(unit.len() + blocks, (dc, ac));
                 }
                 let mut bits = Bits::new(&jpeg[at..]);
                 for n in 0..units_across * units_down {
@@ -170,13 +170,13 @@ fn next_marker(jpeg: &[u8], at: &mut usize) -> Result<u8> {
 
 fn read_tables(mut data: &[u8], tables: &mut [[Codes; 4]; 2]) -> Result<()> {
     while let Some((&which, rest)) = data.split_first() {
-        let (counts, rest) = rest.split_at_checked(16).context(MISCOUNT)?;
+        let (counts, rest) = rest.split_first_chunk::<16>().context(MISCOUNT)?;
         let mut values = rest.iter();
         let mut codes = Vec::with_capacity(1 << 16);
         for (len, &count) in (1..=16).zip(counts) {
             for _ in 0..count {
                 let value = *values.next().context(MISCOUNT)?;
-                codes.extend(std::iter::repeat_n((len, value), 1 << (16 - len)));
+                codes.resize(codes.len() + (1 << (16 - len)), (len, value));
             }
         }
         ensure!(codes.len() <= 1 << 16, MISCOUNT);
@@ -279,8 +279,10 @@ fn verify_png(png: &[u8]) -> Result<()> {
     loop {
         let (len, chunk) = rest.split_first_chunk::<4>().context(CUT_SHORT)?;
         let len = u32::from_be_bytes(*len) as usize;
-        let (body, after) = chunk.split_at_checked(4 + len).context(CUT_SHORT)?;
-        let (crc, after) = after.split_first_chunk::<4>().context(CUT_SHORT)?;
+        let body = chunk.get(..len.saturating_add(4)).context(CUT_SHORT)?;
+        let (crc, after) = chunk[body.len()..]
+            .split_first_chunk::<4>()
+            .context(CUT_SHORT)?;
         ensure!(
             crc32fast::hash(body) == u32::from_be_bytes(*crc),
             "A checksum in the file does not match"
