@@ -777,6 +777,51 @@ pub async fn filed_photos(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
     .await?)
 }
 
+/// A photo with a copy in the archive, as the archive check sees it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Filed {
+    pub id: i64,
+    pub name: String,
+    pub organized_path: String,
+    pub enhanced_path: Option<String>,
+    pub has_back: bool,
+}
+
+pub async fn filed(pool: &SqlitePool) -> Result<Vec<Filed>> {
+    Ok(sqlx::query_as(
+        "SELECT id, COALESCE(title, filename) AS name, organized_path, enhanced_path,
+           EXISTS (SELECT 1 FROM images b WHERE b.back_of = images.id) AS has_back
+         FROM images WHERE organized_path IS NOT NULL ORDER BY organized_path",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A photo without a copy in the archive. `cut` says it was cut from a scan with
+/// several.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Unfiled {
+    pub id: i64,
+    pub name: String,
+    pub source_path: String,
+    pub cut: bool,
+    pub error: Option<String>,
+}
+
+/// A split scan and the back of a print are not among them: the photos cut from
+/// the one and the front of the other are.
+pub async fn unfiled(pool: &SqlitePool) -> Result<Vec<Unfiled>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT id, COALESCE(title, filename) AS name, source_path,
+           parent_id IS NOT NULL AS cut, error
+         FROM images WHERE organized_path IS NULL AND NOT ",
+        hidden!(),
+        " ORDER BY source_path"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn set_image_organized(pool: &SqlitePool, id: i64, path: &str) -> Result<()> {
     sqlx::query("UPDATE images SET organized_path = ?, updated_at = datetime('now') WHERE id = ?")
         .bind(path)

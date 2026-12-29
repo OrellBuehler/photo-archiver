@@ -17,7 +17,9 @@ use crate::models::{
 use crate::people::{self, People, Renamed};
 use crate::places::{self, Place, Suggestion};
 use crate::state::AppState;
-use crate::{backs, db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails};
+use crate::{
+    backs, check, db, exif, hash, imaging, ml, pipeline, scan, snapshots, split, thumbnails,
+};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -1124,6 +1126,15 @@ pub async fn find_duplicates(
         out.push(DuplicateGroup { images, distance });
     }
     Ok(out)
+}
+
+/// Which scans were never filed, and which archive files are missing or damaged.
+#[tauri::command]
+pub async fn check_archive(
+    state: State<'_, AppState>,
+    on_event: Channel<ProgressEvent>,
+) -> CmdResult<check::Report> {
+    check::run(state.inner(), &on_event).await.map_err(err)
 }
 
 // ─── Settings ─────────────────────────────────────────────────────────────────

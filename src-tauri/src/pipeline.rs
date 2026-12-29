@@ -600,7 +600,7 @@ const ML_STEPS: &[&str] = &[
 
 /// How many photos to work on at once. Inference already uses every core and
 /// its tensors are large, so AI recipes stay nearly serial.
-fn worker_count(steps: &[String]) -> usize {
+pub(crate) fn worker_count(steps: &[String]) -> usize {
     // Splitting holds whole scans in memory, a few at a time.
     if steps
         .iter()

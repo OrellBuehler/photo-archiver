@@ -8,7 +8,7 @@
   import Spinner from '../ui/Spinner.svelte'
 
   const f = $derived(store.filters)
-  const grid = $derived(store.view !== 'duplicates' && store.view !== 'faces')
+  const grid = $derived(!store.aside)
 
   function folderName(p: string | null | undefined) {
     if (!p) return ''
@@ -219,16 +219,19 @@
   {/if}
 
   <div class="flex flex-col gap-px border-t border-line p-2">
-    <button
-      type="button"
-      onclick={() => (store.view = 'duplicates')}
-      class="group mb-1 flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors {store.view === 'duplicates'
-        ? 'bg-brand-soft text-brand'
-        : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
-    >
-      <Icon name="copy" size={15} class={store.view === 'duplicates' ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
-      Find duplicates
-    </button>
+    {#each [{ view: 'duplicates', icon: 'copy', label: 'Find duplicates' }, { view: 'check', icon: 'listChecks', label: 'Check the archive' }] as const as p (p.view)}
+      <button
+        type="button"
+        onclick={() => (store.view = p.view)}
+        aria-current={store.view === p.view ? 'page' : undefined}
+        class="group flex h-7 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] transition-colors last-of-type:mb-1 {store.view === p.view
+          ? 'bg-brand-soft text-brand'
+          : 'text-ink-dim hover:bg-surface-2 hover:text-ink'}"
+      >
+        <Icon name={p.icon} size={15} class={store.view === p.view ? 'text-brand' : 'text-ink-faint group-hover:text-ink-dim'} />
+        {p.label}
+      </button>
+    {/each}
 
     <div class="flex items-center gap-2 py-1 pr-0.5 pl-2" title={store.settings?.source_dir ?? ''}>
       <div class="min-w-0 flex-1">
