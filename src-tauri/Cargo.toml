@@ -32,6 +32,8 @@ tauri-plugin-dialog = "2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 image = "0.25"
 tiff = "0.11"
+# What `image` reads JPEGs with, used directly to have damage reported (verify.rs).
+zune-jpeg = "0.5"
 crc32fast = "1"
 imageproc = "0.27"
 walkdir = "3"
