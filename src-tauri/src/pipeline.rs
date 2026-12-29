@@ -142,6 +142,7 @@ pub async fn do_organize(state: &AppState, img: &ImageRecord, output_dir: &Path)
     db::set_image_organized(&state.db, img.id, &rel).await?;
     // Fresh organized copy → reset the undo stack to this as the base state.
     snapshots::reset(state, img.id, &output_dir.join(&rel)).await?;
+    db::forget_review(&state.db, img.id).await?;
     backs::sync(state, img, &rel, None).await?;
     Ok(rel)
 }
@@ -1231,6 +1232,128 @@ mod tests {
             let filed = state.output_dir().join(&rel);
             assert!(rel.ends_with(".jpg"));
             assert_eq!(depth(&filed), 8);
+            state.db.close().await;
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_review_mark_holds_until_the_picture_changes() {
+        use crate::models::Review;
+        let root: PathBuf = std::env::temp_dir().join(format!("pa_review_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        tauri::async_runtime::block_on(async {
+            let state = setup_n(&root, 2).await;
+            let get = || async { db::get_image(&state.db, 1).await.unwrap().unwrap() };
+            let review = || async { get().await.review };
+            let mark = |r| db::set_review(&state.db, &[1], r);
+            let listed = |what: &str| {
+                let f = ImageFilters {
+                    review: Some(what.into()),
+                    ..Default::default()
+                };
+                let db = &state.db;
+                async move { db::list_image_ids(db, &f).await.unwrap() }
+            };
+            let counts = || async {
+                let stats = db::image_stats(&state.db, &ImageFilters::default())
+                    .await
+                    .unwrap();
+                let of = |v: &str| {
+                    let found = stats.reviews.iter().find(|r| r.value == v);
+                    found.map_or(0, |r| r.count)
+                };
+                (of("todo"), of("good"), of("redo"))
+            };
+
+            // An untouched scan is no result yet.
+            assert_eq!(mark(Some(Review::Good)).await.unwrap(), 0);
+            assert_eq!((review().await, counts().await), (None, (0, 0, 0)));
+
+            restore(&state, &["organize", "crop"], false).await;
+            assert_eq!(listed("todo").await, [1]);
+            assert_eq!(counts().await, (1, 0, 0));
+            assert_eq!(mark(Some(Review::Good)).await.unwrap(), 1);
+            assert_eq!(review().await.as_deref(), Some("good"));
+            assert_eq!(listed("good").await, [1]);
+            assert!(listed("todo").await.is_empty());
+            assert_eq!(counts().await, (0, 1, 0));
+
+            // Nothing about the picture changes: a recipe it has already, a photo
+            // passed over as being in colour, its details, its format, its history.
+            restore(&state, &["organize", "crop"], false).await;
+            let filed = state.output_dir().join(get().await.organized_path.unwrap());
+            snapshots::record(&state, 1, COLORIZE_SKIPPED, &filed)
+                .await
+                .unwrap();
+            let caption = Some("Am See".to_string());
+            crate::commands::describe(
+                &state,
+                &[1],
+                Some(1978),
+                None,
+                Precision::Exact,
+                None,
+                caption,
+            )
+            .await
+            .unwrap();
+            crate::commands::file_in(&state, &[1], Some("Ferien".into()))
+                .await
+                .unwrap();
+            convert(&state, &get().await, ArchiveFormat::Png)
+                .await
+                .unwrap();
+            snapshots::clear(&state, 1).await.unwrap();
+            assert_eq!(review().await.as_deref(), Some("good"));
+
+            // Every change of the picture is a new result to check.
+            crate::commands::rotate_one(&state, 1, true).await.unwrap();
+            assert_eq!(review().await, None, "turned");
+            assert_eq!(counts().await, (1, 0, 0));
+            mark(Some(Review::Redo)).await.unwrap();
+            assert_eq!(counts().await, (0, 0, 1));
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos - 1)
+                .await
+                .unwrap();
+            assert_eq!(review().await, None, "undone");
+            mark(Some(Review::Good)).await.unwrap();
+            crate::commands::go_to_snapshot(&state, 1, |pos| pos + 1)
+                .await
+                .unwrap();
+            assert_eq!(review().await, None, "redone");
+            mark(Some(Review::Redo)).await.unwrap();
+            restore(&state, &["organize", "restore_color"], false).await;
+            assert_eq!(review().await, None, "restored further");
+            mark(Some(Review::Good)).await.unwrap();
+            db::set_image_enhanced(&state.db, 1, "enhanced/a.jpg")
+                .await
+                .unwrap();
+            assert_eq!(review().await, None, "upscaled");
+
+            // A mark can be taken off, and a photo that failed is not one to check.
+            mark(Some(Review::Good)).await.unwrap();
+            mark(None).await.unwrap();
+            assert_eq!(counts().await, (1, 0, 0));
+            db::set_image_failed(&state.db, 1, "boom").await.unwrap();
+            assert_eq!(counts().await, (0, 0, 0));
+
+            db::refresh_status(&state.db, 1).await.unwrap();
+            mark(Some(Review::Good)).await.unwrap();
+            reset_image(&state, &get().await).await.unwrap();
+            assert_eq!((review().await, counts().await), (None, (0, 0, 0)));
+
+            // Only the photos asked for, and none for an empty list.
+            let only = |ids: &[i64]| ImageFilters {
+                ids: Some(ids.to_vec()),
+                ..Default::default()
+            };
+            for (ask, found) in [(&[2, 99][..], &[2][..]), (&[], &[])] {
+                assert_eq!(
+                    db::list_image_ids(&state.db, &only(ask)).await.unwrap(),
+                    found
+                );
+            }
             state.db.close().await;
         });
         std::fs::remove_dir_all(&root).unwrap();
