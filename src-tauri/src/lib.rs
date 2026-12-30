@@ -1,4 +1,5 @@
 mod backs;
+mod check;
 mod colorize;
 mod commands;
 mod dates;
@@ -191,6 +192,7 @@ pub fn run() {
             commands::get_variant,
             commands::scan_duplicates,
             commands::find_duplicates,
+            commands::check_archive,
             commands::pick_output_folder,
             commands::update_settings,
             commands::list_models,

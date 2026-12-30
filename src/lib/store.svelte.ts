@@ -6,6 +6,7 @@ import {
   bulkRotate,
   bulkUpdate,
   cancelTask,
+  checkArchive,
   downloadModels,
   faceGroups,
   faceOverview,
@@ -61,6 +62,7 @@ import { cleanPlace, placeKey, placeOf } from './places'
 import { clearFaceCache, clearThumbCache, invalidateThumb } from './thumbs'
 import {
   ARCHIVE_FORMATS,
+  CHECK_STEP,
   CONVERT_STEP,
   FACE_MODELS,
   FIND_FACES_STEP,
@@ -72,6 +74,7 @@ import {
   fileSize,
   plural,
   type AppSettings,
+  type ArchiveCheck,
   type ArchiveFormat,
   type CropRect,
   type FaceGroup,
@@ -104,7 +107,7 @@ const emptyCounts: FilterCounts = {
 
 const PAGE = 120
 
-export type View = 'grid' | 'loupe' | 'duplicates' | 'faces'
+export type View = 'grid' | 'loupe' | 'duplicates' | 'faces' | 'check'
 export type InspectorTab = 'info' | 'restore'
 export type MetaField = 'title' | 'caption' | 'year' | 'folder' | 'people' | 'place'
 
@@ -266,6 +269,10 @@ class AppStore {
   ignoredFaces = $state<FaceGroup[] | null>(null)
   groupingFaces = $state(false)
 
+  /// What the last archive check found; null until one was made.
+  archiveCheck = $state<ArchiveCheck | null>(null)
+  checking = $state(false)
+
   toasts = $state<Toast[]>([])
   confirmRequest = $state<ConfirmRequest | null>(null)
   menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
@@ -295,6 +302,11 @@ class AppStore {
   /// A photo is being cropped or split by hand in the large view.
   get editing() {
     return this.cropping || this.splitting
+  }
+
+  /// A page that is not about the photos of one place.
+  get aside() {
+    return this.view === 'duplicates' || this.view === 'faces' || this.view === 'check'
   }
 
   /// The large view is showing the back of the focused print.
@@ -646,7 +658,7 @@ class AppStore {
     this.filters = next
     this.loadedPages = 1
     this.clearSelection()
-    if (this.view === 'duplicates' || this.view === 'faces') this.view = 'grid'
+    if (this.aside) this.view = 'grid'
   }
 
   /// Go to one place in the library (the search text carries over).
@@ -1284,7 +1296,7 @@ class AppStore {
   /// Flip the large view between a print and its back. From the grid, open the
   /// large view on the back.
   flip(id?: number) {
-    if (this.editing || this.view === 'duplicates') return
+    if (this.editing || this.view === 'duplicates' || this.view === 'check') return
     if (this.view === 'loupe' && this.showBack) {
       this.showBack = false
       return
@@ -1586,9 +1598,11 @@ class AppStore {
         const ids = new Set(this.processingIds)
         ids.delete(e.image_id)
         this.processingIds = ids
-        invalidateThumb(e.image_id)
-        this.thumbVersion++
-        this.refreshSoon()
+        if (this.activeTask?.steps[e.image_id] !== CHECK_STEP) {
+          invalidateThumb(e.image_id)
+          this.thumbVersion++
+          this.refreshSoon()
+        }
         if (this.activeTask) {
           delete this.activeTask.steps[e.image_id]
           this.activeTask.completed = e.completed
@@ -1672,6 +1686,36 @@ class AppStore {
       else this.toast(done, 'success')
     })
     await this.refreshConvertible()
+  }
+
+  /// Look for new scans and read every file of the archive.
+  async checkArchive() {
+    if (this.busy || this.checking) return
+    this.checking = true
+    const channel = new Channel<ProgressEvent>()
+    channel.onmessage = (e) => this.onProgress(e)
+    try {
+      this.archiveCheck = await checkArchive(channel)
+    } catch (e) {
+      this.fail(e)
+    } finally {
+      await this.runEnded()
+      this.checking = false
+    }
+  }
+
+  /// Open one photo in the large view, whatever is listed now.
+  async openPhoto(id: number) {
+    try {
+      const image = await getImage(id)
+      if (!image) return this.toast('This photo is not in the library any more')
+      await this.show()
+      this.click(id)
+      this.view = 'loupe'
+      await this.refresh(image)
+    } catch (e) {
+      this.fail(e)
+    }
   }
 
   async refreshFaces() {

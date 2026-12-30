@@ -242,6 +242,35 @@ export interface Task {
   completed_at: string | null
 }
 
+/// What the archive check found; see `check.rs`.
+export interface ArchiveCheck {
+  /// Filed photos, and how many of them were looked at: fewer when it was stopped.
+  filed: number
+  checked: number
+  /// Whether the scans folder was there. If not, new scans were not looked for.
+  scans_found: boolean
+  unfiled: UnfiledPhoto[]
+  problems: ArchiveProblem[]
+}
+
+export interface UnfiledPhoto {
+  id: number
+  name: string
+  path: string
+  /// Why the last attempt to file it failed.
+  error: string | null
+  scan_missing: boolean
+}
+
+export interface ArchiveProblem {
+  id: number
+  name: string
+  part: 'photo' | 'upscale' | 'back'
+  path: string
+  /// What is wrong with the file; null when it is missing.
+  damage: string | null
+}
+
 export interface DuplicateGroup {
   /// Best quality first.
   images: Image[]
@@ -340,6 +369,7 @@ const STEP_LABELS: Record<string, string> = {
   convert: 'Converting',
   find_faces: 'Finding faces',
   name_faces: 'Naming faces',
+  check_archive: 'Checking the archive',
 }
 
 /// The step of a batch that splits scans instead of restoring photos.
@@ -350,6 +380,9 @@ export const CONVERT_STEP = 'convert'
 
 /// The step of a batch that looks for the faces on photos.
 export const FIND_FACES_STEP = 'find_faces'
+
+/// The step of a batch that reads the files of the archive.
+export const CHECK_STEP = 'check_archive'
 
 /// The models finding faces needs: the detector and the recognition network.
 export const FACE_MODELS = ['scrfd', 'arcface']

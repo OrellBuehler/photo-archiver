@@ -3,6 +3,7 @@ import type { Precision } from './dates'
 import type {
   AgentAccess,
   AppSettings,
+  ArchiveCheck,
   ArchiveFormat,
   CropRect,
   Detection,
@@ -133,6 +134,7 @@ export async function getVariant(id: number, variant: string): Promise<string> {
 export const scanDuplicates = () => invoke<number>('scan_duplicates')
 export const findDuplicates = (threshold: number) =>
   invoke<DuplicateGroup[]>('find_duplicates', { threshold })
+export const checkArchive = (onEvent: Channel<ProgressEvent>) => invoke<ArchiveCheck>('check_archive', { onEvent })
 export const pickOutputFolder = () => invoke<AppSettings | null>('pick_output_folder')
 export const updateSettings = (patch: { thumbnailSize?: number; archiveFormat?: ArchiveFormat }) =>
   invoke<AppSettings>('update_settings', patch)

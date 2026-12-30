@@ -11,6 +11,7 @@
   import Loupe from './lib/views/Loupe.svelte'
   import Duplicates from './lib/views/Duplicates.svelte'
   import Faces from './lib/views/Faces.svelte'
+  import ArchiveCheck from './lib/views/ArchiveCheck.svelte'
   import Welcome from './lib/views/Welcome.svelte'
   import Settings from './lib/overlays/Settings.svelte'
   import Shortcuts from './lib/overlays/Shortcuts.svelte'
@@ -94,12 +95,12 @@
     } else if (e.key === 'Escape' && store.view === 'grid') {
       if (store.selected.size) store.clearSelection()
       else if (store.filters.search) store.setSearch('')
-    } else if (e.key === 'Escape' && (store.view === 'duplicates' || store.view === 'faces')) {
+    } else if (e.key === 'Escape' && store.aside) {
       store.view = 'grid'
     } else if (mod && k === 'z' && store.view === 'grid' && store.focusedId != null && store.selected.size <= 1) {
       e.preventDefault()
       store.undoRedo(store.focusedId, e.shiftKey)
-    } else if (store.view === 'duplicates' || store.view === 'faces' || store.editing || mod || e.altKey) {
+    } else if (store.aside || store.editing || mod || e.altKey) {
       return
     } else if (k === 'x') {
       store.startCrop()
@@ -161,6 +162,8 @@
         <Duplicates />
       {:else if store.view === 'faces'}
         <Faces />
+      {:else if store.view === 'check'}
+        <ArchiveCheck />
       {:else}
         <Grid />
       {/if}

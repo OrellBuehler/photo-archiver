@@ -289,6 +289,13 @@ Put two or more prints on the flatbed and scan them together; the app cuts them 
   still sort the photo; the file's note says `circa 1975` or `1970s`. Change a date or folder later and the
   file moves along.
 - **Find duplicates** by how photos look (perceptual hash), so rescans are caught too.
+- **Check the archive** (at the bottom of the sidebar) tells whether every photo is safe. It looks for new scans, then
+  lists the scans that were *never filed* and the archive files that are *missing* or *damaged*: the filed copies, the
+  4× upscales and the copies of backs. A click opens the photo. It only looks and changes nothing, reads every file in
+  full (a batch that can be stopped), and does not mind an undo history that was cleared. A JPEG that was cut short or
+  has a hole still opens, with grey in place of what is gone, so the check counts the blocks of its picture; PNG and
+  TIFF files are checked by the checksums they carry. What it can miss is a single wrong bit in a JPEG, a hole
+  in a progressive JPEG (the app writes none, but a scan can be one), and damage to nothing but the metadata.
 - Large view with a before/after slider, zoom, and hold-<kbd>O</kbd> to peek at the original.
 
 ### Archive format
@@ -500,13 +507,14 @@ GPU inference is opt-in and falls back to the CPU: `bun run tauri build --featur
 ```
 src/                 Svelte 5 + Tailwind 4 frontend
   lib/store.svelte.ts  one reactive store: places, selection, tasks
-  lib/views/           grid, large view (crop and split by hand, face outlines, review), duplicates, unnamed faces
+  lib/views/           grid, large view (crop and split by hand, face outlines, review), duplicates, unnamed faces, archive check
   lib/inspector/       info, batch edit and restore panels
 src-tauri/src/       Rust backend
   scan.rs              walks the scans folder, reads dates and titles
   pipeline.rs          runs restore steps, several photos at a time
   imaging.rs           crop, straighten, colour, dust, JPEG/TIFF/PNG writing (pure Rust)
   imaging/deep.rs      photos with 16 bits per channel: reading, writing, what is kept and what is reduced
+  imaging/verify.rs    tells a damaged photo file from a sound one
   icc.rs               colour profiles: scans converted to sRGB, the sRGB profile every copy carries
   exif.rs              writes the date, caption, names, place and face regions into the archive copy, in place
   heic.rs              reads HEIC and HEIF photos (pure Rust)
@@ -522,6 +530,7 @@ src-tauri/src/       Rust backend
   colorize.rs          tells black-and-white from colour, puts guessed colours on the original lightness
   negative.rs          turns film negatives into positives, tells colour negatives from other scans
   snapshots.rs         per-photo undo/redo stack
+  check.rs             the archive check: scans never filed, archive files missing or damaged
   organize.rs          archive layout and moves
   places.rs            where photos were taken: places, coordinates, suggestions
   gazetteer.rs         the offline town list behind the suggestions (data/gazetteer.z)
